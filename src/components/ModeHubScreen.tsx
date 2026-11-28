@@ -17,6 +17,7 @@ import {
 import type { DriveSheetSummary } from '../services/googleWorkspace';
 import type { SavedJoinedGroup } from '../types/repertoire';
 import { formatShortPersonName } from '../utils/activation';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface ModeHubScreenProps {
   userEmail: string | null;
@@ -111,6 +112,7 @@ export function ModeHubScreen({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton compact />
             <button
               type="button"
               disabled={isLoadingAction}

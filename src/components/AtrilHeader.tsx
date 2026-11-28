@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { WorkspaceSession } from '../types/repertoire';
 import { formatShortPersonName } from '../utils/activation';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface AtrilHeaderProps {
   session: WorkspaceSession;
@@ -132,8 +133,9 @@ export function AtrilHeader({
             </button>
           </div>
 
-          {/* Mobile Top-Right Utility Cluster: Fullscreen + Theme + Exit */}
+          {/* Mobile Top-Right Utility Cluster: Install (when eligible) + Fullscreen + Theme + Exit */}
           <div className="flex sm:hidden items-center gap-1 shrink-0">
+            <PWAInstallButton compact />
             <button
               type="button"
               onClick={onToggleFullscreen}
@@ -200,6 +202,7 @@ export function AtrilHeader({
           </button>
 
           <div className="hidden sm:flex items-center gap-1.5 shrink-0">
+            <PWAInstallButton compact />
             <button
               type="button"
               onClick={onToggleFullscreen}
