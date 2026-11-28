@@ -1,0 +1,2011 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  getAccessToken,
+  googleSignIn,
+  initAuth,
+  logoutGoogle,
+} from './services/firebaseAuth';
+import {
+  createGroupSpreadsheet,
+  enableGroupLinkSharing,
+  findOrCreatePersonalSpreadsheet,
+  GoogleWorkspaceError,
+  listSpreadsheetPermissions,
+  listUserGroupSpreadsheets,
+  loadPublicGroupSpreadsheet,
+  loadSpreadsheetSnapshot,
+  saveSpreadsheetSnapshot,
+  type DriveSheetSummary,
+} from './services/googleWorkspace';
+import {
+  clearActivationRecord,
+  getBoundGoogleAccount,
+  getOrCreateDeviceIdentity,
+  loadBoundGoogleAccount,
+  loadGroupCache,
+  loadJoinedGroups,
+  loadMemberDisplayName,
+  loadOwnedGroupsCache,
+  loadPersonalCache,
+  loadSavedActivation,
+  removeJoinedGroup,
+  saveActivationRecord,
+  saveBoundGoogleAccount,
+  saveGroupCache,
+  saveJoinedGroup,
+  saveMemberDisplayName,
+  saveOwnedGroupsCache,
+  savePersonalCache,
+} from './utils/deviceStorage';
+import {
+  checkGroupMemberAccess,
+  extractSpreadsheetId,
+  formatShortPersonName,
+  validateCodeBelongsToDevice,
+} from './utils/activation';
+import { reconcileAtrilSnapshots } from './utils/syncReconcile';
+import {
+  cloneDefaultRepertoires,
+  DEFAULT_RITMOS_ORDER,
+  SEED_SONGS,
+} from './data/seedRepertoire';
+import type {
+  AtrilRepertoireSnapshot,
+  BoundGoogleAccount,
+  ConfirmDialogState,
+  GroupAccessConfig,
+  GroupDeviceEntry,
+  RepertoriosMap,
+  SavedJoinedGroup,
+  Song,
+  WorkspaceSession,
+} from './types/repertoire';
+import { ActivationScreen } from './components/ActivationScreen';
+import { GoogleConnectScreen } from './components/GoogleConnectScreen';
+import { ModeHubScreen } from './components/ModeHubScreen';
+import { AtrilWorkspace } from './components/AtrilWorkspace';
+import { ShareGroupModal } from './components/ShareGroupModal';
+import { ImportFromPersonalModal } from './components/ImportFromPersonalModal';
+import { LicenseInfoModal } from './components/LicenseInfoModal';
+import { ConfirmActionDialog } from './components/ConfirmActionDialog';
+
+type AppStage = 'loading' | 'activation' | 'google-connect' | 'hub' | 'workspace';
+
+const DEFAULT_GROUP_ACCESS: GroupAccessConfig = {
+  restrictedToMembers: false,
+  members: [],
+  blockedEmails: [],
+  joinedDevices: [],
+  blockedDevices: [],
+};
+
+function cleanGroupTitle(rawTitle: string): string {
+  return rawTitle
+    .replace('Grupo: ', '')
+    .replace(' - Atril', '')
+    .replace(' - AcordeCloud', '')
+    .trim();
+}
+
+export default function App() {
+  const [stage, setStage] = useState<AppStage>('loading');
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    return localStorage.getItem('acordecloud_theme') !== 'light';
+  });
+  const [isOnline, setIsOnline] = useState<boolean>(() => {
+    return typeof navigator !== 'undefined' ? navigator.onLine : true;
+  });
+
+  // Device activation state
+  const [deviceId, setDeviceId] = useState('');
+  const [generatedCode, setGeneratedCode] = useState('');
+  const [isActivated, setIsActivated] = useState<boolean>(() =>
+    Boolean(loadSavedActivation()?.activated)
+  );
+
+  // Google Auth + permanent account binding per device (token kept strictly in memory via firebaseAuth.ts)
+  const [boundAccount, setBoundAccount] = useState<BoundGoogleAccount | null>(() =>
+    getBoundGoogleAccount()
+  );
+  const [googleUser, setGoogleUser] = useState<User | null>(null);
+  const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [isAuthBusy, setIsAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const pendingSharedGroupRef = useRef<string | null>(null);
+
+  // Hub & Workspace state (cached offline-first)
+  const [existingGroups, setExistingGroups] = useState<DriveSheetSummary[]>(() =>
+    loadOwnedGroupsCache()
+  );
+  const [joinedGroups, setJoinedGroups] = useState<SavedJoinedGroup[]>(() =>
+    loadJoinedGroups()
+  );
+  const [hubError, setHubError] = useState<string | null>(null);
+  const [isLoadingWorkspace, setIsLoadingWorkspace] = useState(false);
+
+  const [session, setSession] = useState<WorkspaceSession | null>(null);
+  const [songs, setSongs] = useState<Song[]>(SEED_SONGS);
+  const [repertorios, setRepertorios] = useState<RepertoriosMap>(() =>
+    cloneDefaultRepertoires()
+  );
+  const [ritmosOrder, setRitmosOrder] = useState<string[]>([...DEFAULT_RITMOS_ORDER]);
+  const [groupAccess, setGroupAccess] = useState<GroupAccessConfig>(DEFAULT_GROUP_ACCESS);
+  const [joinedDevices, setJoinedDevices] = useState<GroupDeviceEntry[]>([]);
+  const [blockedDevices, setBlockedDevices] = useState<GroupDeviceEntry[]>([]);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const syncQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSyncCountRef = useRef(0);
+
+  // Modals
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [isEnablingShare, setIsEnablingShare] = useState(false);
+  const [importPersonalModalOpen, setImportPersonalModalOpen] = useState(false);
+  const [licenseModalOpen, setLicenseModalOpen] = useState(false);
+
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>({
+    isOpen: false,
+    title: '',
+    message: '',
+    confirmLabel: 'Confirmar',
+    tone: 'primary',
+    onConfirm: () => {},
+  });
+  const [isConfirmBusy, setIsConfirmBusy] = useState(false);
+
+  const activeUserEmail =
+    (googleUser?.email || boundAccount?.email || '').trim().toLowerCase() || null;
+  const activeUserShortName =
+    formatShortPersonName(
+      googleUser?.displayName || boundAccount?.displayName || activeUserEmail || ''
+    ).toUpperCase() || 'ADMINISTRADOR';
+
+  // Fullscreen & Screen WakeLock (keeps stage screen awake even after background/resume)
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(
+    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
+  );
+  const userExitedFullscreenRef = useRef(false);
+  const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
+
+  const enterFullscreen = useCallback(() => {
+    if (userExitedFullscreenRef.current) return;
+    if (typeof document === 'undefined' || document.fullscreenElement) return;
+    if (document.documentElement.requestFullscreen) {
+      document.documentElement
+        .requestFullscreen()
+        .then(() => setIsFullscreen(true))
+        .catch(() => {});
+    }
+  }, []);
+
+  const handleToggleFullscreen = useCallback(() => {
+    if (typeof document === 'undefined') return;
+    if (!document.fullscreenElement && !isFullscreen) {
+      userExitedFullscreenRef.current = false;
+      setIsFullscreen(true);
+      if (document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      }
+    } else {
+      userExitedFullscreenRef.current = true;
+      setIsFullscreen(false);
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
+    }
+  }, [isFullscreen]);
+
+  // Sync Tailwind v4 dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isDark) {
+      root.classList.add('dark');
+      localStorage.setItem('acordecloud_theme', 'dark');
+    } else {
+      root.classList.remove('dark');
+      localStorage.setItem('acordecloud_theme', 'light');
+    }
+  }, [isDark]);
+
+  // Track online / offline connectivity live
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  // Keep Fullscreen state synchronized with browser Esc / OS exits
+  useEffect(() => {
+    const handleFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => document.removeEventListener('fullscreenchange', handleFsChange);
+  }, []);
+
+  // Global Screen Wake Lock (prevents sleep/timeout and re-acquires immediately on return from background)
+  useEffect(() => {
+    let active = true;
+    const requestWakeLock = async () => {
+      if (!active || document.visibilityState !== 'visible') return;
+      if (wakeLockRef.current) return;
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: {
+            request: (type: 'screen') => Promise<{
+              release: () => Promise<void>;
+              addEventListener?: (evt: string, cb: () => void) => void;
+            }>;
+          };
+        };
+        if (!nav.wakeLock) return;
+        const sentinel = await nav.wakeLock.request('screen');
+        if (!active) {
+          void sentinel.release().catch(() => {});
+          return;
+        }
+        wakeLockRef.current = sentinel;
+        sentinel.addEventListener?.('release', () => {
+          if (wakeLockRef.current === sentinel) {
+            wakeLockRef.current = null;
+          }
+        });
+      } catch {
+        // Ignore if unsupported or awaiting user gesture
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void requestWakeLock();
+      }
+    };
+    const handleFocus = () => {
+      void requestWakeLock();
+    };
+    const handleGesture = () => {
+      if (!wakeLockRef.current) {
+        void requestWakeLock();
+      }
+    };
+
+    void requestWakeLock();
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('pointerdown', handleGesture, { passive: true });
+    window.addEventListener('keydown', handleGesture, { passive: true });
+
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('pointerdown', handleGesture);
+      window.removeEventListener('keydown', handleGesture);
+      if (wakeLockRef.current?.release) {
+        void wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+    };
+  }, []);
+
+  const registerDeviceJoinToGroup = useCallback(
+    async (
+      sheetId: string,
+      devId: string,
+      name?: string,
+      email?: string
+    ): Promise<{ allowed: boolean; reason?: string }> => {
+      try {
+        const res = await fetch(`/api/groups/${encodeURIComponent(sheetId)}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceId: devId, name, email }),
+        });
+        const data = (await res.json()) as {
+          allowed?: boolean;
+          blocked?: boolean;
+          reason?: string;
+          joinedDevices?: GroupDeviceEntry[];
+          blockedDevices?: GroupDeviceEntry[];
+        };
+        if (res.status === 403 || data.allowed === false) {
+          return {
+            allowed: false,
+            reason:
+              data.reason ??
+              'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.',
+          };
+        }
+        if (data.joinedDevices) setJoinedDevices(data.joinedDevices);
+        if (data.blockedDevices) setBlockedDevices(data.blockedDevices);
+        return { allowed: true };
+      } catch {
+        return { allowed: true };
+      }
+    },
+    []
+  );
+
+  // Initialize device identity, activation check, permanent bound Google account, URL params (?grupo= / ?autostart=1)
+  useEffect(() => {
+    let mounted = true;
+
+    const unsubscribeAuth = initAuth(
+      (user, token) => {
+        if (!mounted) return;
+        const bound = getBoundGoogleAccount();
+        const userEmail = (user.email || '').trim().toLowerCase();
+        if (bound && userEmail && userEmail !== bound.email.toLowerCase()) {
+          void logoutGoogle();
+          setGoogleUser(null);
+          setAccessToken(null);
+          return;
+        }
+        setGoogleUser(user);
+        setAccessToken(token);
+      },
+      () => {
+        if (!mounted) return;
+        setAccessToken(null);
+      }
+    );
+
+    const bootstrap = async () => {
+      const [{ deviceId: devId, requestCode }, loadedBound] = await Promise.all([
+        getOrCreateDeviceIdentity(),
+        loadBoundGoogleAccount(),
+      ]);
+      if (!mounted) return;
+      setDeviceId(devId);
+      setGeneratedCode(requestCode);
+      setBoundAccount(loadedBound);
+
+      const params = new URLSearchParams(window.location.search);
+      const isAutostartPreview = params.get('autostart') === '1';
+      const sharedGroupParam = params.get('grupo') || params.get('sheetId');
+
+      if (isAutostartPreview) {
+        setSongs([...SEED_SONGS]);
+        setRepertorios(cloneDefaultRepertoires());
+        setRitmosOrder([...DEFAULT_RITMOS_ORDER]);
+        setSession({
+          mode: 'personal',
+          isAdmin: true,
+          userName: 'MÚSICO',
+          workspaceName: 'Mi Repertorio',
+          spreadsheetId: null,
+          spreadsheetUrl: null,
+          shareInviteUrl: null,
+          isPublicReadOnly: false,
+          isDemo: true,
+        });
+        setStage('hub');
+        return;
+      }
+
+      const saved = loadSavedActivation();
+      if (!saved || saved.deviceId !== devId) {
+        setStage('activation');
+        return;
+      }
+
+      const localCheck = validateCodeBelongsToDevice(saved.requestCode, devId);
+      if (!localCheck.valid) {
+        clearActivationRecord();
+        setStage('activation');
+        return;
+      }
+
+      // Silently re-verify against owner's Google Sheet if online (offline tolerant)
+      try {
+        const res = await fetch('/api/activation/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: saved.requestCode, deviceId: devId }),
+        });
+        const data = (await res.json()) as {
+          authorized?: boolean;
+          sheetAccessRestricted?: boolean;
+        };
+        if (res.ok && data.authorized === false && !data.sheetAccessRestricted) {
+          clearActivationRecord();
+          if (mounted) setStage('activation');
+          return;
+        }
+      } catch {
+        // Offline tolerance if already activated on this device
+      }
+
+      const tok = await getAccessToken();
+      if (sharedGroupParam) {
+        pendingSharedGroupRef.current = sharedGroupParam;
+      }
+
+      // Google account must be bound once after activation; once bound, never return to google-connect
+      if (!loadedBound && !tok) {
+        if (mounted) setStage('google-connect');
+        return;
+      }
+
+      if (sharedGroupParam) {
+        const groupSheetId = extractSpreadsheetId(sharedGroupParam);
+        if (groupSheetId) {
+          const emailForCheck = loadedBound?.email ?? null;
+          const shortMemberName =
+            formatShortPersonName(
+              loadMemberDisplayName() || loadedBound?.displayName || ''
+            ) || 'Integrante';
+          try {
+            const loaded = await loadPublicGroupSpreadsheet(groupSheetId, tok);
+            if (!mounted) return;
+            const accessCheck = checkGroupMemberAccess(
+              loaded.snapshot.groupAccess,
+              emailForCheck,
+              devId
+            );
+            const serverJoin = await registerDeviceJoinToGroup(
+              groupSheetId,
+              devId,
+              shortMemberName,
+              emailForCheck ?? undefined
+            );
+            if (!accessCheck.allowed || !serverJoin.allowed) {
+              const existingCache = loadGroupCache(groupSheetId);
+              if (existingCache) {
+                saveGroupCache(groupSheetId, {
+                  ...existingCache,
+                  lastAccessBlocked: true,
+                });
+              }
+              setHubError(
+                serverJoin.reason ??
+                  accessCheck.reason ??
+                  'El acceso a este grupo está restringido.'
+              );
+            } else {
+              const cleanName = cleanGroupTitle(loaded.title);
+              saveGroupCache(groupSheetId, {
+                title: cleanName,
+                spreadsheetId: groupSheetId,
+                spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${groupSheetId}/edit`,
+                isPublicReadOnly: true,
+                snapshot: loaded.snapshot,
+                updatedAt: new Date().toISOString(),
+                lastAccessBlocked: false,
+              });
+              const updatedJoined = saveJoinedGroup({
+                spreadsheetId: groupSheetId,
+                name: cleanName,
+                inviteLink: window.location.href,
+                lastOpenedAt: new Date().toISOString(),
+              });
+              setJoinedGroups(updatedJoined);
+              setSongs(loaded.snapshot.songs);
+              setRepertorios(loaded.snapshot.repertorios);
+              setRitmosOrder(loaded.snapshot.ritmosOrder);
+              setGroupAccess(loaded.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS);
+              setSession({
+                mode: 'join-group',
+                isAdmin: false,
+                userName: shortMemberName.toUpperCase(),
+                workspaceName: cleanName,
+                spreadsheetId: groupSheetId,
+                spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${groupSheetId}/edit`,
+                shareInviteUrl: window.location.href,
+                isPublicReadOnly: true,
+              });
+              pendingSharedGroupRef.current = null;
+              setStage('workspace');
+              return;
+            }
+          } catch {
+            // Fall through to hub (or offline cache if user taps from hub)
+          }
+        }
+      }
+
+      if (mounted) {
+        setStage('hub');
+      }
+    };
+
+    void bootstrap();
+    return () => {
+      mounted = false;
+      unsubscribeAuth();
+    };
+  }, [registerDeviceJoinToGroup]);
+
+  const applySnapshot = (snapshot: AtrilRepertoireSnapshot) => {
+    setSongs(snapshot.songs);
+    setRepertorios(snapshot.repertorios);
+    setRitmosOrder(snapshot.ritmosOrder);
+    setGroupAccess(snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS);
+  };
+
+  const persistSnapshotToCache = (
+    targetSession: WorkspaceSession | null,
+    snapshot: AtrilRepertoireSnapshot,
+    pendingSync = false,
+    syncedBaseline?: AtrilRepertoireSnapshot
+  ) => {
+    if (!targetSession || targetSession.isDemo) return;
+    const now = new Date().toISOString();
+    if (targetSession.mode === 'personal') {
+      const existing = loadPersonalCache();
+      savePersonalCache({
+        title: targetSession.workspaceName || 'Mi Repertorio',
+        spreadsheetId: targetSession.spreadsheetId,
+        spreadsheetUrl: targetSession.spreadsheetUrl,
+        snapshot,
+        syncedSnapshot: pendingSync
+          ? existing?.syncedSnapshot
+          : (syncedBaseline ?? snapshot),
+        updatedAt: now,
+        pendingSync,
+      });
+    } else if (targetSession.spreadsheetId) {
+      const existing = loadGroupCache(targetSession.spreadsheetId);
+      saveGroupCache(targetSession.spreadsheetId, {
+        title: targetSession.workspaceName,
+        spreadsheetId: targetSession.spreadsheetId,
+        spreadsheetUrl: targetSession.spreadsheetUrl,
+        isPublicReadOnly: targetSession.isPublicReadOnly,
+        snapshot,
+        syncedSnapshot: pendingSync
+          ? existing?.syncedSnapshot
+          : (syncedBaseline ?? snapshot),
+        updatedAt: now,
+        pendingSync: targetSession.mode === 'create-group' ? pendingSync : false,
+        lastAccessBlocked: false,
+      });
+    }
+  };
+
+  const handleGoogleSignIn = async (): Promise<string | null> => {
+    setAuthError(null);
+    setHubError(null);
+    setIsAuthBusy(true);
+    try {
+      const existingBound = boundAccount ?? (await loadBoundGoogleAccount());
+      const result = await googleSignIn(existingBound?.email);
+      if (result) {
+        const signedEmail = (result.user.email || '').trim().toLowerCase();
+        if (
+          existingBound &&
+          signedEmail &&
+          signedEmail !== existingBound.email.toLowerCase()
+        ) {
+          await logoutGoogle();
+          setGoogleUser(null);
+          setAccessToken(null);
+          setAuthError(
+            `Este dispositivo está bloqueado y vinculado únicamente a ${existingBound.email}. No se permite cambiar de cuenta.`
+          );
+          return null;
+        }
+
+        if (!existingBound && signedEmail) {
+          const newBound: BoundGoogleAccount = {
+            email: signedEmail,
+            displayName: result.user.displayName || signedEmail,
+            boundAt: new Date().toISOString(),
+          };
+          await saveBoundGoogleAccount(newBound);
+          setBoundAccount(newBound);
+        }
+
+        setGoogleUser(result.user);
+        setAccessToken(result.accessToken);
+
+        // Equalize any cached personal snapshot (two-way merge between offline edits & Google Sheets)
+        const personalCached = loadPersonalCache();
+        if (personalCached?.spreadsheetId) {
+          try {
+            const loaded = await loadSpreadsheetSnapshot(
+              result.accessToken,
+              personalCached.spreadsheetId
+            );
+            const { merged, needsCloudPush } = reconcileAtrilSnapshots({
+              base: personalCached.syncedSnapshot,
+              local: personalCached.snapshot,
+              cloud: loaded.snapshot,
+              hasLocalPendingChanges: Boolean(personalCached.pendingSync),
+            });
+            if (needsCloudPush) {
+              await saveSpreadsheetSnapshot(
+                result.accessToken,
+                personalCached.spreadsheetId,
+                merged
+              );
+            }
+            savePersonalCache({
+              ...personalCached,
+              snapshot: merged,
+              syncedSnapshot: merged,
+              updatedAt: new Date().toISOString(),
+              pendingSync: false,
+            });
+          } catch {
+            // Keep offline cache safely if transient network failure occurs
+          }
+        }
+
+        const groups = await listUserGroupSpreadsheets(result.accessToken);
+        setExistingGroups(groups);
+        saveOwnedGroupsCache(groups);
+
+        if (stage === 'google-connect') {
+          if (pendingSharedGroupRef.current) {
+            const pendingParam = pendingSharedGroupRef.current;
+            pendingSharedGroupRef.current = null;
+            void handleJoinGroup(pendingParam);
+          } else {
+            setStage('hub');
+          }
+        }
+        return result.accessToken;
+      }
+      return null;
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'No se pudo conectar la cuenta de Google.';
+      setAuthError(message);
+      return null;
+    } finally {
+      setIsAuthBusy(false);
+    }
+  };
+
+  const handleActivated = (code: string) => {
+    saveActivationRecord({
+      deviceId,
+      requestCode: code,
+      activated: true,
+      activatedAt: new Date().toISOString(),
+    });
+    setIsActivated(true);
+    setStage(boundAccount || accessToken ? 'hub' : 'google-connect');
+  };
+
+  const handleOpenPersonal = async () => {
+    setHubError(null);
+    setAuthError(null);
+    enterFullscreen();
+
+    if (session?.isDemo && !accessToken) {
+      applySnapshot({
+        songs: [...SEED_SONGS],
+        repertorios: cloneDefaultRepertoires(),
+        ritmosOrder: [...DEFAULT_RITMOS_ORDER],
+      });
+      setSession({
+        mode: 'personal',
+        isAdmin: true,
+        userName: 'MÚSICO',
+        workspaceName: 'Mi Repertorio',
+        spreadsheetId: null,
+        spreadsheetUrl: null,
+        shareInviteUrl: null,
+        isPublicReadOnly: false,
+        isDemo: true,
+      });
+      setStage('workspace');
+      return;
+    }
+
+    const cached = loadPersonalCache();
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    const openFromOfflinePersonalCache = (fallbackCache = cached) => {
+      if (!fallbackCache) return false;
+      applySnapshot(fallbackCache.snapshot);
+      setSession({
+        mode: 'personal',
+        isAdmin: true,
+        userName: activeUserShortName,
+        workspaceName: 'Mi Repertorio',
+        spreadsheetId: fallbackCache.spreadsheetId ?? null,
+        spreadsheetUrl: fallbackCache.spreadsheetUrl ?? null,
+        shareInviteUrl: null,
+        isPublicReadOnly: false,
+      });
+      setStage('workspace');
+      return true;
+    };
+
+    if (isOffline) {
+      if (openFromOfflinePersonalCache()) return;
+      setHubError(
+        'Estás sin conexión y aún no descargaste tu repertorio en este equipo. Conéctate una vez para sincronizarlo.'
+      );
+      return;
+    }
+
+    // Online-first sync: obtain or reuse Google Drive token immediately; fallback to offline cache only if cancelled/blocked
+    let token = accessToken;
+    if (!token) {
+      token = await handleGoogleSignIn();
+      if (!token) {
+        if (openFromOfflinePersonalCache()) {
+          return;
+        }
+        setHubError('Conecta tu cuenta de Google para sincronizar tu repertorio en Drive.');
+        return;
+      }
+    }
+
+    setIsLoadingWorkspace(true);
+    try {
+      await syncQueueRef.current.catch(() => {});
+      const { sheet, createdNew } = await findOrCreatePersonalSpreadsheet(token);
+      if (createdNew) {
+        const initialSnap: AtrilRepertoireSnapshot = {
+          songs: [...SEED_SONGS],
+          repertorios: cloneDefaultRepertoires(),
+          ritmosOrder: [...DEFAULT_RITMOS_ORDER],
+        };
+        applySnapshot(initialSnap);
+        savePersonalCache({
+          title: 'Mi Repertorio',
+          spreadsheetId: sheet.id,
+          spreadsheetUrl:
+            sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
+          snapshot: initialSnap,
+          syncedSnapshot: initialSnap,
+          updatedAt: new Date().toISOString(),
+          pendingSync: false,
+        });
+      } else {
+        const loaded = await loadSpreadsheetSnapshot(token, sheet.id);
+        const latestCached = loadPersonalCache();
+        const { merged, needsCloudPush } = reconcileAtrilSnapshots({
+          base: latestCached?.syncedSnapshot,
+          local: latestCached?.snapshot ?? loaded.snapshot,
+          cloud: loaded.snapshot,
+          hasLocalPendingChanges: Boolean(
+            latestCached?.pendingSync && latestCached.spreadsheetId === sheet.id
+          ),
+        });
+        if (needsCloudPush) {
+          await saveSpreadsheetSnapshot(token, sheet.id, merged);
+        }
+        applySnapshot(merged);
+        savePersonalCache({
+          title: 'Mi Repertorio',
+          spreadsheetId: sheet.id,
+          spreadsheetUrl:
+            sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
+          snapshot: merged,
+          syncedSnapshot: merged,
+          updatedAt: new Date().toISOString(),
+          pendingSync: false,
+        });
+      }
+      setSession({
+        mode: 'personal',
+        isAdmin: true,
+        userName: activeUserShortName,
+        workspaceName: 'Mi Repertorio',
+        spreadsheetId: sheet.id,
+        spreadsheetUrl:
+          sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
+        shareInviteUrl: null,
+        isPublicReadOnly: false,
+      });
+      setStage('workspace');
+    } catch (err) {
+      if (err instanceof GoogleWorkspaceError && err.status === 401) {
+        setAccessToken(null);
+      }
+      if (openFromOfflinePersonalCache()) {
+        return;
+      }
+      setHubError(
+        err instanceof Error ? err.message : 'Error al abrir tu repertorio en Google Drive.'
+      );
+    } finally {
+      setIsLoadingWorkspace(false);
+    }
+  };
+
+  const handleCreateGroup = async (groupName: string) => {
+    setHubError(null);
+    enterFullscreen();
+
+    if (session?.isDemo && !accessToken) {
+      const demoGroupId = `demo-group-sheet-${Date.now()}`;
+      const cleanLabel = `Grupo: ${groupName}`;
+      applySnapshot({
+        songs: [...SEED_SONGS.slice(0, 4)],
+        repertorios: cloneDefaultRepertoires(),
+        ritmosOrder: [...DEFAULT_RITMOS_ORDER],
+        groupAccess: DEFAULT_GROUP_ACCESS,
+      });
+      setExistingGroups((prev) => [
+        { id: demoGroupId, name: `${cleanLabel} - Atril` },
+        ...prev,
+      ]);
+      setSession({
+        mode: 'create-group',
+        isAdmin: true,
+        userName: groupName.toUpperCase(),
+        workspaceName: cleanLabel,
+        spreadsheetId: demoGroupId,
+        spreadsheetUrl: null,
+        shareInviteUrl: `${window.location.origin}/?grupo=${encodeURIComponent(demoGroupId)}`,
+        isPublicReadOnly: true,
+        isDemo: true,
+      });
+      setStage('workspace');
+      return;
+    }
+
+    let token = accessToken;
+    if (!token) {
+      token = await handleGoogleSignIn();
+      if (!token) {
+        setHubError('Conecta tu cuenta de Google para crear un grupo en tu Drive.');
+        return;
+      }
+    }
+
+    setIsLoadingWorkspace(true);
+    try {
+      const sheet = await createGroupSpreadsheet(token, groupName);
+      let linkReady = false;
+      try {
+        await enableGroupLinkSharing(token, sheet.id);
+        linkReady = true;
+      } catch {
+        linkReady = false;
+      }
+      const initialGroupSnap: AtrilRepertoireSnapshot = {
+        songs: [...SEED_SONGS.slice(0, 4)],
+        repertorios: cloneDefaultRepertoires(),
+        ritmosOrder: [...DEFAULT_RITMOS_ORDER],
+        groupAccess: DEFAULT_GROUP_ACCESS,
+      };
+      applySnapshot(initialGroupSnap);
+      setJoinedDevices([]);
+      setBlockedDevices([]);
+      const nextGroups = [sheet, ...existingGroups];
+      setExistingGroups(nextGroups);
+      saveOwnedGroupsCache(nextGroups);
+
+      const sheetUrl =
+        sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+      saveGroupCache(sheet.id, {
+        title: `Grupo: ${groupName}`,
+        spreadsheetId: sheet.id,
+        spreadsheetUrl: sheetUrl,
+        isPublicReadOnly: linkReady,
+        snapshot: initialGroupSnap,
+        syncedSnapshot: initialGroupSnap,
+        updatedAt: new Date().toISOString(),
+        pendingSync: false,
+      });
+
+      setSession({
+        mode: 'create-group',
+        isAdmin: true,
+        userName: activeUserShortName,
+        workspaceName: `Grupo: ${groupName}`,
+        spreadsheetId: sheet.id,
+        spreadsheetUrl: sheetUrl,
+        shareInviteUrl: `${window.location.origin}/?grupo=${encodeURIComponent(sheet.id)}`,
+        isPublicReadOnly: linkReady,
+      });
+      setStage('workspace');
+    } catch (err) {
+      setHubError(err instanceof Error ? err.message : 'No se pudo crear el grupo en Drive.');
+    } finally {
+      setIsLoadingWorkspace(false);
+    }
+  };
+
+  const handleOpenExistingGroup = async (sheet: DriveSheetSummary) => {
+    const cleanName = cleanGroupTitle(sheet.name);
+    const workspaceLabel = `Grupo: ${cleanName}`;
+    enterFullscreen();
+
+    if (session?.isDemo && !accessToken && sheet.id.startsWith('demo-group')) {
+      setSession({
+        mode: 'create-group',
+        isAdmin: true,
+        userName: cleanName.toUpperCase(),
+        workspaceName: workspaceLabel,
+        spreadsheetId: sheet.id,
+        spreadsheetUrl: null,
+        shareInviteUrl: `${window.location.origin}/?grupo=${encodeURIComponent(sheet.id)}`,
+        isPublicReadOnly: true,
+        isDemo: true,
+      });
+      setStage('workspace');
+      return;
+    }
+
+    setHubError(null);
+    const cached = loadGroupCache(sheet.id);
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    const openFromGroupCache = () => {
+      if (!cached) return false;
+      applySnapshot(cached.snapshot);
+      setSession({
+        mode: 'create-group',
+        isAdmin: true,
+        userName: activeUserShortName,
+        workspaceName: workspaceLabel,
+        spreadsheetId: sheet.id,
+        spreadsheetUrl:
+          cached.spreadsheetUrl ??
+          sheet.webViewLink ??
+          `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
+        shareInviteUrl: `${window.location.origin}/?grupo=${encodeURIComponent(sheet.id)}`,
+        isPublicReadOnly: Boolean(cached.isPublicReadOnly),
+      });
+      setStage('workspace');
+      return true;
+    };
+
+    if (isOffline) {
+      if (openFromGroupCache()) return;
+      setHubError('Estás sin conexión y este grupo aún no tiene copia offline.');
+      return;
+    }
+
+    let token = accessToken;
+    if (!token) {
+      token = await handleGoogleSignIn();
+      if (!token) {
+        if (openFromGroupCache()) return;
+        return;
+      }
+    }
+
+    setIsLoadingWorkspace(true);
+    try {
+      await syncQueueRef.current.catch(() => {});
+      const loaded = await loadSpreadsheetSnapshot(token, sheet.id);
+      const latestCached = loadGroupCache(sheet.id);
+      const { merged, needsCloudPush } = reconcileAtrilSnapshots({
+        base: latestCached?.syncedSnapshot,
+        local: latestCached?.snapshot ?? loaded.snapshot,
+        cloud: loaded.snapshot,
+        hasLocalPendingChanges: Boolean(latestCached?.pendingSync),
+      });
+      if (needsCloudPush) {
+        await saveSpreadsheetSnapshot(token, sheet.id, merged);
+      }
+      let snapshotToUse: AtrilRepertoireSnapshot = merged;
+
+      const perms = await listSpreadsheetPermissions(token, sheet.id).catch(() => ({
+        isPublicAnyone: Boolean(cached?.isPublicReadOnly),
+        users: [],
+      }));
+
+      // Merge any server blacklist/member list so the sheet CONFIG stays authoritative too
+      try {
+        const accessRes = await fetch(`/api/groups/${encodeURIComponent(sheet.id)}/access`);
+        if (accessRes.ok) {
+          const srv = (await accessRes.json()) as {
+            joinedDevices?: GroupDeviceEntry[];
+            blockedDevices?: GroupDeviceEntry[];
+            blockedEmails?: string[];
+          };
+          setJoinedDevices(srv.joinedDevices ?? []);
+          const mergedBlockedMap = new Map<string, GroupDeviceEntry>();
+          for (const d of snapshotToUse.groupAccess?.blockedDevices || []) {
+            mergedBlockedMap.set(d.deviceId.toUpperCase(), d);
+          }
+          for (const d of srv.blockedDevices || []) {
+            mergedBlockedMap.set(d.deviceId.toUpperCase(), d);
+          }
+          const mergedBlocked = Array.from(mergedBlockedMap.values());
+          setBlockedDevices(mergedBlocked);
+          const emailSet = new Set(
+            [
+              ...(snapshotToUse.groupAccess?.blockedEmails || []),
+              ...(srv.blockedEmails || []),
+            ]
+              .map((e) => e.trim().toLowerCase())
+              .filter(Boolean)
+          );
+          snapshotToUse = {
+            ...snapshotToUse,
+            groupAccess: {
+              ...(snapshotToUse.groupAccess ?? DEFAULT_GROUP_ACCESS),
+              blockedDevices: mergedBlocked,
+              blockedEmails: Array.from(emailSet),
+            },
+          };
+        }
+      } catch {
+        // Offline / transient network tolerance
+      }
+
+      const sheetUrl =
+        sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+      saveGroupCache(sheet.id, {
+        title: workspaceLabel,
+        spreadsheetId: sheet.id,
+        spreadsheetUrl: sheetUrl,
+        isPublicReadOnly: perms.isPublicAnyone,
+        snapshot: snapshotToUse,
+        syncedSnapshot: snapshotToUse,
+        updatedAt: new Date().toISOString(),
+        pendingSync: false,
+      });
+
+      applySnapshot(snapshotToUse);
+      setSession({
+        mode: 'create-group',
+        isAdmin: true,
+        userName: activeUserShortName,
+        workspaceName: workspaceLabel,
+        spreadsheetId: sheet.id,
+        spreadsheetUrl: sheetUrl,
+        shareInviteUrl: `${window.location.origin}/?grupo=${encodeURIComponent(sheet.id)}`,
+        isPublicReadOnly: perms.isPublicAnyone,
+      });
+      setStage('workspace');
+    } catch (err) {
+      if (err instanceof GoogleWorkspaceError && err.status === 401) {
+        setAccessToken(null);
+      }
+      if (openFromGroupCache()) return;
+      setHubError(err instanceof Error ? err.message : 'No se pudo abrir el grupo.');
+    } finally {
+      setIsLoadingWorkspace(false);
+    }
+  };
+
+  const handleJoinGroup = async (linkOrId: string, memberName?: string) => {
+    setHubError(null);
+    enterFullscreen();
+    const sheetId = extractSpreadsheetId(linkOrId);
+    if (!sheetId) {
+      setHubError(
+        'Enlace inválido. Pega el enlace compartido de ATRIL o de Google Sheets.'
+      );
+      return;
+    }
+
+    if (memberName?.trim()) {
+      saveMemberDisplayName(memberName);
+    }
+    const effectiveName =
+      formatShortPersonName(
+        memberName?.trim() ||
+          googleUser?.displayName ||
+          boundAccount?.displayName ||
+          loadMemberDisplayName()
+      ) || 'Integrante';
+
+    if (session?.isDemo && sheetId.startsWith('demo-group-sheet')) {
+      const accessCheck = checkGroupMemberAccess(
+        groupAccess,
+        activeUserEmail,
+        deviceId
+      );
+      const serverJoin = await registerDeviceJoinToGroup(
+        sheetId,
+        deviceId || 'DEV-DEMO',
+        effectiveName,
+        activeUserEmail ?? undefined
+      );
+      if (!accessCheck.allowed || !serverJoin.allowed) {
+        setHubError(
+          serverJoin.reason ?? accessCheck.reason ?? 'Acceso denegado a este grupo.'
+        );
+        return;
+      }
+      const demoName = 'Grupo Compartido (Solo lectura)';
+      const updatedJoined = saveJoinedGroup({
+        spreadsheetId: sheetId,
+        name: demoName,
+        inviteLink: linkOrId.trim() || sheetId,
+        lastOpenedAt: new Date().toISOString(),
+      });
+      setJoinedGroups(updatedJoined);
+      applySnapshot({
+        songs: [...SEED_SONGS.slice(0, 4)],
+        repertorios: cloneDefaultRepertoires(),
+        ritmosOrder: [...DEFAULT_RITMOS_ORDER],
+        groupAccess,
+      });
+      setSession({
+        mode: 'join-group',
+        isAdmin: false,
+        userName: effectiveName.toUpperCase(),
+        workspaceName: demoName,
+        spreadsheetId: sheetId,
+        spreadsheetUrl: null,
+        shareInviteUrl: null,
+        isPublicReadOnly: true,
+        isDemo: true,
+      });
+      setStage('workspace');
+      return;
+    }
+
+    const cached = loadGroupCache(sheetId);
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    if (isOffline) {
+      if (cached?.lastAccessBlocked) {
+        setHubError(
+          'El administrador retiró tu autorización para este grupo. No puedes ingresar sin nueva autorización.'
+        );
+        return;
+      }
+      const offlineCheck = checkGroupMemberAccess(
+        cached?.snapshot.groupAccess,
+        activeUserEmail,
+        deviceId
+      );
+      if (!offlineCheck.allowed) {
+        setHubError(offlineCheck.reason ?? 'Acceso restringido a este grupo.');
+        return;
+      }
+      if (cached) {
+        applySnapshot(cached.snapshot);
+        setSession({
+          mode: 'join-group',
+          isAdmin: false,
+          userName: effectiveName.toUpperCase(),
+          workspaceName: cached.title,
+          spreadsheetId: sheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+          shareInviteUrl: null,
+          isPublicReadOnly: true,
+        });
+        setStage('workspace');
+        return;
+      }
+      setHubError('Sin conexión. Necesitas abrir el enlace del grupo una vez con internet.');
+      return;
+    }
+
+    setIsLoadingWorkspace(true);
+    try {
+      const loaded = await loadPublicGroupSpreadsheet(sheetId, accessToken);
+      const accessCheck = checkGroupMemberAccess(
+        loaded.snapshot.groupAccess,
+        activeUserEmail,
+        deviceId
+      );
+      const serverJoin = await registerDeviceJoinToGroup(
+        sheetId,
+        deviceId,
+        effectiveName,
+        activeUserEmail ?? undefined
+      );
+      if (!accessCheck.allowed || !serverJoin.allowed) {
+        if (cached) {
+          saveGroupCache(sheetId, { ...cached, lastAccessBlocked: true });
+        }
+        setHubError(
+          serverJoin.reason ??
+            accessCheck.reason ??
+            'No tienes acceso a este grupo porque este dispositivo o cuenta fue bloqueado por el administrador.'
+        );
+        return;
+      }
+      const cleanTitle = cleanGroupTitle(loaded.title);
+      saveGroupCache(sheetId, {
+        title: cleanTitle,
+        spreadsheetId: sheetId,
+        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+        isPublicReadOnly: true,
+        snapshot: loaded.snapshot,
+        updatedAt: new Date().toISOString(),
+        lastAccessBlocked: false,
+      });
+      const updatedJoined = saveJoinedGroup({
+        spreadsheetId: sheetId,
+        name: cleanTitle,
+        inviteLink: linkOrId.trim(),
+        lastOpenedAt: new Date().toISOString(),
+      });
+      setJoinedGroups(updatedJoined);
+      applySnapshot(loaded.snapshot);
+      setSession({
+        mode: 'join-group',
+        isAdmin: false,
+        userName: effectiveName.toUpperCase(),
+        workspaceName: cleanTitle,
+        spreadsheetId: sheetId,
+        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+        shareInviteUrl: null,
+        isPublicReadOnly: true,
+      });
+      setStage('workspace');
+    } catch (err) {
+      if (cached && !cached.lastAccessBlocked) {
+        const offlineCheck = checkGroupMemberAccess(
+          cached.snapshot.groupAccess,
+          activeUserEmail,
+          deviceId
+        );
+        const serverJoin = await registerDeviceJoinToGroup(
+          sheetId,
+          deviceId,
+          effectiveName,
+          activeUserEmail ?? undefined
+        );
+        if (offlineCheck.allowed && serverJoin.allowed) {
+          applySnapshot(cached.snapshot);
+          setSession({
+            mode: 'join-group',
+            isAdmin: false,
+            userName: effectiveName.toUpperCase(),
+            workspaceName: cached.title,
+            spreadsheetId: sheetId,
+            spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+            shareInviteUrl: null,
+            isPublicReadOnly: true,
+          });
+          setStage('workspace');
+          return;
+        }
+      }
+      setHubError(
+        err instanceof Error ? err.message : 'No se pudo abrir el repertorio del grupo.'
+      );
+    } finally {
+      setIsLoadingWorkspace(false);
+    }
+  };
+
+  const syncSnapshotToDrive = async (
+    nextSnapshot: AtrilRepertoireSnapshot,
+    deletedSongBackup?: Song
+  ) => {
+    persistSnapshotToCache(session, nextSnapshot, !accessToken || !navigator.onLine);
+    if (!accessToken || !session?.spreadsheetId || session.isDemo) return;
+    await saveSpreadsheetSnapshot(
+      accessToken,
+      session.spreadsheetId,
+      nextSnapshot,
+      deletedSongBackup
+    );
+    persistSnapshotToCache(session, nextSnapshot, false);
+  };
+
+  const queueBackgroundSync = (
+    nextSnapshot: AtrilRepertoireSnapshot,
+    deletedSongBackup?: Song
+  ) => {
+    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+    persistSnapshotToCache(session, nextSnapshot, isOfflineNow || !accessToken);
+    if (!accessToken || !session?.spreadsheetId || session.isDemo || isOfflineNow) {
+      return;
+    }
+    const token = accessToken;
+    const sheetId = session.spreadsheetId;
+    const sessionCopy = session;
+    pendingSyncCountRef.current += 1;
+    setIsSyncing(true);
+    const run = syncQueueRef.current
+      .catch(() => {})
+      .then(() => saveSpreadsheetSnapshot(token, sheetId, nextSnapshot, deletedSongBackup))
+      .then(() => {
+        persistSnapshotToCache(sessionCopy, nextSnapshot, false);
+      });
+    syncQueueRef.current = run
+      .catch((err) => {
+        persistSnapshotToCache(sessionCopy, nextSnapshot, true);
+        if (err instanceof GoogleWorkspaceError && err.status === 401) {
+          setAccessToken(null);
+        }
+        setHubError(
+          err instanceof Error ? err.message : 'Error guardando cambios en Google Drive.'
+        );
+      })
+      .finally(() => {
+        pendingSyncCountRef.current = Math.max(0, pendingSyncCountRef.current - 1);
+        if (pendingSyncCountRef.current === 0) {
+          setIsSyncing(false);
+        }
+      });
+  };
+
+  const handleReloadFromCloud = async () => {
+    if (!session?.spreadsheetId || session.isDemo) return;
+    setIsSyncing(true);
+    setHubError(null);
+    try {
+      // Ensure any pending background write settles before two-way sync
+      await syncQueueRef.current.catch(() => {});
+
+      if (session.mode === 'join-group') {
+        const loaded = await loadPublicGroupSpreadsheet(session.spreadsheetId, accessToken);
+        const accessCheck = checkGroupMemberAccess(
+          loaded.snapshot.groupAccess,
+          activeUserEmail,
+          deviceId
+        );
+        const serverJoin = await registerDeviceJoinToGroup(
+          session.spreadsheetId,
+          deviceId,
+          formatShortPersonName(loadMemberDisplayName() || boundAccount?.displayName || '') ||
+            'Integrante',
+          activeUserEmail ?? undefined
+        );
+        if (!accessCheck.allowed || !serverJoin.allowed) {
+          const cached = loadGroupCache(session.spreadsheetId);
+          if (cached) {
+            saveGroupCache(session.spreadsheetId, { ...cached, lastAccessBlocked: true });
+          }
+          setHubError(
+            serverJoin.reason ??
+              accessCheck.reason ??
+              'El administrador retiró la autorización de este dispositivo.'
+          );
+          setStage('hub');
+          return;
+        }
+        applySnapshot(loaded.snapshot);
+        persistSnapshotToCache(session, loaded.snapshot, false, loaded.snapshot);
+      } else {
+        let token = accessToken;
+        if (!token) {
+          token = await handleGoogleSignIn();
+        }
+        if (token) {
+          const cached =
+            session.mode === 'personal'
+              ? loadPersonalCache()
+              : loadGroupCache(session.spreadsheetId);
+          const inMemorySnapshot: AtrilRepertoireSnapshot = {
+            songs,
+            repertorios,
+            ritmosOrder,
+            groupAccess,
+          };
+          const loaded = await loadSpreadsheetSnapshot(token, session.spreadsheetId);
+          const { merged, needsCloudPush } = reconcileAtrilSnapshots({
+            base: cached?.syncedSnapshot,
+            local: cached?.pendingSync ? inMemorySnapshot : (cached?.snapshot ?? inMemorySnapshot),
+            cloud: loaded.snapshot,
+            hasLocalPendingChanges: Boolean(cached?.pendingSync),
+          });
+          if (needsCloudPush) {
+            await saveSpreadsheetSnapshot(token, session.spreadsheetId, merged);
+          }
+          applySnapshot(merged);
+          persistSnapshotToCache(session, merged, false, merged);
+        }
+      }
+    } catch (err) {
+      if (err instanceof GoogleWorkspaceError && err.status === 401) {
+        setAccessToken(null);
+      }
+      setHubError(
+        err instanceof Error ? err.message : 'No se pudo sincronizar con Google Sheets.'
+      );
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const handleHubSync = async () => {
+    setHubError(null);
+    setIsLoadingWorkspace(true);
+    try {
+      await syncQueueRef.current.catch(() => {});
+      let token = accessToken;
+      if (!token) {
+        token = await handleGoogleSignIn();
+      }
+      if (!token) return;
+
+      const personalCached = loadPersonalCache();
+      if (personalCached?.spreadsheetId) {
+        const loaded = await loadSpreadsheetSnapshot(token, personalCached.spreadsheetId);
+        const { merged, needsCloudPush } = reconcileAtrilSnapshots({
+          base: personalCached.syncedSnapshot,
+          local: personalCached.snapshot,
+          cloud: loaded.snapshot,
+          hasLocalPendingChanges: Boolean(personalCached.pendingSync),
+        });
+        if (needsCloudPush) {
+          await saveSpreadsheetSnapshot(token, personalCached.spreadsheetId, merged);
+        }
+        savePersonalCache({
+          ...personalCached,
+          snapshot: merged,
+          syncedSnapshot: merged,
+          updatedAt: new Date().toISOString(),
+          pendingSync: false,
+        });
+      }
+
+      const groups = await listUserGroupSpreadsheets(token);
+      setExistingGroups(groups);
+      saveOwnedGroupsCache(groups);
+
+      for (const g of groups) {
+        const gCache = loadGroupCache(g.id);
+        if (!gCache) continue;
+        const loadedG = await loadSpreadsheetSnapshot(token, g.id);
+        const { merged: mergedG, needsCloudPush: pushG } = reconcileAtrilSnapshots({
+          base: gCache.syncedSnapshot,
+          local: gCache.snapshot,
+          cloud: loadedG.snapshot,
+          hasLocalPendingChanges: Boolean(gCache.pendingSync),
+        });
+        if (pushG) {
+          await saveSpreadsheetSnapshot(token, g.id, mergedG);
+        }
+        saveGroupCache(g.id, {
+          ...gCache,
+          snapshot: mergedG,
+          syncedSnapshot: mergedG,
+          updatedAt: new Date().toISOString(),
+          pendingSync: false,
+        });
+      }
+    } catch (err) {
+      if (err instanceof GoogleWorkspaceError && err.status === 401) {
+        setAccessToken(null);
+      }
+      setHubError(
+        err instanceof Error ? err.message : 'No se pudo sincronizar con Google Drive.'
+      );
+    } finally {
+      setIsLoadingWorkspace(false);
+    }
+  };
+
+  const handleSaveSong = async (draft: {
+    id?: string;
+    titulo: string;
+    tonoOriginal: string;
+    modalidad: string;
+    genero: string;
+    ritmo: string;
+    letraConAcordes: string;
+  }): Promise<Song | null> => {
+    if (!session?.isAdmin) return null;
+
+    let finalId = draft.id;
+    if (!finalId) {
+      let maxId = 0;
+      for (const s of songs) {
+        const num = parseInt(String(s.id), 10);
+        if (!Number.isNaN(num) && num > maxId) maxId = num;
+      }
+      finalId = String(maxId + 1);
+    }
+
+    const existing = songs.find((s) => String(s.id) === String(finalId));
+    const songObj: Song = {
+      id: finalId,
+      orden: existing ? existing.orden : songs.length + 1,
+      titulo: draft.titulo,
+      tonoOriginal: draft.tonoOriginal,
+      modalidad: draft.modalidad,
+      genero: draft.genero,
+      ritmo: draft.ritmo,
+      letraConAcordes: draft.letraConAcordes,
+      tonosCantantes: existing ? { ...existing.tonosCantantes } : {},
+    };
+
+    const nextSongs = existing
+      ? songs.map((s) => (String(s.id) === String(finalId) ? songObj : s))
+      : [...songs, songObj];
+
+    // Silent background save (offline cache + cloud queue)
+    setSongs(nextSongs);
+    queueBackgroundSync({
+      songs: nextSongs,
+      repertorios,
+      ritmosOrder,
+      groupAccess,
+    });
+
+    return songObj;
+  };
+
+  const handleDeleteSong = (song: Song) => {
+    if (!session?.isAdmin) return;
+    const nextSongs = songs.filter((s) => String(s.id) !== String(song.id));
+    setConfirmDialog({
+      isOpen: true,
+      title: `Eliminar "${song.titulo}"`,
+      message:
+        accessToken && session.spreadsheetId && !session.isDemo
+          ? `Se moverá "${song.titulo}" a PAPELERA_ELIMINADAS y se actualizará tu hoja de Google Sheets.`
+          : `¿Estás seguro que deseas eliminar "${song.titulo}"?`,
+      confirmLabel: 'Sí, Eliminar',
+      tone: 'danger',
+      onConfirm: async () => {
+        setIsConfirmBusy(true);
+        try {
+          setSongs(nextSongs);
+          const nextSnap: AtrilRepertoireSnapshot = {
+            songs: nextSongs,
+            repertorios,
+            ritmosOrder,
+            groupAccess,
+          };
+          persistSnapshotToCache(session, nextSnap, !accessToken || !navigator.onLine);
+          if (accessToken && session.spreadsheetId && !session.isDemo) {
+            await syncSnapshotToDrive(nextSnap, song);
+          }
+          setConfirmDialog((d) => ({ ...d, isOpen: false }));
+        } finally {
+          setIsConfirmBusy(false);
+        }
+      },
+    });
+  };
+
+  const handleUpdateSingerKey = (songId: string, singerName: string, tono: string | null) => {
+    if (!session?.isAdmin) return;
+    const nextSongs = songs.map((s) => {
+      if (String(s.id) !== String(songId)) return s;
+      const nextTonos = { ...(s.tonosCantantes || {}) };
+      if (tono === null) {
+        delete nextTonos[singerName.toUpperCase()];
+      } else {
+        nextTonos[singerName.toUpperCase()] = tono.toUpperCase();
+      }
+      return { ...s, tonosCantantes: nextTonos };
+    });
+
+    setSongs(nextSongs);
+    queueBackgroundSync({
+      songs: nextSongs,
+      repertorios,
+      ritmosOrder,
+      groupAccess,
+    });
+  };
+
+  const handleSaveRepertorios = (nextReps: RepertoriosMap) => {
+    if (!session?.isAdmin) return;
+    setRepertorios(nextReps);
+    queueBackgroundSync({
+      songs,
+      repertorios: nextReps,
+      ritmosOrder,
+      groupAccess,
+    });
+  };
+
+  const handleDeleteRepertorio = (repId: string, onDeleted?: () => void) => {
+    if (!session?.isAdmin) return;
+    const keys = Object.keys(repertorios);
+    if (keys.length <= 1) return;
+    const target = repertorios[repId];
+    if (!target) return;
+
+    setConfirmDialog({
+      isOpen: true,
+      title: `Eliminar repertorio "${target.nombre}"`,
+      message: `¿Estás seguro que deseas eliminar el repertorio "${target.nombre}"? Las canciones seguirán guardadas en tu cancionero.`,
+      confirmLabel: 'Sí, Eliminar',
+      tone: 'danger',
+      onConfirm: () => {
+        const nextReps: RepertoriosMap = { ...repertorios };
+        delete nextReps[repId];
+        setRepertorios(nextReps);
+        queueBackgroundSync({
+          songs,
+          repertorios: nextReps,
+          ritmosOrder,
+          groupAccess,
+        });
+        setConfirmDialog((d) => ({ ...d, isOpen: false }));
+        onDeleted?.();
+      },
+    });
+  };
+
+  const handleSaveSongsOrder = (nextSongs: Song[]) => {
+    if (!session?.isAdmin) return;
+    setSongs(nextSongs);
+    queueBackgroundSync({
+      songs: nextSongs,
+      repertorios,
+      ritmosOrder,
+      groupAccess,
+    });
+  };
+
+  const handleSaveRitmosOrder = (nextOrder: string[]) => {
+    if (!session?.isAdmin) return;
+    setRitmosOrder(nextOrder);
+    queueBackgroundSync({
+      songs,
+      repertorios,
+      ritmosOrder: nextOrder,
+      groupAccess,
+    });
+  };
+
+  const handleLoadSourceSongs = useCallback(
+    async (sourceGroupId?: string): Promise<Song[]> => {
+      if (session?.mode === 'personal') {
+        if (session.isDemo && !accessToken) {
+          return [...SEED_SONGS.slice(0, 4)];
+        }
+        if (!sourceGroupId) {
+          throw new Error('Selecciona un grupo para copiar canciones.');
+        }
+        if (accessToken) {
+          const loaded = await loadSpreadsheetSnapshot(accessToken, sourceGroupId);
+          return loaded.snapshot.songs;
+        }
+        const cachedGroup = loadGroupCache(sourceGroupId);
+        if (cachedGroup) return cachedGroup.snapshot.songs;
+        throw new Error('Sincroniza con Google Drive para leer canciones de este grupo.');
+      }
+
+      if (session?.isDemo && !accessToken) {
+        return [...SEED_SONGS];
+      }
+      if (accessToken) {
+        const { sheet } = await findOrCreatePersonalSpreadsheet(accessToken);
+        const loaded = await loadSpreadsheetSnapshot(accessToken, sheet.id);
+        return loaded.snapshot.songs;
+      }
+      const cachedPersonal = loadPersonalCache();
+      if (cachedPersonal) return cachedPersonal.snapshot.songs;
+      throw new Error('Sincroniza tu cuenta de Google para acceder a Mi Repertorio.');
+    },
+    [accessToken, session?.isDemo, session?.mode]
+  );
+
+  const handleImportSongsFromModal = (chosenSongs: Song[]) => {
+    if (!session?.isAdmin || chosenSongs.length === 0) return;
+    let maxId = 0;
+    for (const s of songs) {
+      const num = parseInt(String(s.id), 10);
+      if (!Number.isNaN(num) && num > maxId) maxId = num;
+    }
+    const baseOrden = songs.length;
+    const imported: Song[] = chosenSongs.map((s, idx) => ({
+      ...s,
+      id: String(maxId + idx + 1),
+      orden: baseOrden + idx + 1,
+      tonosCantantes: { ...(s.tonosCantantes || {}) },
+    }));
+    const nextSongs = [...songs, ...imported];
+    setSongs(nextSongs);
+    queueBackgroundSync({
+      songs: nextSongs,
+      repertorios,
+      ritmosOrder,
+      groupAccess,
+    });
+  };
+
+  const handleRefreshAccessLists = useCallback(async () => {
+    if (!session?.spreadsheetId) return;
+    try {
+      const res = await fetch(
+        `/api/groups/${encodeURIComponent(session.spreadsheetId)}/access`
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        joinedDevices?: GroupDeviceEntry[];
+        blockedDevices?: GroupDeviceEntry[];
+      };
+      setJoinedDevices(data.joinedDevices ?? []);
+      const serverBlocked = data.blockedDevices ?? [];
+      const mergedMap = new Map<string, GroupDeviceEntry>();
+      for (const d of groupAccess.blockedDevices || []) {
+        mergedMap.set(d.deviceId.toUpperCase(), d);
+      }
+      for (const d of serverBlocked) {
+        mergedMap.set(d.deviceId.toUpperCase(), d);
+      }
+      setBlockedDevices(Array.from(mergedMap.values()));
+    } catch {
+      // ignore network glitches
+    }
+  }, [session?.spreadsheetId, groupAccess.blockedDevices]);
+
+  const handleEnablePublicSharing = async () => {
+    if (!session?.spreadsheetId) return;
+    setIsEnablingShare(true);
+    try {
+      const nextAccess: GroupAccessConfig = {
+        ...groupAccess,
+        restrictedToMembers: false,
+      };
+      if (accessToken && !session.isDemo) {
+        await enableGroupLinkSharing(accessToken, session.spreadsheetId);
+        await syncSnapshotToDrive({
+          songs,
+          repertorios,
+          ritmosOrder,
+          groupAccess: nextAccess,
+        });
+      }
+      setGroupAccess(nextAccess);
+      setSession((prev) => (prev ? { ...prev, isPublicReadOnly: true } : prev));
+    } finally {
+      setIsEnablingShare(false);
+    }
+  };
+
+  const handleBlockGroupDevice = (device: GroupDeviceEntry) => {
+    if (!session?.spreadsheetId) return;
+    const sheetId = session.spreadsheetId;
+    setConfirmDialog({
+      isOpen: true,
+      title: `Quitar autorización a "${device.name || device.deviceId}"`,
+      message: `El dispositivo (${device.deviceId}) pasará a la Lista Negra del grupo y no podrá volver a entrar aunque tenga el enlace.`,
+      confirmLabel: 'Sí, Quitar autorización',
+      tone: 'danger',
+      onConfirm: async () => {
+        setIsConfirmBusy(true);
+        try {
+          const res = await fetch(
+            `/api/groups/${encodeURIComponent(sheetId)}/block`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(device),
+            }
+          );
+          const data = res.ok
+            ? ((await res.json()) as {
+                joinedDevices?: GroupDeviceEntry[];
+                blockedDevices?: GroupDeviceEntry[];
+                blockedEmails?: string[];
+              })
+            : {};
+          const nextJoined =
+            data.joinedDevices ??
+            joinedDevices.filter(
+              (d) => d.deviceId.toUpperCase() !== device.deviceId.toUpperCase()
+            );
+          const nextBlocked = data.blockedDevices ?? [
+            device,
+            ...blockedDevices.filter(
+              (d) => d.deviceId.toUpperCase() !== device.deviceId.toUpperCase()
+            ),
+          ];
+          const emailSet = new Set(
+            [
+              ...(groupAccess.blockedEmails || []),
+              ...(data.blockedEmails || []),
+              ...(device.email ? [device.email] : []),
+            ]
+              .map((e) => e.trim().toLowerCase())
+              .filter(Boolean)
+          );
+          setJoinedDevices(nextJoined);
+          setBlockedDevices(nextBlocked);
+
+          const nextAccess: GroupAccessConfig = {
+            ...groupAccess,
+            blockedDevices: nextBlocked,
+            blockedEmails: Array.from(emailSet),
+          };
+          setGroupAccess(nextAccess);
+          const nextSnap: AtrilRepertoireSnapshot = {
+            songs,
+            repertorios,
+            ritmosOrder,
+            groupAccess: nextAccess,
+          };
+          persistSnapshotToCache(session, nextSnap, !accessToken || !navigator.onLine);
+          if (accessToken && !session.isDemo) {
+            await syncSnapshotToDrive(nextSnap);
+          }
+          setConfirmDialog((d) => ({ ...d, isOpen: false }));
+        } finally {
+          setIsConfirmBusy(false);
+        }
+      },
+    });
+  };
+
+  const handleUnblockGroupDevice = async (device: GroupDeviceEntry) => {
+    if (!session?.spreadsheetId) return;
+    const sheetId = session.spreadsheetId;
+    const res = await fetch(
+      `/api/groups/${encodeURIComponent(sheetId)}/unblock`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: device.deviceId, email: device.email }),
+      }
+    );
+    const data = res.ok
+      ? ((await res.json()) as {
+          joinedDevices?: GroupDeviceEntry[];
+          blockedDevices?: GroupDeviceEntry[];
+          blockedEmails?: string[];
+        })
+      : {};
+    const nextBlocked =
+      data.blockedDevices ??
+      blockedDevices.filter(
+        (d) => d.deviceId.toUpperCase() !== device.deviceId.toUpperCase()
+      );
+    const removedEmail = (device.email || '').trim().toLowerCase();
+    const nextBlockedEmails =
+      data.blockedEmails ??
+      (groupAccess.blockedEmails || []).filter(
+        (e) => e.trim().toLowerCase() !== removedEmail
+      );
+    setBlockedDevices(nextBlocked);
+    if (data.joinedDevices) setJoinedDevices(data.joinedDevices);
+
+    const nextAccess: GroupAccessConfig = {
+      ...groupAccess,
+      blockedDevices: nextBlocked,
+      blockedEmails: nextBlockedEmails,
+    };
+    setGroupAccess(nextAccess);
+    queueBackgroundSync({
+      songs,
+      repertorios,
+      ritmosOrder,
+      groupAccess: nextAccess,
+    });
+  };
+
+  if (stage === 'loading') {
+    return (
+      <div className="min-h-screen bg-slate-100 dark:bg-slate-950 flex items-center justify-center text-sm text-slate-600 dark:text-slate-400">
+        Cargando ATRIL...
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {stage === 'activation' && (
+        <ActivationScreen
+          deviceId={deviceId}
+          generatedCode={generatedCode}
+          isDark={isDark}
+          onToggleTheme={() => setIsDark((d) => !d)}
+          onActivated={handleActivated}
+        />
+      )}
+
+      {stage === 'google-connect' && (
+        <GoogleConnectScreen
+          isConnecting={isAuthBusy}
+          errorMsg={authError}
+          lockedEmail={boundAccount?.email ?? null}
+          isDark={isDark}
+          onToggleTheme={() => setIsDark((d) => !d)}
+          onSignIn={() => {
+            void handleGoogleSignIn();
+          }}
+        />
+      )}
+
+      {stage === 'hub' && (
+        <ModeHubScreen
+          userEmail={googleUser?.email ?? boundAccount?.email ?? null}
+          userName={googleUser?.displayName ?? boundAccount?.displayName ?? null}
+          isOnline={isOnline}
+          hasLiveToken={Boolean(accessToken)}
+          hasPendingSync={Boolean(loadPersonalCache()?.pendingSync)}
+          defaultMemberName={loadMemberDisplayName()}
+          isDark={isDark}
+          onToggleTheme={() => setIsDark((d) => !d)}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={handleToggleFullscreen}
+          existingGroups={existingGroups}
+          joinedGroups={joinedGroups}
+          isLoadingAction={isLoadingWorkspace || isAuthBusy}
+          errorMsg={hubError || authError}
+          onOpenPersonal={() => {
+            void handleOpenPersonal();
+          }}
+          onCreateGroup={(name) => {
+            void handleCreateGroup(name);
+          }}
+          onOpenExistingGroup={(sheet) => {
+            void handleOpenExistingGroup(sheet);
+          }}
+          onJoinGroup={(link, memberName) => {
+            void handleJoinGroup(link, memberName);
+          }}
+          onRemoveJoinedGroup={(sheetId) => {
+            setJoinedGroups(removeJoinedGroup(sheetId));
+          }}
+          onOpenLicenseInfo={() => setLicenseModalOpen(true)}
+          onConnectGoogle={() => {
+            void handleHubSync();
+          }}
+        />
+      )}
+
+      {stage === 'workspace' && session && (
+        <AtrilWorkspace
+          session={session}
+          isOnline={isOnline}
+          songs={songs}
+          repertorios={repertorios}
+          ritmosOrder={ritmosOrder}
+          isSyncing={isSyncing}
+          isDark={isDark}
+          onToggleTheme={() => setIsDark((d) => !d)}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={handleToggleFullscreen}
+          onReloadFromCloud={() => {
+            void handleReloadFromCloud();
+          }}
+          onBackToHub={() => setStage('hub')}
+          onOpenShareModal={() => setShareModalOpen(true)}
+          onOpenImportModal={
+            session.isAdmin &&
+            (session.mode === 'create-group' ||
+              (session.mode === 'personal' && existingGroups.length > 0))
+              ? () => setImportPersonalModalOpen(true)
+              : undefined
+          }
+          importButtonLabel={
+            session.mode === 'personal' ? 'De un Grupo' : 'De Mi Repertorio'
+          }
+          onSaveSong={handleSaveSong}
+          onDeleteSong={handleDeleteSong}
+          onUpdateSingerKey={handleUpdateSingerKey}
+          onSaveRepertorios={handleSaveRepertorios}
+          onDeleteRepertorio={handleDeleteRepertorio}
+          onSaveSongsOrder={handleSaveSongsOrder}
+          onSaveRitmosOrder={handleSaveRitmosOrder}
+        />
+      )}
+
+      <ShareGroupModal
+        isOpen={shareModalOpen}
+        groupName={session?.workspaceName ?? ''}
+        spreadsheetId={session?.spreadsheetId ?? null}
+        spreadsheetUrl={session?.spreadsheetUrl ?? null}
+        isPublicReadOnly={Boolean(session?.isPublicReadOnly)}
+        isEnablingShare={isEnablingShare}
+        joinedDevices={joinedDevices}
+        blockedDevices={blockedDevices}
+        onRefreshAccessLists={handleRefreshAccessLists}
+        onEnablePublicSharing={handleEnablePublicSharing}
+        onBlockDevice={handleBlockGroupDevice}
+        onUnblockDevice={handleUnblockGroupDevice}
+        onClose={() => setShareModalOpen(false)}
+      />
+
+      <ImportFromPersonalModal
+        isOpen={importPersonalModalOpen}
+        direction={session?.mode === 'personal' ? 'to-personal' : 'to-group'}
+        sourceGroups={existingGroups}
+        onLoadSongs={handleLoadSourceSongs}
+        existingTargetSongs={songs}
+        onImportSongs={handleImportSongsFromModal}
+        onClose={() => setImportPersonalModalOpen(false)}
+      />
+
+      <LicenseInfoModal
+        isOpen={licenseModalOpen}
+        isActivated={isActivated}
+        activationCode={generatedCode}
+        onClose={() => setLicenseModalOpen(false)}
+      />
+
+      <ConfirmActionDialog
+        dialog={confirmDialog}
+        isBusy={isConfirmBusy}
+        onClose={() => setConfirmDialog((d) => ({ ...d, isOpen: false }))}
+      />
+    </>
+  );
+}

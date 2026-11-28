@@ -1,0 +1,832 @@
+/**
+ * Atril Profesional de Músicos - Backend Apps Script (Modo Híbrido & API Externa)
+ */
+
+const CACHE_KEY = 'atrilCacheData_v4';
+
+function doGet(e) {
+  try {
+    const action = e && e.parameter ? e.parameter.action : null;
+    
+    if (action === 'login') {
+      const clave = e.parameter.clave || e.parameter.password || '';
+      const result = loginUser(clave);
+      return ContentService.createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    if (action === 'getInitialData') {
+      const rawForzar = e.parameter.forzar !== undefined ? e.parameter.forzar : e.parameter.forzarActualizacion;
+      const forzar = rawForzar === 'true' || rawForzar === true || rawForzar === '1' || rawForzar === 1;
+      const data = getInitialData(forzar);
+      return ContentService.createTextOutput(JSON.stringify(data))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+    
+    return HtmlService.createTemplateFromFile('index')
+      .evaluate()
+      .setTitle('Atril Profesional de Músicos')
+      .addMetaTag('viewport', 'viewport-fit=cover, width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no')
+      .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  } catch (err) {
+    const data = getInitialData(true);
+    return ContentService.createTextOutput(JSON.stringify(data))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+function doPost(e) {
+  try {
+    let contents = {};
+    if (e && e.postData && e.postData.contents) {
+      try {
+        contents = JSON.parse(e.postData.contents);
+      } catch (parseErr) {
+        return ContentService.createTextOutput(JSON.stringify({ 
+          status: 'ERROR', 
+          error: 'JSON de entrada no válido: ' + parseErr.message 
+        })).setMimeType(ContentService.MimeType.JSON);
+      }
+    }
+    
+    const action = contents.action;
+    let result = null;
+
+    // 1. INICIO DE SESIÓN / VALIDACIÓN DE PIN
+    if (action === 'login' || action === 'loginUser' || action === 'verificarPassword') {
+      const clave = contents.pin || contents.clave || contents.password || contents.payload || '';
+      result = loginUser(clave);
+
+    // 2. CARGA DE DATOS INICIALES
+    } else if (action === 'getInitialData') {
+      const rawForzar = contents.forzarActualizacion !== undefined ? contents.forzarActualizacion : contents.forzar;
+      const forzar = rawForzar === true || rawForzar === 'true' || rawForzar === 1 || rawForzar === '1';
+      result = getInitialData(forzar);
+
+    // 3. GUARDAR / EDITAR CANCIÓN
+    } else if (action === 'saveSongData') {
+      result = saveSongData(contents.payload || {}, contents.songId);
+
+    // 4. ELIMINAR CANCIÓN
+    } else if (action === 'deleteSong') {
+      result = deleteSong(contents.songId);
+
+    // 5. GUARDAR REPERTORIOS
+    } else if (action === 'saveRepertorios') {
+      // Lee los repertorios sin importar si vienen directos o anidados en payload
+      const repertoriosAProcesar = contents.repertoriosObj || (contents.payload ? contents.payload.repertoriosObj : {}) || {};
+      result = saveRepertorios(repertoriosAProcesar);
+
+    // 6. GUARDAR ORDEN DE CANCIONES
+    } else if (action === 'saveSongsOrder') {
+      result = saveSongsOrder(contents.orderedIds || []);
+
+    // 7. GUARDAR ORDEN DE RITMOS
+    } else if (action === 'saveRitmoOrder') {
+      result = saveRitmoOrder(contents.orderArray || contents.payload || []);
+
+    // 8. ACCIÓN POR DEFECTO
+    } else {
+      result = getInitialData(false);
+    }
+
+    return ContentService.createTextOutput(JSON.stringify(result))
+      .setMimeType(ContentService.MimeType.JSON);
+
+  } catch(err) {
+    return ContentService.createTextOutput(JSON.stringify({ 
+      status: 'ERROR', 
+      success: false, 
+      error: err.toString() 
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+function getSpreadsheet() {
+  return SpreadsheetApp.getActiveSpreadsheet();
+}
+
+/**
+ * Función auxiliar para leer usuarios de la pestaña CONTRASEÑA de forma segura
+ */
+function obtenerUsuariosDeHoja(ss) {
+  let sheetPass = ss.getSheetByName("CONTRASEÑA");
+  if (!sheetPass) {
+    sheetPass = ss.insertSheet("CONTRASEÑA");
+    sheetPass.appendRow(["PIN", "NOMBRE", "ROL"]);
+    sheetPass.appendRow(["1234", "Administrador", "admin"]);
+    sheetPass.appendRow(["4567", "Músico", "musico"]);
+  }
+
+  const dataPines = sheetPass.getDataRange().getDisplayValues();
+  const usuarios = [];
+
+  if (dataPines.length === 0) return usuarios;
+
+  const primeraFilaStr = dataPines[0].join(' ').toUpperCase();
+  const tieneEncabezados = primeraFilaStr.includes("PIN") || 
+                          primeraFilaStr.includes("CONTRASEÑA") || 
+                          primeraFilaStr.includes("NOMBRE") || 
+                          primeraFilaStr.includes("ROL") || 
+                          primeraFilaStr.includes("PASS") || 
+                          primeraFilaStr.includes("CLAVE");
+
+  let idxPin = 0;
+  let idxNombre = 1;
+  let idxRol = 2;
+  let filaInicio = 0;
+
+  if (tieneEncabezados) {
+    filaInicio = 1;
+    const headersPass = dataPines[0].map(h => String(h || '').trim().toUpperCase());
+    
+    const fPin = headersPass.findIndex(h => h.includes("PIN") || h.includes("CONTRASEÑA") || h.includes("PASS") || h.includes("CLAVE"));
+    if (fPin !== -1) idxPin = fPin;
+
+    const fNombre = headersPass.findIndex(h => h.includes("NOMBRE") || h.includes("USUARIO"));
+    if (fNombre !== -1) idxNombre = fNombre;
+
+    const fRol = headersPass.findIndex(h => h.includes("ROL") || h.includes("PERMISO"));
+    if (fRol !== -1) idxRol = fRol;
+  }
+
+  for (let i = filaInicio; i < dataPines.length; i++) {
+    const row = dataPines[i];
+    const pin = String(row[idxPin] || '').trim();
+    const nombre = String(row[idxNombre] || '').trim();
+    const rol = String(row[idxRol] || 'musico').trim().toLowerCase();
+
+    if (pin) {
+      usuarios.push({
+        pin: pin,
+        nombre: nombre || 'Usuario',
+        rol: rol.includes('admin') ? 'admin' : 'musico'
+      });
+    }
+  }
+
+  return usuarios;
+}
+
+function login(clave) { return loginUser(clave); }
+function verificarPassword(clave) { return loginUser(clave); }
+function verificarPIN(clave) { return loginUser(clave); }
+
+function loginUser(claveIngresada) {
+  try {
+    const inputLimpio = String(claveIngresada || '').trim();
+    if (!inputLimpio) {
+      return { status: "ERROR", message: "Por favor ingresa un PIN o clave válida." };
+    }
+
+    const ss = getSpreadsheet();
+    const usuarios = obtenerUsuariosDeHoja(ss);
+    const usuarioEncontrado = usuarios.find(u => String(u.pin).trim() === inputLimpio);
+
+    if (usuarioEncontrado) {
+      const initialData = getInitialData(true);
+      return {
+        status: "SUCCESS",
+        rol: usuarioEncontrado.rol,
+        nombre: usuarioEncontrado.nombre,
+        usuarios: usuarios,
+        canciones: initialData.songs || [],
+        repertorios: initialData.repertorios || {},
+        ritmosOrder: initialData.ritmosOrder || []
+      };
+    } else {
+      return {
+        status: "ERROR",
+        message: "PIN o Clave incorrecta"
+      };
+    }
+
+  } catch (error) {
+    console.error("Error en loginUser:", error);
+    return { status: "ERROR", message: "Error interno al verificar credenciales: " + error.message };
+  }
+}
+
+function getInitialData(forzarActualizacion) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const ss = getSpreadsheet();
+
+    let sheetConfig = ss.getSheetByName("CONFIG");
+    let ritmosOrder = [];
+    if (!sheetConfig) {
+      sheetConfig = ss.insertSheet("CONFIG");
+      sheetConfig.appendRow(["CLAVE", "VALOR"]);
+    } else {
+      const dataConfig = sheetConfig.getDataRange().getValues();
+      for (let i = 1; i < dataConfig.length; i++) {
+        const clave = String(dataConfig[i][0] || '').trim().toLowerCase();
+        if (clave === 'ritmo_order' || clave === 'ritmosorder') {
+          const rawVal = dataConfig[i][1];
+          if (Array.isArray(rawVal)) {
+            ritmosOrder = rawVal;
+          } else if (typeof rawVal === 'string' && rawVal.trim()) {
+            const str = rawVal.trim();
+            if (str.startsWith('[')) {
+              try { ritmosOrder = JSON.parse(str); } catch(e) { ritmosOrder = []; }
+            } else {
+              ritmosOrder = str.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    const usuarios = obtenerUsuariosDeHoja(ss);
+
+    if (forzarActualizacion) {
+      limpiarCacheManual();
+    } else {
+      try {
+        const cachedData = cache.get(CACHE_KEY);
+        if (cachedData) {
+          const parsed = JSON.parse(cachedData);
+          if (parsed && Array.isArray(parsed.songs) && parsed.songs.length > 0) {
+            parsed.ritmosOrder = ritmosOrder;
+            parsed.usuarios = usuarios;
+            return parsed;
+          }
+        }
+      } catch (cErr) {
+        console.warn("Error leyendo caché:", cErr);
+      }
+    }
+
+    let sheetCancionero = ss.getSheetByName("CANCIONERO");
+    if (!sheetCancionero) {
+      sheetCancionero = ss.insertSheet("CANCIONERO");
+      sheetCancionero.appendRow(["ID", "ORDEN", "TITULO", "TONO_ORIGINAL", "MODALIDAD", "GENERO", "RITMO", "ESTRUCTURA"]);
+    }
+
+    const songs = [];
+    const data = sheetCancionero.getDataRange().getValues();
+
+    if (data.length > 1) {
+      const headers = data[0].map(h => String(h || '').trim().toUpperCase());
+      
+      const idxId = headers.indexOf("ID") !== -1 ? headers.indexOf("ID") : 0;
+      const idxOrden = headers.indexOf("ORDEN") !== -1 ? headers.indexOf("ORDEN") : 1;
+      const idxTitulo = headers.indexOf("TITULO") !== -1 ? headers.indexOf("TITULO") : 2;
+      const idxTono = headers.indexOf("TONO_ORIGINAL") !== -1 ? headers.indexOf("TONO_ORIGINAL") : (headers.indexOf("TONO") !== -1 ? headers.indexOf("TONO") : 3);
+      const idxModalidad = headers.indexOf("MODALIDAD") !== -1 ? headers.indexOf("MODALIDAD") : 4;
+      const idxGenero = headers.indexOf("GENERO") !== -1 ? headers.indexOf("GENERO") : 5;
+      const idxRitmo = headers.indexOf("RITMO") !== -1 ? headers.indexOf("RITMO") : 6;
+      const idxLetra = headers.indexOf("ESTRUCTURA") !== -1 ? headers.indexOf("ESTRUCTURA") : (headers.indexOf("LETRA") !== -1 ? headers.indexOf("LETRA") : 7);
+
+      for (let i = 1; i < data.length; i++) {
+        const row = data[i];
+        const idVal = row[idxId] !== undefined && row[idxId] !== null ? String(row[idxId]).trim() : '';
+        const tituloVal = row[idxTitulo] !== undefined && row[idxTitulo] !== null ? String(row[idxTitulo]).trim() : '';
+        
+        if (!idVal && !tituloVal) continue;
+
+        songs.push({
+          id: idVal,
+          orden: Number(row[idxOrden]) || i,
+          titulo: tituloVal,
+          tonoOriginal: String(row[idxTono] || 'C').trim(),
+          modalidad: String(row[idxModalidad] || 'MAYOR').trim(),
+          genero: String(row[idxGenero] || '').trim(),
+          ritmo: String(row[idxRitmo] || '').trim(),
+          letraConAcordes: String(row[idxLetra] || ''),
+          tonosCantantes: {}
+        });
+      }
+    }
+
+    songs.sort((a, b) => a.orden - b.orden);
+
+    let sheetTonos = ss.getSheetByName("TONOS CANTANTES");
+    if (!sheetTonos) {
+      sheetTonos = ss.insertSheet("TONOS CANTANTES");
+      sheetTonos.appendRow(["ID", "CANTANTE", "TONO"]);
+    } else {
+      const dataTonos = sheetTonos.getDataRange().getValues();
+      for (let i = 1; i < dataTonos.length; i++) {
+        const row = dataTonos[i];
+        const songId = String(row[0] || '').trim();
+        const cantante = String(row[1] || '').toUpperCase().trim();
+        const tono = String(row[2] || '').toUpperCase().trim();
+        if (songId && cantante && tono) {
+          const song = songs.find(s => String(s.id) === songId);
+          if (song) {
+            if (!song.tonosCantantes) song.tonosCantantes = {};
+            song.tonosCantantes[cantante] = tono;
+          }
+        }
+      }
+    }
+
+    let sheetRepertorios = ss.getSheetByName("REPERTORIOS");
+    if (!sheetRepertorios) {
+      sheetRepertorios = ss.insertSheet("REPERTORIOS");
+      sheetRepertorios.appendRow(["ID_REPERTORIO", "NOMBRE", "CANTANTE", "CANCIONES", "CANTANTES_CANCIONES", "COLORES"]); // ⬅️ Actualizado aquí
+    }
+
+    const repertorios = {
+      rep1: { nombre: 'REPERTORIO 1', cantante: '', canciones: [], cantantesCanciones: {}, colores: {} },
+      rep2: { nombre: 'REPERTORIO 2', cantante: '', canciones: [], cantantesCanciones: {}, colores: {} },
+      rep3: { nombre: 'REPERTORIO 3', cantante: '', canciones: [], cantantesCanciones: {}, colores: {} },
+      rep4: { nombre: 'REPERTORIO 4', cantante: '', canciones: [], cantantesCanciones: {}, colores: {} },
+      rep5: { nombre: 'REPERTORIO 5', cantante: '', canciones: [], cantantesCanciones: {}, colores: {} },
+      rep6: { nombre: 'REPERTORIO 6', cantante: '', canciones: [], cantantesCanciones: {}, colores: {} }
+    };
+
+    const dataRep = sheetRepertorios.getDataRange().getValues();
+    for (let i = 1; i < dataRep.length; i++) {
+      const row = dataRep[i];
+      const idRep = String(row[0] || '').toLowerCase().trim();
+      if (idRep) {
+        let cancionesArr = [];
+        const rawCanciones = String(row[3] || '').trim();
+        if (rawCanciones) {
+          if (rawCanciones.startsWith('[')) {
+            try { cancionesArr = JSON.parse(rawCanciones); } catch(e) { cancionesArr = []; }
+          } else {
+            cancionesArr = rawCanciones.split(',').map(s => s.trim()).filter(Boolean);
+          }
+        }
+
+        // 1. Leer los cantantes de la columna E (índice 4)
+        let cantantesCancionesObj = {};
+        const rawCantantes = String(row[4] || '').trim();
+        if (rawCantantes) {
+          try { 
+            cantantesCancionesObj = JSON.parse(rawCantantes); 
+          } catch(e) { 
+            cantantesCancionesObj = {}; 
+          }
+        }
+
+        // ⬇️ 2. NUEVO: Leer los colores de la columna F (índice 5)
+        let coloresObj = {};
+        const rawColores = String(row[5] || '').trim();
+        if (rawColores) {
+          try {
+            coloresObj = JSON.parse(rawColores);
+          } catch(e) {
+            coloresObj = {};
+          }
+        }
+
+        // 3. Incluirlos en el objeto que viaja a la app
+        repertorios[idRep] = {
+          nombre: String(row[1] || idRep.toUpperCase()),
+          cantante: String(row[2] || ''),
+          canciones: Array.isArray(cancionesArr) ? cancionesArr : [],
+          cantantesCanciones: (cantantesCancionesObj && typeof cantantesCancionesObj === 'object') ? cantantesCancionesObj : {},
+          colores: (coloresObj && typeof coloresObj === 'object') ? coloresObj : {} // ⬅️ NUEVO: Asignamos los colores
+        };
+      }
+    }
+
+    const datosFinales = { songs: typeof songs !== 'undefined' ? songs : [], repertorios, ritmosOrder: typeof ritmosOrder !== 'undefined' ? ritmosOrder : [], usuarios: typeof usuarios !== 'undefined' ? usuarios : [] };
+
+    if (datosFinales.songs.length > 0) {
+      try {
+        cache.put(CACHE_KEY, JSON.stringify(datosFinales), 300);
+      } catch (cacheError) {
+        console.warn("Datos superan el límite de caché:", cacheError);
+      }
+    }
+
+    return datosFinales;
+
+  } catch (err) {
+    console.error("Error en getInitialData:", err);
+    return { songs: [], repertorios: {}, ritmosOrder: [], usuarios: [] };
+  }
+}
+/**
+ * Guarda o actualiza una canción evitando duplicaciones por edición continua.
+ */
+function saveSongData(payload, songId) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    const ss = getSpreadsheet();
+    let sheetCancionero = ss.getSheetByName("CANCIONERO");
+    if (!sheetCancionero) {
+      sheetCancionero = ss.insertSheet("CANCIONERO");
+      sheetCancionero.appendRow(["ID", "ORDEN", "TITULO", "TONO_ORIGINAL", "MODALIDAD", "GENERO", "RITMO", "ESTRUCTURA"]);
+    }
+
+    const data = sheetCancionero.getDataRange().getValues();
+    
+    // 1. Extraer ID de cualquier propiedad posible
+    let rawId = songId || (payload ? (payload.id || payload.songId) : null);
+    let targetId = (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') ? String(rawId).trim() : '';
+
+    let rowIndex = -1;
+    let maxId = 0;
+    let maxOrden = 0;
+
+    for (let i = 1; i < data.length; i++) {
+      const currentIdStr = String(data[i][0] || '').trim();
+      const currentIdNum = parseInt(currentIdStr, 10);
+      const currentOrdenNum = parseInt(data[i][1], 10);
+
+      if (!isNaN(currentIdNum) && currentIdNum > maxId) maxId = currentIdNum;
+      if (!isNaN(currentOrdenNum) && currentOrdenNum > maxOrden) maxOrden = currentOrdenNum;
+
+      // Buscar si existe coincidencia por ID
+      if (targetId !== '' && currentIdStr === targetId) {
+        rowIndex = i + 1;
+      }
+    }
+
+    // 2. PROTECCIÓN ANTI-DUPLICADOS: Si no llegó ID, buscar si el título ya existe en la hoja
+    if (rowIndex === -1 && targetId === '' && payload.titulo) {
+      const tituloBuscado = String(payload.titulo).trim().toUpperCase();
+      for (let i = data.length - 1; i >= 1; i--) {
+        const tituloFila = String(data[i][2] || '').trim().toUpperCase();
+        if (tituloFila === tituloBuscado && payload.modo !== 'crear') {
+          rowIndex = i + 1;
+          targetId = String(data[i][0]).trim();
+          break;
+        }
+      }
+    }
+
+    let finalSongId = targetId;
+    let finalOrden = 1;
+
+    if (rowIndex !== -1) {
+      // MODO EDICIÓN: Sobrescribe la celda existente
+      finalSongId = targetId;
+      finalOrden = Number(data[rowIndex - 1][1]) || (rowIndex - 1);
+
+      sheetCancionero.getRange(rowIndex, 1, 1, 8).setValues([[
+        finalSongId,
+        finalOrden,
+        payload.titulo || '',
+        payload.tonoOriginal || 'C',
+        payload.modalidad || 'MAYOR',
+        payload.genero || '',
+        payload.ritmo || '',
+        payload.letraConAcordes || ''
+      ]]);
+    } else {
+      // MODO CREACIÓN: Inserta una nueva fila
+      finalSongId = String(maxId + 1);
+      finalOrden = maxOrden + 1;
+
+      sheetCancionero.appendRow([
+        finalSongId,
+        finalOrden,
+        payload.titulo || '',
+        payload.tonoOriginal || 'C',
+        payload.modalidad || 'MAYOR',
+        payload.genero || '',
+        payload.ritmo || '',
+        payload.letraConAcordes || ''
+      ]);
+    }
+
+    // Actualización de Tonos de Cantantes
+    let sheetTonos = ss.getSheetByName("TONOS CANTANTES");
+    if (sheetTonos && payload.tonosCantantes && typeof payload.tonosCantantes === 'object') {
+      const tonosData = sheetTonos.getDataRange().getValues();
+      for (let i = tonosData.length - 1; i >= 1; i--) {
+        if (String(tonosData[i][0]).trim() === finalSongId) {
+          sheetTonos.deleteRow(i + 1);
+        }
+      }
+      Object.entries(payload.tonosCantantes).forEach(([cantante, tono]) => {
+        if (cantante && tono) {
+          sheetTonos.appendRow([finalSongId, cantante.toUpperCase().trim(), tono.toUpperCase().trim()]);
+        }
+      });
+    }
+
+    limpiarCacheManual();
+
+    const songObj = {
+      id: finalSongId,
+      orden: finalOrden,
+      titulo: payload.titulo || '',
+      tonoOriginal: payload.tonoOriginal || 'C',
+      modalidad: payload.modalidad || 'MAYOR',
+      genero: payload.genero || '',
+      ritmo: payload.ritmo || '',
+      letraConAcordes: payload.letraConAcordes || '',
+      tonosCantantes: payload.tonosCantantes || {}
+    };
+
+    return { success: true, id: finalSongId, song: songObj };
+  } catch(e) {
+    console.error("Error en saveSongData:", e);
+    return { success: false, error: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+function deleteSong(songId) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    
+    // Blindaje 1: Verificar que el ID enviado sea válido y no esté vacío
+    const targetId = String(songId || '').trim();
+    if (!targetId) {
+      return { success: false, error: 'ID de canción no válido para eliminar' };
+    }
+
+    const ss = getSpreadsheet();
+    const sheetCancionero = ss.getSheetByName("CANCIONERO");
+    
+    // Crear o recuperar la pestaña de respaldo (Papelera)
+    let sheetPapelera = ss.getSheetByName("PAPELERA_ELIMINADAS");
+    if (!sheetPapelera) {
+      sheetPapelera = ss.insertSheet("PAPELERA_ELIMINADAS");
+      sheetPapelera.appendRow(["FECHA_BORRADO", "ID", "ORDEN", "TITULO", "TONO_ORIGINAL", "MODALIDAD", "GENERO", "RITMO", "ESTRUCTURA"]);
+    }
+
+    if (sheetCancionero) {
+      const data = sheetCancionero.getDataRange().getValues();
+      for (let i = data.length - 1; i >= 1; i--) {
+        if (String(data[i][0]).trim() === targetId) {
+          const filaABorrar = data[i];
+          
+          // Guardar una copia exacta en la papelera antes de eliminar
+          sheetPapelera.appendRow([new Date(), ...filaABorrar]);
+          
+          // Eliminar la fila de la hoja principal
+          sheetCancionero.deleteRow(i + 1);
+          break;
+        }
+      }
+    }
+
+    // Limpieza de tonos asociados al cantante
+    const sheetTonos = ss.getSheetByName("TONOS CANTANTES");
+    if (sheetTonos) {
+      const dataTonos = sheetTonos.getDataRange().getValues();
+      for (let i = dataTonos.length - 1; i >= 1; i--) {
+        if (String(dataTonos[i][0]).trim() === targetId) {
+          sheetTonos.deleteRow(i + 1);
+        }
+      }
+    }
+
+    limpiarCacheManual();
+
+    return { success: true };
+  } catch(e) {
+    console.error("Error en deleteSong:", e);
+    return { success: false, error: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function saveRepertorios(repertoriosObj) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    const ss = getSpreadsheet();
+    let sheetRepertorios = ss.getSheetByName("REPERTORIOS");
+    if (!sheetRepertorios) {
+      sheetRepertorios = ss.insertSheet("REPERTORIOS");
+    }
+
+    sheetRepertorios.clearContents();
+    
+    // Añadimos la 6ta columna para los colores de los mixes
+    const rows = [
+      ["ID_REPERTORIO", "NOMBRE", "CANTANTE", "CANCIONES", "CANTANTES_CANCIONES", "COLORES"]
+    ];
+
+    Object.entries(repertoriosObj).forEach(([idRep, rep]) => {
+      const cancionesJson = JSON.stringify(rep.canciones || []);
+      const cantantesCancionesJson = JSON.stringify(rep.cantantesCanciones || {});
+      const coloresJson = JSON.stringify(rep.colores || {}); // <--- NUEVO: Serializamos los colores
+      
+      rows.push([
+        idRep,
+        rep.nombre || idRep.toUpperCase(),
+        rep.cantante || '',
+        cancionesJson,
+        cantantesCancionesJson,
+        coloresJson // <--- NUEVO: Guardamos la columna de colores en la hoja
+      ]);
+    });
+
+    if (rows.length > 0) {
+      sheetRepertorios.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
+    }
+
+    limpiarCacheManual();
+
+    return { success: true };
+  } catch(e) {
+    console.error("Error en saveRepertorios:", e);
+    return { success: false, error: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function saveSongsOrder(orderedIds) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+
+    // Blindaje de seguridad: Si la lista viene vacía o no es un arreglo, no altera la hoja
+    if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
+      return { success: false, error: 'Lista de IDs para reordenar no es válida' };
+    }
+
+    const ss = getSpreadsheet();
+    const sheetCancionero = ss.getSheetByName("CANCIONERO");
+    if (!sheetCancionero) return { success: false, error: 'Hoja no encontrada' };
+
+    const data = sheetCancionero.getDataRange().getValues();
+    const rows = data.slice(1);
+
+    const rowMap = {};
+    rows.forEach(row => {
+      rowMap[String(row[0])] = row;
+    });
+    const newRows = [];
+    let orden = 1;
+    
+    orderedIds.forEach(id => {
+      const row = rowMap[String(id)];
+      if (row) {
+        row[1] = orden++; 
+        newRows.push(row);
+        delete rowMap[String(id)];
+      }
+    });
+
+    // Mantiene vivas las canciones que no hayan venido en la lista
+    Object.values(rowMap).forEach(row => {
+      row[1] = orden++;
+      newRows.push(row);
+    });
+
+    if (newRows.length > 0) {
+      sheetCancionero.getRange(2, 1, newRows.length, newRows[0].length).setValues(newRows);
+    }
+
+    limpiarCacheManual();
+
+    return { success: true };
+  } catch(e) {
+    console.error("Error en saveSongsOrder:", e);
+    return { success: false, error: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function saveRitmoOrder(orderArray) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    const ss = getSpreadsheet();
+    let sheetConfig = ss.getSheetByName("CONFIG");
+    if (!sheetConfig) {
+      sheetConfig = ss.insertSheet("CONFIG");
+      sheetConfig.appendRow(["CLAVE", "VALOR"]);
+    }
+
+    let cleanArray = [];
+    if (Array.isArray(orderArray)) {
+      cleanArray = orderArray.map(r => String(r).trim().toUpperCase()).filter(Boolean);
+    } else if (typeof orderArray === 'string') {
+      try {
+        cleanArray = JSON.parse(orderArray);
+      } catch(e) {
+        cleanArray = orderArray.split(',').map(r => r.trim().toUpperCase()).filter(Boolean);
+      }
+    }
+
+    const jsonValue = JSON.stringify(cleanArray);
+
+    const data = sheetConfig.getDataRange().getValues();
+    let found = false;
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0]).trim().toLowerCase() === 'ritmo_order') {
+        sheetConfig.getRange(i + 1, 2).setValue(jsonValue);
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      sheetConfig.appendRow(['ritmo_order', jsonValue]);
+    }
+
+    limpiarCacheManual();
+
+    return { success: true, ritmosOrder: cleanArray };
+  } catch(e) {
+    console.error("Error en saveRitmoOrder:", e);
+    return { success: false, error: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function onEdit(e) {
+  try {
+    limpiarCacheManual();
+  } catch (err) {
+    console.error("Error al limpiar caché por edición:", err);
+  }
+}
+
+/**
+ * Crea un respaldo diario y elimina los respaldos con más de 7 días de antigüedad.
+ */
+function crearRespaldoDiario() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const fecha = Utilities.formatDate(new Date(), "GMT-4", "yyyy-MM-dd");
+  const prefijo = "Respaldo Atril - ";
+  const nombreCopia = prefijo + fecha;
+  
+  // 1. Crea la copia del día
+  DriveApp.getFileById(ss.getId()).makeCopy(nombreCopia);
+  
+  // 2. Define el límite de tiempo (7 días atrás)
+  const diasLimite = 7;
+  const fechaLimite = new Date();
+  fechaLimite.setDate(fechaLimite.getDate() - diasLimite);
+  
+  // 3. Busca y envía a la papelera de Drive las copias más antiguas a 7 días
+  const archivos = DriveApp.getFiles();
+  while (archivos.hasNext()) {
+    const archivo = archivos.next();
+    if (archivo.getName().startsWith(prefijo) && archivo.getDateCreated() < fechaLimite) {
+      archivo.setTrashed(true);
+    }
+  }
+}
+
+/**
+ * Normaliza la pestaña CANCIONERO de forma SEGURA.
+ * Mantiene la columna ORDEN (B) consecutiva (1, 2, 3... N)
+ * respetando el reordenamiento visual de canciones.
+ */
+function normalizarYOrdenarCancionero() {
+  const ss = getSpreadsheet();
+  const sheet = ss.getSheetByName("CANCIONERO");
+  if (!sheet) return;
+
+  // Restaurar encabezados si se perdieron
+  const headers = ["ID", "ORDEN", "TITULO", "TONO_ORIGINAL", "MODALIDAD", "GENERO", "RITMO", "ESTRUCTURA"];
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return;
+
+  const range = sheet.getRange(2, 1, lastRow - 1, headers.length);
+  const data = range.getValues();
+
+  // Filtrar celdas válidas
+  const rows = data.filter(r => {
+    const idStr = String(r[0] || '').trim();
+    const tituloStr = String(r[2] || '').trim();
+    return idStr !== '' || tituloStr !== '';
+  });
+
+  if (rows.length === 0) return;
+
+  // ORDENAR POR COLUMNA B (ORDEN) PARA RESPETAR TU REORDENAMIENTO VISUAL
+  rows.sort((a, b) => {
+    const ordenA = parseInt(a[1], 10) || parseInt(a[0], 10) || 0;
+    const ordenB = parseInt(b[1], 10) || parseInt(b[0], 10) || 0;
+    return ordenA - ordenB;
+  });
+
+  // Re-indexar la columna ORDEN estrictamente de 1 a N sin huecos
+  rows.forEach((row, index) => {
+    row[1] = index + 1;
+  });
+
+  range.clearContent();
+  sheet.getRange(2, 1, rows.length, headers.length).setValues(rows);
+}
+
+function limpiarCacheManual() {
+  // 1. Ejecuta la normalización física de la hoja
+  try {
+    normalizarYOrdenarCancionero();
+  } catch (e) {
+    console.error("Error al normalizar cancionero:", e);
+  }
+
+  // 2. Limpia la memoria caché
+  const cache = CacheService.getScriptCache();
+  cache.remove('atrilCacheData');
+  cache.remove('atrilCacheData_v2');
+  cache.remove('atrilCacheData_v3');
+  cache.remove('atrilCacheData_v4');
+}

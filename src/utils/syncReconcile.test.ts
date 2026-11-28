@@ -1,0 +1,114 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { reconcileAtrilSnapshots } from './syncReconcile';
+import type { AtrilRepertoireSnapshot, Song } from '../types/repertoire';
+
+function makeSong(id: string, overrides: Partial<Song> = {}): Song {
+  return {
+    id,
+    orden: Number(id) || 1,
+    titulo: `CANCION ${id}`,
+    tonoOriginal: 'C',
+    modalidad: 'MAYOR',
+    genero: 'FOLCLORE',
+    ritmo: 'CUECA',
+    letraConAcordes: 'C   G   C\nLetra de prueba',
+    tonosCantantes: {},
+    ...overrides,
+  };
+}
+
+function makeSnapshot(songs: Song[]): AtrilRepertoireSnapshot {
+  return {
+    songs,
+    repertorios: {
+      rep1: {
+        id: 'rep1',
+        nombre: 'SABADO',
+        cantante: '',
+        canciones: songs.map((s) => s.id),
+        cantantesCanciones: {},
+        colores: {},
+      },
+    },
+    ritmosOrder: ['CUECA', 'HUAYÑO'],
+  };
+}
+
+test('pull from Google Sheets wins cleanly when no local pending edits exist', () => {
+  const local = makeSnapshot([makeSong('1', { titulo: 'OLD TITLE' })]);
+  const cloud = makeSnapshot([
+    makeSong('1', { titulo: 'EDITED IN SHEETS' }),
+    makeSong('2', { titulo: 'ADDED IN SHEETS' }),
+  ]);
+
+  const res = reconcileAtrilSnapshots({
+    base: local,
+    local,
+    cloud,
+    hasLocalPendingChanges: false,
+  });
+
+  assert.equal(res.needsCloudPush, false);
+  assert.equal(res.merged.songs.length, 2);
+  assert.equal(res.merged.songs[0].titulo, 'EDITED IN SHEETS');
+  assert.equal(res.merged.songs[1].titulo, 'ADDED IN SHEETS');
+});
+
+test('3-way sync preserves both offline app edits and concurrent Google Sheet edits and flags cloud push', () => {
+  const baseSong1 = makeSong('1', { titulo: 'TEMA 1' });
+  const baseSong2 = makeSong('2', { titulo: 'TEMA 2' });
+  const base = makeSnapshot([baseSong1, baseSong2]);
+
+  const local = makeSnapshot([
+    makeSong('1', { titulo: 'EDITADO EN APP', tonosCantantes: { MARIA: 'D' } }),
+    baseSong2,
+    makeSong('3', { titulo: 'CREADO EN APP' }),
+  ]);
+  const cloud = makeSnapshot([
+    baseSong1,
+    makeSong('2', { titulo: 'EDITADO EN EXCEL' }),
+    makeSong('4', { titulo: 'CREADO EN EXCEL' }),
+  ]);
+
+  const res = reconcileAtrilSnapshots({
+    base,
+    local,
+    cloud,
+    hasLocalPendingChanges: true,
+  });
+
+  assert.equal(res.needsCloudPush, true);
+  assert.deepEqual(
+    res.merged.songs.map((s) => s.id),
+    ['1', '2', '3', '4']
+  );
+  assert.equal(res.merged.songs.find((s) => s.id === '1')?.titulo, 'EDITADO EN APP');
+  assert.equal(res.merged.songs.find((s) => s.id === '2')?.titulo, 'EDITADO EN EXCEL');
+  assert.equal(res.merged.songs.find((s) => s.id === '3')?.titulo, 'CREADO EN APP');
+  assert.equal(res.merged.songs.find((s) => s.id === '4')?.titulo, 'CREADO EN EXCEL');
+});
+
+test('3-way sync honors deletions made in either Google Sheets or App relative to base', () => {
+  const s1 = makeSong('1');
+  const s2 = makeSong('2');
+  const s3 = makeSong('3');
+  const base = makeSnapshot([s1, s2, s3]);
+
+  // Deleted song 2 locally, deleted song 3 in Google Sheets
+  const local = makeSnapshot([s1, s3]);
+  const cloud = makeSnapshot([s1, s2]);
+
+  const res = reconcileAtrilSnapshots({
+    base,
+    local,
+    cloud,
+    hasLocalPendingChanges: true,
+  });
+
+  assert.equal(res.needsCloudPush, true);
+  assert.deepEqual(
+    res.merged.songs.map((s) => s.id),
+    ['1']
+  );
+});
