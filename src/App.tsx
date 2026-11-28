@@ -64,6 +64,10 @@ import {
 } from './utils/activation';
 import { reconcileAtrilSnapshots } from './utils/syncReconcile';
 import {
+  getNextSongCorrelativeMeta,
+  sortSongsCorrelative,
+} from './utils/correlativeOrder';
+import {
   cloneDefaultRepertoires,
   DEFAULT_RITMOS_ORDER,
   SEED_SONGS,
@@ -918,7 +922,7 @@ export default function App() {
       const demoGroupId = `demo-group-sheet-${Date.now()}`;
       const cleanLabel = `Grupo: ${groupName}`;
       applySnapshot({
-        songs: [...SEED_SONGS.slice(0, 4)],
+        songs: [...SEED_SONGS],
         repertorios: cloneDefaultRepertoires(),
         ritmosOrder: [...DEFAULT_RITMOS_ORDER],
         groupAccess: DEFAULT_GROUP_ACCESS,
@@ -962,7 +966,7 @@ export default function App() {
         linkReady = false;
       }
       const initialGroupSnap: AtrilRepertoireSnapshot = {
-        songs: [...SEED_SONGS.slice(0, 4)],
+        songs: [...SEED_SONGS],
         repertorios: cloneDefaultRepertoires(),
         ritmosOrder: [...DEFAULT_RITMOS_ORDER],
         groupAccess: DEFAULT_GROUP_ACCESS,
@@ -1287,7 +1291,7 @@ export default function App() {
       });
       setJoinedGroups(updatedJoined);
       applySnapshot({
-        songs: [...SEED_SONGS.slice(0, 4)],
+        songs: [...SEED_SONGS],
         repertorios: cloneDefaultRepertoires(),
         ritmosOrder: [...DEFAULT_RITMOS_ORDER],
         groupAccess,
@@ -1720,20 +1724,13 @@ export default function App() {
   }): Promise<Song | null> => {
     if (!session?.isAdmin) return null;
 
-    let finalId = draft.id;
-    if (!finalId) {
-      let maxId = 0;
-      for (const s of songs) {
-        const num = parseInt(String(s.id), 10);
-        if (!Number.isNaN(num) && num > maxId) maxId = num;
-      }
-      finalId = String(maxId + 1);
-    }
+    const { nextId, nextOrden } = getNextSongCorrelativeMeta(songs);
+    const finalId = draft.id || nextId;
 
     const existing = songs.find((s) => String(s.id) === String(finalId));
     const songObj: Song = {
       id: finalId,
-      orden: existing ? existing.orden : songs.length + 1,
+      orden: existing ? existing.orden : nextOrden,
       titulo: draft.titulo,
       tonoOriginal: draft.tonoOriginal,
       modalidad: draft.modalidad,
@@ -1743,9 +1740,11 @@ export default function App() {
       tonosCantantes: existing ? { ...existing.tonosCantantes } : {},
     };
 
-    const nextSongs = existing
-      ? songs.map((s) => (String(s.id) === String(finalId) ? songObj : s))
-      : [...songs, songObj];
+    const nextSongs = sortSongsCorrelative(
+      existing
+        ? songs.map((s) => (String(s.id) === String(finalId) ? songObj : s))
+        : [...songs, songObj]
+    );
 
     // Silent background save (offline cache + cloud queue)
     setSongs(nextSongs);
@@ -1829,7 +1828,7 @@ export default function App() {
   const handleDeleteRepertorio = (repId: string, onDeleted?: () => void) => {
     if (!session?.isAdmin) return;
     const keys = Object.keys(repertorios);
-    if (keys.length <= 1) return;
+    if (keys.length === 0) return;
     const target = repertorios[repId];
     if (!target) return;
 
@@ -1881,7 +1880,7 @@ export default function App() {
     async (sourceGroupId?: string): Promise<Song[]> => {
       if (session?.mode === 'personal') {
         if (session.isDemo && !accessToken) {
-          return [...SEED_SONGS.slice(0, 4)];
+          return [...SEED_SONGS];
         }
         if (!sourceGroupId) {
           throw new Error('Selecciona un grupo para copiar canciones.');
@@ -1912,19 +1911,15 @@ export default function App() {
 
   const handleImportSongsFromModal = (chosenSongs: Song[]) => {
     if (!session?.isAdmin || chosenSongs.length === 0) return;
-    let maxId = 0;
-    for (const s of songs) {
-      const num = parseInt(String(s.id), 10);
-      if (!Number.isNaN(num) && num > maxId) maxId = num;
-    }
-    const baseOrden = songs.length;
+    const { nextId, nextOrden } = getNextSongCorrelativeMeta(songs);
+    const startId = parseInt(nextId, 10) || 1;
     const imported: Song[] = chosenSongs.map((s, idx) => ({
       ...s,
-      id: String(maxId + idx + 1),
-      orden: baseOrden + idx + 1,
+      id: String(startId + idx),
+      orden: nextOrden + idx,
       tonosCantantes: { ...(s.tonosCantantes || {}) },
     }));
-    const nextSongs = [...songs, ...imported];
+    const nextSongs = sortSongsCorrelative([...songs, ...imported]);
     setSongs(nextSongs);
     queueBackgroundSync({
       songs: nextSongs,

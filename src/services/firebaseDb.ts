@@ -35,6 +35,7 @@ import {
   toFirestoreRepertoirePayload,
   toFirestoreSongPayload,
 } from './firestoreDataModel';
+import { sortSongsCorrelative } from '../utils/correlativeOrder';
 
 export const db = initializeFirestore(
   firebaseApp,
@@ -276,9 +277,9 @@ export async function loadPersonalWorkspaceFromFirestore(uid: string): Promise<{
     knownDocIdsCache.set(repScope, new Set(repsSnap.docs.map((d) => d.id)));
     knownDocIdsCache.set(`personal:${uid}:state`, new Set(['main']));
 
-    const songs = songsSnap.docs
-      .map((d) => docToSong(d.data() as Record<string, unknown>, d.id))
-      .sort((a, b) => a.orden - b.orden);
+    const songs = sortSongsCorrelative(
+      songsSnap.docs.map((d) => docToSong(d.data() as Record<string, unknown>, d.id))
+    );
 
     const repertorios: RepertoriosMap = {};
     for (const d of repsSnap.docs) {
@@ -529,9 +530,9 @@ export async function loadGroupSnapshotFromFirestore(groupId: string): Promise<{
       knownDocIdsCache.set(`group:${safeGroupId}:repertoires`, new Set(repsSnap.docs.map((d) => d.id)));
     }
 
-    const songs = songsSnap.docs
-      .map((d) => docToSong(d.data() as Record<string, unknown>, d.id))
-      .sort((a, b) => a.orden - b.orden);
+    const songs = sortSongsCorrelative(
+      songsSnap.docs.map((d) => docToSong(d.data() as Record<string, unknown>, d.id))
+    );
 
     const repertorios: RepertoriosMap = {};
     for (const d of repsSnap.docs) {

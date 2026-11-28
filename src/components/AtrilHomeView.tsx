@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { AtrilView, RepertoriosMap, Song } from '../types/repertoire';
 import { getDisplayKeyAndModalityText } from '../utils/chords';
+import { sortRepertoireEntries } from '../utils/correlativeOrder';
 
 interface AtrilHomeViewProps {
   currentView: Extract<AtrilView, 'generos' | 'ritmos_genero' | 'lista_genero'>;
@@ -379,11 +380,7 @@ export function AtrilHomeView({
   }
 
   // Main Menu: generos
-  const repEntries = Object.entries(repertorios).sort((a, b) => {
-    const numA = parseInt(a[0].replace(/\D+/g, ''), 10) || 999;
-    const numB = parseInt(b[0].replace(/\D+/g, ''), 10) || 999;
-    return numA - numB;
-  });
+  const repEntries = sortRepertoireEntries(repertorios);
 
   return (
     <div className="h-full flex flex-col space-y-4 overflow-y-auto pb-10 pr-1">
@@ -431,32 +428,38 @@ export function AtrilHomeView({
           )}
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-          {repEntries.map(([key, rep]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => onOpenRepertorio(key)}
-              className="p-3 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-emerald-200 dark:border-emerald-800/50 hover:border-emerald-500 dark:hover:border-emerald-400 rounded-2xl transition flex flex-col shadow-md text-left relative group overflow-hidden cursor-pointer touch-manipulation min-h-[78px]"
-            >
-              <span className="absolute right-2.5 top-2.5 text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950 border border-emerald-200 dark:border-emerald-700/70 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 rounded-md">
-                {rep.canciones ? rep.canciones.length : 0} temas
-              </span>
-              <span className="text-[10px] text-emerald-700 dark:text-emerald-400 font-bold tracking-widest block mb-1 uppercase">
-                {key}
-              </span>
-              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate group-hover:text-emerald-700 dark:group-hover:text-emerald-300 transition w-full">
-                {rep.nombre}
-              </span>
-              {rep.cantante && (
-                <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-semibold truncate mt-1 inline-flex items-center gap-1">
-                  <Mic className="h-2.5 w-2.5 shrink-0" />
-                  <span className="truncate">{rep.cantante}</span>
+        {repEntries.length === 0 ? (
+          <div className="bg-white dark:bg-slate-900 border border-dashed border-emerald-200 dark:border-emerald-800/60 rounded-2xl p-4 text-center text-xs text-slate-500 dark:text-slate-400">
+            No hay repertorios creados todavía.
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+            {repEntries.map(([key, rep], idx) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => onOpenRepertorio(key)}
+                className="p-3 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-emerald-200 dark:border-emerald-800/50 hover:border-emerald-500 dark:hover:border-emerald-400 rounded-2xl transition flex flex-col shadow-md text-left relative group overflow-hidden cursor-pointer touch-manipulation min-h-[78px]"
+              >
+                <span className="absolute right-2.5 top-2.5 text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950 border border-emerald-200 dark:border-emerald-700/70 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 rounded-md">
+                  {rep.canciones ? rep.canciones.length : 0} temas
                 </span>
-              )}
-            </button>
-          ))}
-        </div>
+                <span className="text-[10px] text-emerald-700 dark:text-emerald-400 font-mono font-bold tracking-widest block mb-1 uppercase">
+                  #{idx + 1}
+                </span>
+                <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate group-hover:text-emerald-700 dark:group-hover:text-emerald-300 transition w-full">
+                  {rep.nombre}
+                </span>
+                {rep.cantante && (
+                  <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-semibold truncate mt-1 inline-flex items-center gap-1">
+                    <Mic className="h-2.5 w-2.5 shrink-0" />
+                    <span className="truncate">{rep.cantante}</span>
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* EXPLORAR POR GÉNERO */}

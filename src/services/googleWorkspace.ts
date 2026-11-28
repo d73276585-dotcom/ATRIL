@@ -21,6 +21,7 @@ import {
   fetchPublicSheetTabCsv,
 } from './googleSheetsPublic';
 import { loadGroupSnapshotFromFirestore } from './firebaseDb';
+import { sortSongsCorrelative } from '../utils/correlativeOrder';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
@@ -174,7 +175,7 @@ export async function createGroupSpreadsheet(
   const safeName = groupName.trim() || 'Mi Banda';
   const title = `Grupo: ${safeName} - Atril`;
   return createRepertoireSpreadsheet(accessToken, title, {
-    songs: SEED_SONGS.slice(0, 4),
+    songs: SEED_SONGS,
     repertorios: cloneDefaultRepertoires(),
     ritmosOrder: [...DEFAULT_RITMOS_ORDER],
   });
@@ -373,7 +374,8 @@ export function parseAtrilSnapshotFromRows(params: {
         tonosCantantes: {},
       });
     }
-    songs.sort((a, b) => a.orden - b.orden);
+    const sorted = sortSongsCorrelative(songs);
+    songs.splice(0, songs.length, ...sorted);
   } else if (params.legacySongRows && params.legacySongRows.length > 0) {
     for (let i = 0; i < params.legacySongRows.length; i++) {
       const row = params.legacySongRows[i];

@@ -5,6 +5,7 @@ import {
   validateCodeBelongsToDevice,
 } from '../utils/activation';
 import { verifyDeviceActivationOnline } from '../services/googleSheetsPublic';
+import { buildWhatsAppActivationUrl } from '../utils/correlativeOrder';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface ActivationScreenProps {
@@ -37,9 +38,7 @@ export function ActivationScreen({
     }
   };
 
-  const whatsappText = encodeURIComponent(
-    `Hola, solicito activar Atril en mi dispositivo.\nCódigo: ${generatedCode}`
-  );
+  const whatsappHref = buildWhatsAppActivationUrl(generatedCode);
 
   const handleVerify = async () => {
     setErrorMsg(null);
@@ -133,7 +132,7 @@ export function ActivationScreen({
                   )}
                 </button>
                 <a
-                  href={`https://wa.me/?text=${whatsappText}`}
+                  href={whatsappHref}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-bold text-white transition-colors whitespace-nowrap shrink-0 shadow"

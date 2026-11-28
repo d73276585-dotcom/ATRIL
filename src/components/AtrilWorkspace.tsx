@@ -13,6 +13,11 @@ import {
   normalizeKey,
 } from '../utils/chords';
 import { getGlobalSingerStorageKey } from '../utils/activation';
+import {
+  getNextRepertoireMeta,
+  mergeCorrelativeSingersOrder,
+  sortSongsCorrelative,
+} from '../utils/correlativeOrder';
 import { AtrilHeader } from './AtrilHeader';
 import { AtrilHomeView } from './AtrilHomeView';
 import { RepertorioDetailView } from './RepertorioDetailView';
@@ -122,45 +127,61 @@ export function AtrilWorkspace({
   });
   const [showSingerKeysModal, setShowSingerKeysModal] = useState(false);
 
+  const orderedSongs = useMemo(() => sortSongsCorrelative(songs), [songs]);
+
   const activeSong = useMemo(
-    () => songs.find((s) => String(s.id) === String(activeSongId)) || null,
-    [songs, activeSongId]
+    () => orderedSongs.find((s) => String(s.id) === String(activeSongId)) || null,
+    [orderedSongs, activeSongId]
   );
 
-  // Computed lists matching original Atril logic
-  const availableSingers = useMemo(() => {
-    const set = new Set<string>();
-    songs.forEach((s) => {
-      Object.keys(s.tonosCantantes || {}).forEach((k) => set.add(k.toUpperCase()));
-    });
-    Object.values(repertorios).forEach((r) => {
-      if (r.cantante) set.add(r.cantante.toUpperCase());
-      Object.values(r.cantantesCanciones || {}).forEach((c) => {
-        if (c) set.add(c.toUpperCase());
-      });
-    });
-    return Array.from(set).sort();
-  }, [songs, repertorios]);
+  const singersOrderStorageKey = `${singerStorageKey}__singers_order`;
+  const [singersOrder, setSingersOrder] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`${getGlobalSingerStorageKey(session)}__singers_order`);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(singersOrderStorageKey);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      const base = Array.isArray(parsed) ? parsed.map(String) : [];
+      const merged = mergeCorrelativeSingersOrder(base, orderedSongs, repertorios);
+      setSingersOrder(merged);
+      localStorage.setItem(singersOrderStorageKey, JSON.stringify(merged));
+    } catch {
+      setSingersOrder(mergeCorrelativeSingersOrder([], orderedSongs, repertorios));
+    }
+  }, [singersOrderStorageKey, orderedSongs, repertorios]);
+
+  const availableSingers = useMemo(
+    () => mergeCorrelativeSingersOrder(singersOrder, orderedSongs, repertorios),
+    [singersOrder, orderedSongs, repertorios]
+  );
 
   const generosList = useMemo(() => {
     const set = new Set<string>();
-    songs.forEach((s) => {
+    orderedSongs.forEach((s) => {
       if (s.genero) set.add(s.genero.toUpperCase());
     });
     return Array.from(set).sort();
-  }, [songs]);
+  }, [orderedSongs]);
 
   const allRitmosList = useMemo(() => {
     const set = new Set<string>();
-    songs.forEach((s) => {
+    orderedSongs.forEach((s) => {
       if (s.ritmo) set.add(s.ritmo.toUpperCase());
     });
     return Array.from(set).sort();
-  }, [songs]);
+  }, [orderedSongs]);
 
   const ritmosOfActiveGenero = useMemo(() => {
     const set = new Set<string>();
-    songs
+    orderedSongs
       .filter((s) => s.genero.toUpperCase() === activeGenero.toUpperCase())
       .forEach((s) => {
         if (s.ritmo) set.add(s.ritmo.toUpperCase());
@@ -175,29 +196,29 @@ export function AtrilWorkspace({
       if (idxB === -1) return -1;
       return idxA - idxB;
     });
-  }, [songs, activeGenero, ritmosOrder]);
+  }, [orderedSongs, activeGenero, ritmosOrder]);
 
   const songsInActiveRitmo = useMemo(
     () =>
-      songs.filter(
+      orderedSongs.filter(
         (s) =>
           s.genero.toUpperCase() === activeGenero.toUpperCase() &&
           s.ritmo.toUpperCase() === activeRitmo.toUpperCase()
       ),
-    [songs, activeGenero, activeRitmo]
+    [orderedSongs, activeGenero, activeRitmo]
   );
 
   const filteredSongs = useMemo(() => {
-    if (!searchTerm.trim()) return songs;
+    if (!searchTerm.trim()) return orderedSongs;
     const q = searchTerm.toLowerCase();
-    return songs.filter(
+    return orderedSongs.filter(
       (s) =>
         s.titulo.toLowerCase().includes(q) ||
         s.genero.toLowerCase().includes(q) ||
         s.ritmo.toLowerCase().includes(q) ||
         String(s.id).toLowerCase().includes(q)
     );
-  }, [songs, searchTerm]);
+  }, [orderedSongs, searchTerm]);
 
   const getEffectiveSingerForSong = useCallback(
     (songId: string, forceRep = false): string => {
@@ -311,16 +332,12 @@ export function AtrilWorkspace({
 
   const handleAddRepertorio = () => {
     if (!isAdminActive) return;
-    const existingNums = Object.keys(repertorios).map(
-      (k) => parseInt(k.replace(/\D+/g, ''), 10) || 0
-    );
-    const nextNum = Math.max(6, ...existingNums) + 1;
-    const nextKey = `rep${nextNum}`;
+    const { nextKey, defaultName } = getNextRepertoireMeta(repertorios);
     const nextReps: RepertoriosMap = {
       ...repertorios,
       [nextKey]: {
         id: nextKey,
-        nombre: `REPERTORIO ${nextNum}`,
+        nombre: defaultName,
         cantante: '',
         canciones: [],
         cantantesCanciones: {},
@@ -511,11 +528,11 @@ export function AtrilWorkspace({
             <RepertorioDetailView
               repId={activeRepertorio}
               repertorio={activeRepObj}
-              songs={songs}
+              songs={orderedSongs}
               showHeaderInRep={showHeaderInRep}
               onToggleHeaderInRep={() => setShowHeaderInRep((s) => !s)}
               isAdminActive={isAdminActive}
-              canDeleteRepertorio={repKeysCount > 1}
+              canDeleteRepertorio={repKeysCount > 0}
               useSpanishNomenclature={useSpanishNomenclature}
               onBack={() => setCurrentView('generos')}
               onDeleteRepertorio={() =>
@@ -607,7 +624,7 @@ export function AtrilWorkspace({
               }
               searchTerm={searchTerm}
               onClearSearch={() => setSearchTerm('')}
-              songs={songs}
+              songs={orderedSongs}
               filteredSongs={filteredSongs}
               repertorios={repertorios}
               globalActiveSinger={globalActiveSinger}
@@ -664,7 +681,21 @@ export function AtrilWorkspace({
         isAdminActive={isAdminActive}
         useSpanishNomenclature={useSpanishNomenclature}
         onAddSingerKey={(singerName, tono) => {
-          if (activeSong) onUpdateSingerKey(activeSong.id, singerName, tono);
+          if (activeSong) {
+            const nextOrder = mergeCorrelativeSingersOrder(
+              singersOrder,
+              orderedSongs,
+              repertorios,
+              singerName
+            );
+            setSingersOrder(nextOrder);
+            try {
+              localStorage.setItem(singersOrderStorageKey, JSON.stringify(nextOrder));
+            } catch {
+              // ignore
+            }
+            onUpdateSingerKey(activeSong.id, singerName, tono);
+          }
         }}
         onDeleteSingerKey={(singerName) => {
           if (activeSong) onUpdateSingerKey(activeSong.id, singerName, null);

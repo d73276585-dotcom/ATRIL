@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Check, Mic, Trash2, X } from 'lucide-react';
 import type { SingerSelectModalState, Song } from '../types/repertoire';
 import { CHROMATICS_EN, normalizeKey, translateChord } from '../utils/chords';
+import { orderSongSingerKeys } from '../utils/correlativeOrder';
 
 interface SingerSelectModalProps {
   modal: SingerSelectModalState;
@@ -60,21 +61,38 @@ export function SingerSelectModal({
             {modal.currentValue === '' && <Check className="h-3.5 w-3.5" />}
           </button>
 
-          {availableSingers.map((singer) => (
-            <button
-              key={singer}
-              type="button"
-              onClick={() => onSelect(singer)}
-              className={`w-full text-left px-4 py-3 rounded-xl text-xs font-bold transition flex items-center justify-between border ${
-                modal.currentValue === singer
-                  ? 'bg-indigo-600 text-white border-indigo-500 shadow'
-                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border-transparent'
-              }`}
-            >
-              <span>{singer}</span>
-              {modal.currentValue === singer && <Check className="h-3.5 w-3.5" />}
-            </button>
-          ))}
+          {availableSingers.length === 0 ? (
+            <p className="px-4 py-3 text-center text-xs text-slate-500 dark:text-slate-400">
+              Aún no hay cantantes registrados. Añádelos desde una canción con el icono de micrófono.
+            </p>
+          ) : (
+            availableSingers.map((singer, idx) => (
+              <button
+                key={singer}
+                type="button"
+                onClick={() => onSelect(singer)}
+                className={`w-full text-left px-4 py-3 rounded-xl text-xs font-bold transition flex items-center justify-between border ${
+                  modal.currentValue === singer
+                    ? 'bg-indigo-600 text-white border-indigo-500 shadow'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border-transparent'
+                }`}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={`font-mono text-[10px] shrink-0 ${
+                      modal.currentValue === singer
+                        ? 'text-indigo-200'
+                        : 'text-indigo-600 dark:text-indigo-400'
+                    }`}
+                  >
+                    {idx + 1}.
+                  </span>
+                  <span className="truncate">{singer}</span>
+                </span>
+                {modal.currentValue === singer && <Check className="h-3.5 w-3.5 shrink-0" />}
+              </button>
+            ))
+          )}
         </div>
       </div>
     </div>
@@ -109,10 +127,7 @@ export function SingerKeysModal({
 
   if (!isOpen || !song) return null;
 
-  const entries = Object.entries(song.tonosCantantes || {}).map(([cantante, tono]) => ({
-    cantante,
-    tono,
-  }));
+  const entries = orderSongSingerKeys(song.tonosCantantes, availableSingers);
 
   const isMinor = song.modalidad?.toUpperCase() === 'MENOR';
 
@@ -204,14 +219,17 @@ export function SingerKeysModal({
               No hay tonos por cantante registrados para esta canción.
             </p>
           ) : (
-            entries.map((item) => (
+            entries.map((item, idx) => (
               <div
                 key={item.cantante}
                 className="p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl flex justify-between items-center"
               >
-                <span className="text-slate-900 dark:text-white font-bold text-xs">
-                  {item.cantante}{' '}
-                  <span className="text-indigo-600 dark:text-indigo-400 ml-1">
+                <span className="text-slate-900 dark:text-white font-bold text-xs flex items-center gap-1.5 min-w-0">
+                  <span className="font-mono text-[10px] text-indigo-600 dark:text-indigo-400 shrink-0">
+                    {idx + 1}.
+                  </span>
+                  <span className="truncate">{item.cantante}</span>
+                  <span className="text-indigo-600 dark:text-indigo-400 ml-1 shrink-0">
                     {translateChord(normalizeKey(item.tono), useSpanishNomenclature)}
                     {isMinor ? 'm' : ''}
                   </span>

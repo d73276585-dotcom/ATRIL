@@ -1,0 +1,124 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildWhatsAppActivationUrl,
+  getNextRepertoireMeta,
+  getNextSongCorrelativeMeta,
+  mergeCorrelativeSingersOrder,
+  orderSongSingerKeys,
+  sortRepertoireEntries,
+  sortSongsCorrelative,
+} from './correlativeOrder';
+import type { RepertoriosMap, Song } from '../types/repertoire';
+
+function makeSong(id: string, orden: number, tonosCantantes: Record<string, string> = {}): Song {
+  return {
+    id,
+    orden,
+    titulo: `CANCIÓN ${id}`,
+    tonoOriginal: 'C',
+    modalidad: 'MAYOR',
+    genero: 'GENERAL',
+    ritmo: 'MUESTRA',
+    letraConAcordes: '',
+    tonosCantantes,
+  };
+}
+
+test('buildWhatsAppActivationUrl targets +591 64117161 with encoded device code message', () => {
+  const url = buildWhatsAppActivationUrl('ATR-ABC123-XYZ9-12');
+  assert.ok(url.startsWith('https://wa.me/59164117161?text='));
+  const decoded = decodeURIComponent(url.split('?text=')[1]);
+  assert.ok(decoded.includes('ATR-ABC123-XYZ9-12'));
+  assert.ok(decoded.includes('Atril'));
+});
+
+test('getNextSongCorrelativeMeta assigns sequential 1, 2, 3 IDs and orden', () => {
+  assert.deepEqual(getNextSongCorrelativeMeta([]), { nextId: '1', nextOrden: 1 });
+  const songs = [makeSong('1', 1)];
+  assert.deepEqual(getNextSongCorrelativeMeta(songs), { nextId: '2', nextOrden: 2 });
+  songs.push(makeSong('2', 2));
+  assert.deepEqual(getNextSongCorrelativeMeta(songs), { nextId: '3', nextOrden: 3 });
+
+  // Deleting song 2 still produces strictly monotonic next ID/orden instead of colliding with 3
+  const afterDelete = [makeSong('1', 1), makeSong('3', 3)];
+  assert.deepEqual(getNextSongCorrelativeMeta(afterDelete), { nextId: '4', nextOrden: 4 });
+});
+
+test('sortSongsCorrelative keeps songs ordered 1, 2, 3... by orden then numeric id', () => {
+  const unsorted = [makeSong('10', 10), makeSong('2', 2), makeSong('1', 1), makeSong('3', 3)];
+  const sorted = sortSongsCorrelative(unsorted);
+  assert.deepEqual(
+    sorted.map((s) => s.id),
+    ['1', '2', '3', '10']
+  );
+});
+
+test('getNextRepertoireMeta starts at rep1 when empty and increments 1, 2, 3...', () => {
+  const empty: RepertoriosMap = {};
+  assert.deepEqual(getNextRepertoireMeta(empty), {
+    nextNum: 1,
+    nextKey: 'rep1',
+    defaultName: 'REPERTORIO 1',
+  });
+
+  const reps: RepertoriosMap = {
+    rep1: {
+      id: 'rep1',
+      nombre: 'REPERTORIO 1',
+      cantante: '',
+      canciones: [],
+      cantantesCanciones: {},
+      colores: {},
+    },
+    rep2: {
+      id: 'rep2',
+      nombre: 'REPERTORIO 2',
+      cantante: '',
+      canciones: [],
+      cantantesCanciones: {},
+      colores: {},
+    },
+  };
+  assert.deepEqual(getNextRepertoireMeta(reps), {
+    nextNum: 3,
+    nextKey: 'rep3',
+    defaultName: 'REPERTORIO 3',
+  });
+});
+
+test('sortRepertoireEntries orders rep1, rep2, ..., rep10 numerically', () => {
+  const reps: RepertoriosMap = {
+    rep10: { id: 'rep10', nombre: 'DÉCIMO', cantante: '', canciones: [], cantantesCanciones: {}, colores: {} },
+    rep2: { id: 'rep2', nombre: 'SEGUNDO', cantante: '', canciones: [], cantantesCanciones: {}, colores: {} },
+    rep1: { id: 'rep1', nombre: 'PRIMERO', cantante: '', canciones: [], cantantesCanciones: {}, colores: {} },
+  };
+  assert.deepEqual(
+    sortRepertoireEntries(reps).map(([k]) => k),
+    ['rep1', 'rep2', 'rep10']
+  );
+});
+
+test('mergeCorrelativeSingersOrder preserves insertion sequence instead of alphabetical sort', () => {
+  let order: string[] = [];
+  const song1 = makeSong('1', 1, { ZULEMA: 'G' });
+  order = mergeCorrelativeSingersOrder(order, [song1], {}, 'ZULEMA');
+  assert.deepEqual(order, ['ZULEMA']);
+
+  song1.tonosCantantes.ALBERTO = 'A';
+  order = mergeCorrelativeSingersOrder(order, [song1], {}, 'ALBERTO');
+  assert.deepEqual(order, ['ZULEMA', 'ALBERTO']);
+
+  song1.tonosCantantes.CARLOS = 'C';
+  order = mergeCorrelativeSingersOrder(order, [song1], {}, 'CARLOS');
+  assert.deepEqual(order, ['ZULEMA', 'ALBERTO', 'CARLOS']);
+
+  const orderedEntries = orderSongSingerKeys(
+    { CARLOS: 'C', ALBERTO: 'A', ZULEMA: 'G' },
+    order
+  );
+  assert.deepEqual(
+    orderedEntries.map((e) => e.cantante),
+    ['ZULEMA', 'ALBERTO', 'CARLOS']
+  );
+});
