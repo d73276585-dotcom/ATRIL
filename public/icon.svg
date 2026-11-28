@@ -1,29 +1,30 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
   <defs>
     <linearGradient id="atril-bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0f172a" />
-      <stop offset="100%" stop-color="#020617" />
+      <stop offset="0%" stop-color="#2b2b2b" />
+      <stop offset="100%" stop-color="#050505" />
     </linearGradient>
-    <linearGradient id="atril-tile" x1="72" y1="72" x2="440" y2="440" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#3b82f6" />
-      <stop offset="100%" stop-color="#1d4ed8" />
+    <linearGradient id="atril-guitar" x1="140" y1="380" x2="380" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde047" />
+      <stop offset="50%" stop-color="#fb923c" />
+      <stop offset="100%" stop-color="#fbbf24" />
     </linearGradient>
   </defs>
   <rect width="512" height="512" rx="112" fill="url(#atril-bg)" />
-  <rect x="64" y="64" width="384" height="384" rx="92" fill="url(#atril-tile)" />
-  <path
-    d="M214 334V176.5c0-8.2 5.6-15.4 13.6-17.4l112-28C351.2 128.2 362 137 362 149v147"
-    stroke="#ffffff"
-    stroke-width="28"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-  />
-  <path
-    d="M214 222l148-37"
-    stroke="#dbeafe"
-    stroke-width="20"
-    stroke-linecap="round"
-  />
-  <circle cx="182" cy="342" r="42" fill="#ffffff" />
-  <circle cx="330" cy="304" r="42" fill="#ffffff" />
+  <rect x="14" y="14" width="484" height="484" rx="100" stroke="#ffffff" stroke-opacity="0.16" stroke-width="4" />
+  <g transform="translate(256 256) rotate(-45) translate(-256 -256)">
+    <path
+      d="M210 218c-36 0-62 24-62 56 0 22 14 38 22 48 6 8 6 18-4 28-14 14-26 34-26 58 0 44 36 74 84 74s84-30 84-74c0-24-12-44-26-58-10-10-10-20-4-28 8-10 22-26 22-48 0-32-26-56-62-56"
+      stroke="url(#atril-guitar)"
+      stroke-width="18"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <circle cx="224" cy="284" r="24" stroke="url(#atril-guitar)" stroke-width="14" />
+    <line x1="184" y1="406" x2="264" y2="406" stroke="url(#atril-guitar)" stroke-width="14" stroke-linecap="round" />
+    <line x1="210" y1="258" x2="210" y2="132" stroke="url(#atril-guitar)" stroke-width="12" stroke-linecap="round" />
+    <line x1="238" y1="258" x2="238" y2="132" stroke="url(#atril-guitar)" stroke-width="12" stroke-linecap="round" />
+    <rect x="202" y="76" width="44" height="58" rx="10" stroke="url(#atril-guitar)" stroke-width="14" />
+    <path d="M188 90h12M188 106h12M188 122h12M248 90h12M248 106h12M248 122h12" stroke="url(#atril-guitar)" stroke-width="10" stroke-linecap="round" />
+  </g>
 </svg>

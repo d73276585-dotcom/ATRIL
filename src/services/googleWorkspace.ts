@@ -16,6 +16,11 @@ import {
   parseCsvRows,
   type SheetActivationEvaluation,
 } from '../utils/activation';
+import {
+  extractSpreadsheetTitleFromHtml,
+  fetchPublicSheetTabCsv,
+} from './googleSheetsPublic';
+import { loadGroupSnapshotFromFirestore } from './firebaseDb';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
@@ -742,42 +747,74 @@ export async function loadPublicGroupSpreadsheet(
     try {
       return await loadSpreadsheetSnapshot(accessToken, spreadsheetId);
     } catch {
-      // Fall back to server CSV reader
+      // Fall back to public CSV reader or Firestore
     }
   }
 
-  const res = await fetch(
-    `/api/sheets/public-read?sheetId=${encodeURIComponent(spreadsheetId)}`
-  );
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(
-      err.error ??
-        'No se pudo abrir el grupo compartido. Asegúrate de que el creador habilitó el enlace público.'
-    );
+  const [cancioneroCsv, repertoriosCsv, tonosCsv, configCsv] = await Promise.all([
+    fetchPublicSheetTabCsv(spreadsheetId, 'CANCIONERO'),
+    fetchPublicSheetTabCsv(spreadsheetId, 'REPERTORIOS'),
+    fetchPublicSheetTabCsv(spreadsheetId, 'TONOS CANTANTES'),
+    fetchPublicSheetTabCsv(spreadsheetId, 'CONFIG'),
+  ]);
+
+  let legacyListasCsv: string | null = null;
+  let legacyCancionesCsv: string | null = null;
+  if (!cancioneroCsv) {
+    [legacyListasCsv, legacyCancionesCsv] = await Promise.all([
+      fetchPublicSheetTabCsv(spreadsheetId, 'Listas'),
+      fetchPublicSheetTabCsv(spreadsheetId, 'Canciones'),
+    ]);
   }
 
-  const payload = (await res.json()) as {
-    title?: string;
-    cancioneroCsv?: string;
-    repertoriosCsv?: string;
-    tonosCsv?: string;
-    configCsv?: string;
-    listasCsv?: string;
-    cancionesCsv?: string;
-  };
+  let fallbackCsv: string | null = null;
+  if (!cancioneroCsv && !legacyCancionesCsv) {
+    fallbackCsv = await fetchPublicSheetTabCsv(spreadsheetId);
+  }
 
-  const snapshot = parseAtrilSnapshotFromRows({
-    cancioneroRows: payload.cancioneroCsv ? parseCsvRows(payload.cancioneroCsv) : [],
-    repertorioRows: payload.repertoriosCsv ? parseCsvRows(payload.repertoriosCsv) : [],
-    tonosRows: payload.tonosCsv ? parseCsvRows(payload.tonosCsv) : [],
-    configRows: payload.configCsv ? parseCsvRows(payload.configCsv) : [],
-    legacyListRows: payload.listasCsv ? parseCsvRows(payload.listasCsv) : [],
-    legacySongRows: payload.cancionesCsv ? parseCsvRows(payload.cancionesCsv) : [],
-  });
+  if (cancioneroCsv || legacyCancionesCsv || fallbackCsv) {
+    let resolvedTitle = 'Grupo Compartido - Atril';
+    try {
+      const htmlRes = await fetch(
+        `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/htmlview`,
+        { redirect: 'follow' }
+      );
+      if (htmlRes.ok) {
+        const html = await htmlRes.text();
+        const extracted = extractSpreadsheetTitleFromHtml(html);
+        if (extracted) resolvedTitle = extracted;
+      }
+    } catch {
+      // Optional title probe fallback
+    }
 
-  return {
-    title: payload.title || 'Grupo Compartido',
-    snapshot,
-  };
+    const snapshot = parseAtrilSnapshotFromRows({
+      cancioneroRows: cancioneroCsv ? parseCsvRows(cancioneroCsv) : [],
+      repertorioRows: repertoriosCsv ? parseCsvRows(repertoriosCsv) : [],
+      tonosRows: tonosCsv ? parseCsvRows(tonosCsv) : [],
+      configRows: configCsv ? parseCsvRows(configCsv) : [],
+      legacyListRows: legacyListasCsv ? parseCsvRows(legacyListasCsv) : [],
+      legacySongRows:
+        legacyCancionesCsv || fallbackCsv
+          ? parseCsvRows(legacyCancionesCsv ?? fallbackCsv ?? '')
+          : [],
+    });
+
+    return {
+      title: resolvedTitle,
+      snapshot,
+    };
+  }
+
+  const firestoreGroup = await loadGroupSnapshotFromFirestore(spreadsheetId).catch(() => null);
+  if (firestoreGroup) {
+    return {
+      title: firestoreGroup.title,
+      snapshot: firestoreGroup.snapshot,
+    };
+  }
+
+  throw new Error(
+    'La hoja compartida requiere permiso de visualización ("Cualquier persona con el enlace puede ver") o iniciar sesión con Google.'
+  );
 }

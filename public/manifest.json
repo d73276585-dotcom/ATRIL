@@ -1,36 +1,36 @@
 {
-  "id": "/",
+  "id": "./",
   "name": "Atril",
   "short_name": "Atril",
-  "description": "ATRIL: cancionero adaptable con letras, acordes, transposición, repertorios y almacenamiento en Google Drive.",
+  "description": "ATRIL: cancionero adaptable con letras, acordes, transposición, repertorios y sincronización en la nube.",
   "theme_color": "#020617",
   "background_color": "#020617",
   "display": "standalone",
   "orientation": "any",
   "lang": "es",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": "./",
+  "scope": "./",
   "icons": [
     {
-      "src": "/icon.svg",
+      "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"
     },
     {
-      "src": "/pwa-192x192.png",
+      "src": "./pwa-192x192.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/pwa-512x512.png",
+      "src": "./pwa-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/pwa-maskable-512x512.png",
+      "src": "./pwa-maskable-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"

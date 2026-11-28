@@ -1,4 +1,4 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
   getAuth,
   signInWithPopup,
@@ -13,8 +13,8 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets',
 ] as const;
 
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
+export const firebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+export const auth = getAuth(firebaseApp);
 
 const provider = new GoogleAuthProvider();
 for (const scope of WORKSPACE_SCOPES) {
@@ -24,6 +24,8 @@ for (const scope of WORKSPACE_SCOPES) {
 let isSigningIn = false;
 // Access token is strictly kept in JS memory only (never localStorage or sessionStorage).
 let cachedAccessToken: string | null = null;
+
+export const getCurrentAuthUser = (): User | null => auth.currentUser;
 
 export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,

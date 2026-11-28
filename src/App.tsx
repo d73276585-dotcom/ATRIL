@@ -2,10 +2,27 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   getAccessToken,
+  getCurrentAuthUser,
   googleSignIn,
   initAuth,
   logoutGoogle,
 } from './services/firebaseAuth';
+import {
+  blockGroupDeviceInFirestore,
+  ensureUserProfile,
+  listGroupAccessFromFirestore,
+  loadGroupSnapshotFromFirestore,
+  loadOwnedGroupsFromFirestore,
+  loadPersonalWorkspaceFromFirestore,
+  registerMemberDeviceInFirestore,
+  syncGroupSnapshotIncremental,
+  syncPersonalSnapshotIncremental,
+  unblockGroupDeviceInFirestore,
+} from './services/firebaseDb';
+import {
+  buildGroupInviteUrl,
+  verifyDeviceActivationOnline,
+} from './services/googleSheetsPublic';
 import {
   createGroupSpreadsheet,
   enableGroupLinkSharing,
@@ -22,6 +39,7 @@ import {
   clearActivationRecord,
   getBoundGoogleAccount,
   getOrCreateDeviceIdentity,
+  hydrateStorageFromIdb,
   loadBoundGoogleAccount,
   loadGroupCache,
   loadJoinedGroups,
@@ -136,6 +154,13 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const syncQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingSyncCountRef = useRef(0);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestPendingSnapshotRef = useRef<{
+    session: WorkspaceSession;
+    snapshot: AtrilRepertoireSnapshot;
+    deletedSongBackup?: Song;
+  } | null>(null);
+  const lastFirestoreBaselineRef = useRef<Record<string, AtrilRepertoireSnapshot>>({});
 
   // Modals
   const [shareModalOpen, setShareModalOpen] = useState(false);
@@ -301,29 +326,12 @@ export default function App() {
       email?: string
     ): Promise<{ allowed: boolean; reason?: string }> => {
       try {
-        const res = await fetch(`/api/groups/${encodeURIComponent(sheetId)}/join`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ deviceId: devId, name, email }),
+        return await registerMemberDeviceInFirestore({
+          groupId: sheetId,
+          deviceId: devId,
+          name,
+          email,
         });
-        const data = (await res.json()) as {
-          allowed?: boolean;
-          blocked?: boolean;
-          reason?: string;
-          joinedDevices?: GroupDeviceEntry[];
-          blockedDevices?: GroupDeviceEntry[];
-        };
-        if (res.status === 403 || data.allowed === false) {
-          return {
-            allowed: false,
-            reason:
-              data.reason ??
-              'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.',
-          };
-        }
-        if (data.joinedDevices) setJoinedDevices(data.joinedDevices);
-        if (data.blockedDevices) setBlockedDevices(data.blockedDevices);
-        return { allowed: true };
       } catch {
         return { allowed: true };
       }
@@ -359,11 +367,19 @@ export default function App() {
       const [{ deviceId: devId, requestCode }, loadedBound] = await Promise.all([
         getOrCreateDeviceIdentity(),
         loadBoundGoogleAccount(),
+        hydrateStorageFromIdb(),
       ]);
       if (!mounted) return;
       setDeviceId(devId);
       setGeneratedCode(requestCode);
       setBoundAccount(loadedBound);
+      setExistingGroups(loadOwnedGroupsCache());
+      setJoinedGroups(loadJoinedGroups());
+
+      const currentAuthUser = getCurrentAuthUser();
+      if (currentAuthUser && currentAuthUser.emailVerified) {
+        void ensureUserProfile(currentAuthUser, devId);
+      }
 
       const params = new URLSearchParams(window.location.search);
       const isAutostartPreview = params.get('autostart') === '1';
@@ -401,24 +417,18 @@ export default function App() {
         return;
       }
 
-      // Silently re-verify against owner's Google Sheet if online (offline tolerant)
-      try {
-        const res = await fetch('/api/activation/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: saved.requestCode, deviceId: devId }),
-        });
-        const data = (await res.json()) as {
-          authorized?: boolean;
-          sheetAccessRestricted?: boolean;
-        };
-        if (res.ok && data.authorized === false && !data.sheetAccessRestricted) {
-          clearActivationRecord();
-          if (mounted) setStage('activation');
-          return;
+      // Silently re-verify directly against owner's Google Sheet if online (offline tolerant)
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        try {
+          const data = await verifyDeviceActivationOnline(saved.requestCode, devId);
+          if (data.authorized === false && !data.sheetAccessRestricted) {
+            clearActivationRecord();
+            if (mounted) setStage('activation');
+            return;
+          }
+        } catch {
+          // Offline tolerance if already activated on this device
         }
-      } catch {
-        // Offline tolerance if already activated on this device
       }
 
       const tok = await getAccessToken();
@@ -602,8 +612,9 @@ export default function App() {
 
         setGoogleUser(result.user);
         setAccessToken(result.accessToken);
+        await ensureUserProfile(result.user, deviceId || 'DEV-LOCAL');
 
-        // Equalize any cached personal snapshot (two-way merge between offline edits & Google Sheets)
+        // Equalize any cached personal snapshot (two-way merge between offline edits, Sheets & Firestore)
         const personalCached = loadPersonalCache();
         if (personalCached?.spreadsheetId) {
           try {
@@ -624,6 +635,16 @@ export default function App() {
                 merged
               );
             }
+            await syncPersonalSnapshotIncremental({
+              uid: result.user.uid,
+              deviceId: deviceId || 'DEV-LOCAL',
+              title: 'Mi Repertorio',
+              spreadsheetId: personalCached.spreadsheetId,
+              spreadsheetUrl: personalCached.spreadsheetUrl,
+              prevSnapshot: lastFirestoreBaselineRef.current[`personal:${result.user.uid}`] ?? null,
+              nextSnapshot: merged,
+            });
+            lastFirestoreBaselineRef.current[`personal:${result.user.uid}`] = merged;
             savePersonalCache({
               ...personalCached,
               snapshot: merged,
@@ -636,7 +657,12 @@ export default function App() {
           }
         }
 
-        const groups = await listUserGroupSpreadsheets(result.accessToken);
+        const driveGroups = await listUserGroupSpreadsheets(result.accessToken);
+        const firestoreGroups = await loadOwnedGroupsFromFirestore(result.user.uid).catch(() => []);
+        const groupMap = new Map<string, DriveSheetSummary>();
+        for (const g of firestoreGroups) groupMap.set(g.id, g);
+        for (const g of driveGroups) groupMap.set(g.id, g);
+        const groups = Array.from(groupMap.values());
         setExistingGroups(groups);
         saveOwnedGroupsCache(groups);
 
@@ -727,8 +753,51 @@ export default function App() {
       return;
     }
 
-    // Online-first sync: obtain or reuse Google Drive token immediately; fallback to offline cache only if cancelled/blocked
+    // If Firebase Auth already has a verified user and cache exists, allow opening personal Firestore/IndexedDB offline-first
+    const authUser = getCurrentAuthUser();
     let token = accessToken;
+    if (!token && authUser?.emailVerified) {
+      try {
+        const fsLoaded = await loadPersonalWorkspaceFromFirestore(authUser.uid);
+        if (fsLoaded) {
+          const mergedSnap = cached?.pendingSync
+            ? reconcileAtrilSnapshots({
+                base: cached.syncedSnapshot,
+                local: cached.snapshot,
+                cloud: fsLoaded.snapshot,
+                hasLocalPendingChanges: true,
+              }).merged
+            : fsLoaded.snapshot;
+          lastFirestoreBaselineRef.current[`personal:${authUser.uid}`] = fsLoaded.snapshot;
+          applySnapshot(mergedSnap);
+          savePersonalCache({
+            title: fsLoaded.title,
+            spreadsheetId: fsLoaded.spreadsheetId ?? cached?.spreadsheetId ?? null,
+            spreadsheetUrl: fsLoaded.spreadsheetUrl ?? cached?.spreadsheetUrl ?? null,
+            snapshot: mergedSnap,
+            syncedSnapshot: fsLoaded.snapshot,
+            updatedAt: new Date().toISOString(),
+            pendingSync: Boolean(cached?.pendingSync),
+          });
+          setSession({
+            mode: 'personal',
+            isAdmin: true,
+            userName: activeUserShortName,
+            workspaceName: 'Mi Repertorio',
+            spreadsheetId: fsLoaded.spreadsheetId ?? cached?.spreadsheetId ?? null,
+            spreadsheetUrl: fsLoaded.spreadsheetUrl ?? cached?.spreadsheetUrl ?? null,
+            shareInviteUrl: null,
+            isPublicReadOnly: false,
+          });
+          setStage('workspace');
+          return;
+        }
+      } catch {
+        // Fall through to Google Drive sign-in
+      }
+    }
+
+    // Online-first sync: obtain or reuse Google Drive token immediately; fallback to offline cache only if cancelled/blocked
     if (!token) {
       token = await handleGoogleSignIn();
       if (!token) {
@@ -744,6 +813,7 @@ export default function App() {
     try {
       await syncQueueRef.current.catch(() => {});
       const { sheet, createdNew } = await findOrCreatePersonalSpreadsheet(token);
+      const liveAuthUser = getCurrentAuthUser();
       if (createdNew) {
         const initialSnap: AtrilRepertoireSnapshot = {
           songs: [...SEED_SONGS],
@@ -761,6 +831,19 @@ export default function App() {
           updatedAt: new Date().toISOString(),
           pendingSync: false,
         });
+        if (liveAuthUser?.emailVerified) {
+          await syncPersonalSnapshotIncremental({
+            uid: liveAuthUser.uid,
+            deviceId: deviceId || 'DEV-LOCAL',
+            title: 'Mi Repertorio',
+            spreadsheetId: sheet.id,
+            spreadsheetUrl:
+              sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
+            prevSnapshot: null,
+            nextSnapshot: initialSnap,
+          }).catch(() => {});
+          lastFirestoreBaselineRef.current[`personal:${liveAuthUser.uid}`] = initialSnap;
+        }
       } else {
         const loaded = await loadSpreadsheetSnapshot(token, sheet.id);
         const latestCached = loadPersonalCache();
@@ -786,6 +869,19 @@ export default function App() {
           updatedAt: new Date().toISOString(),
           pendingSync: false,
         });
+        if (liveAuthUser?.emailVerified) {
+          await syncPersonalSnapshotIncremental({
+            uid: liveAuthUser.uid,
+            deviceId: deviceId || 'DEV-LOCAL',
+            title: 'Mi Repertorio',
+            spreadsheetId: sheet.id,
+            spreadsheetUrl:
+              sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
+            prevSnapshot: lastFirestoreBaselineRef.current[`personal:${liveAuthUser.uid}`] ?? null,
+            nextSnapshot: merged,
+          }).catch(() => {});
+          lastFirestoreBaselineRef.current[`personal:${liveAuthUser.uid}`] = merged;
+        }
       }
       setSession({
         mode: 'personal',
@@ -838,7 +934,7 @@ export default function App() {
         workspaceName: cleanLabel,
         spreadsheetId: demoGroupId,
         spreadsheetUrl: null,
-        shareInviteUrl: `${window.location.origin}/?grupo=${encodeURIComponent(demoGroupId)}`,
+        shareInviteUrl: buildGroupInviteUrl(demoGroupId),
         isPublicReadOnly: true,
         isDemo: true,
       });
@@ -891,6 +987,21 @@ export default function App() {
         pendingSync: false,
       });
 
+      const liveAuthUser = getCurrentAuthUser();
+      if (liveAuthUser?.emailVerified) {
+        await syncGroupSnapshotIncremental({
+          groupId: sheet.id,
+          ownerUid: liveAuthUser.uid,
+          title: `Grupo: ${groupName}`,
+          spreadsheetUrl: sheetUrl,
+          isPublicReadOnly: linkReady,
+          restrictedToMembers: false,
+          prevSnapshot: null,
+          nextSnapshot: initialGroupSnap,
+        }).catch(() => {});
+        lastFirestoreBaselineRef.current[`group:${sheet.id}`] = initialGroupSnap;
+      }
+
       setSession({
         mode: 'create-group',
         isAdmin: true,
@@ -898,7 +1009,7 @@ export default function App() {
         workspaceName: `Grupo: ${groupName}`,
         spreadsheetId: sheet.id,
         spreadsheetUrl: sheetUrl,
-        shareInviteUrl: `${window.location.origin}/?grupo=${encodeURIComponent(sheet.id)}`,
+        shareInviteUrl: buildGroupInviteUrl(sheet.id),
         isPublicReadOnly: linkReady,
       });
       setStage('workspace');
@@ -922,7 +1033,7 @@ export default function App() {
         workspaceName: workspaceLabel,
         spreadsheetId: sheet.id,
         spreadsheetUrl: null,
-        shareInviteUrl: `${window.location.origin}/?grupo=${encodeURIComponent(sheet.id)}`,
+        shareInviteUrl: buildGroupInviteUrl(sheet.id),
         isPublicReadOnly: true,
         isDemo: true,
       });
@@ -947,7 +1058,7 @@ export default function App() {
           cached.spreadsheetUrl ??
           sheet.webViewLink ??
           `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
-        shareInviteUrl: `${window.location.origin}/?grupo=${encodeURIComponent(sheet.id)}`,
+        shareInviteUrl: buildGroupInviteUrl(sheet.id),
         isPublicReadOnly: Boolean(cached.isPublicReadOnly),
       });
       setStage('workspace');
@@ -961,6 +1072,59 @@ export default function App() {
     }
 
     let token = accessToken;
+    const authUser = getCurrentAuthUser();
+    if (!token && authUser?.emailVerified) {
+      try {
+        const fsGroup = await loadGroupSnapshotFromFirestore(sheet.id);
+        if (fsGroup && fsGroup.ownerUid === authUser.uid) {
+          const accessData = await listGroupAccessFromFirestore(sheet.id).catch(() => ({
+            joinedDevices: [],
+            blockedDevices: [],
+            blockedEmails: [],
+          }));
+          setJoinedDevices(accessData.joinedDevices);
+          setBlockedDevices(accessData.blockedDevices);
+          lastFirestoreBaselineRef.current[`group:${sheet.id}`] = fsGroup.snapshot;
+          const snap: AtrilRepertoireSnapshot = {
+            ...fsGroup.snapshot,
+            groupAccess: {
+              ...(fsGroup.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS),
+              restrictedToMembers: fsGroup.restrictedToMembers,
+              blockedDevices: accessData.blockedDevices,
+              blockedEmails: accessData.blockedEmails,
+            },
+          };
+          applySnapshot(snap);
+          saveGroupCache(sheet.id, {
+            title: workspaceLabel,
+            spreadsheetId: sheet.id,
+            spreadsheetUrl:
+              sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
+            isPublicReadOnly: fsGroup.isPublicReadOnly,
+            snapshot: snap,
+            syncedSnapshot: snap,
+            updatedAt: new Date().toISOString(),
+            pendingSync: false,
+          });
+          setSession({
+            mode: 'create-group',
+            isAdmin: true,
+            userName: activeUserShortName,
+            workspaceName: workspaceLabel,
+            spreadsheetId: sheet.id,
+            spreadsheetUrl:
+              sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
+            shareInviteUrl: buildGroupInviteUrl(sheet.id),
+            isPublicReadOnly: fsGroup.isPublicReadOnly,
+          });
+          setStage('workspace');
+          return;
+        }
+      } catch {
+        // Fall through to Google Drive login
+      }
+    }
+
     if (!token) {
       token = await handleGoogleSignIn();
       if (!token) {
@@ -990,42 +1154,35 @@ export default function App() {
         users: [],
       }));
 
-      // Merge any server blacklist/member list so the sheet CONFIG stays authoritative too
+      // Merge Firestore blacklist/joined devices cleanly so sheet CONFIG stays synced
       try {
-        const accessRes = await fetch(`/api/groups/${encodeURIComponent(sheet.id)}/access`);
-        if (accessRes.ok) {
-          const srv = (await accessRes.json()) as {
-            joinedDevices?: GroupDeviceEntry[];
-            blockedDevices?: GroupDeviceEntry[];
-            blockedEmails?: string[];
-          };
-          setJoinedDevices(srv.joinedDevices ?? []);
-          const mergedBlockedMap = new Map<string, GroupDeviceEntry>();
-          for (const d of snapshotToUse.groupAccess?.blockedDevices || []) {
-            mergedBlockedMap.set(d.deviceId.toUpperCase(), d);
-          }
-          for (const d of srv.blockedDevices || []) {
-            mergedBlockedMap.set(d.deviceId.toUpperCase(), d);
-          }
-          const mergedBlocked = Array.from(mergedBlockedMap.values());
-          setBlockedDevices(mergedBlocked);
-          const emailSet = new Set(
-            [
-              ...(snapshotToUse.groupAccess?.blockedEmails || []),
-              ...(srv.blockedEmails || []),
-            ]
-              .map((e) => e.trim().toLowerCase())
-              .filter(Boolean)
-          );
-          snapshotToUse = {
-            ...snapshotToUse,
-            groupAccess: {
-              ...(snapshotToUse.groupAccess ?? DEFAULT_GROUP_ACCESS),
-              blockedDevices: mergedBlocked,
-              blockedEmails: Array.from(emailSet),
-            },
-          };
+        const srv = await listGroupAccessFromFirestore(sheet.id);
+        setJoinedDevices(srv.joinedDevices);
+        const mergedBlockedMap = new Map<string, GroupDeviceEntry>();
+        for (const d of snapshotToUse.groupAccess?.blockedDevices || []) {
+          mergedBlockedMap.set(d.deviceId.toUpperCase(), d);
         }
+        for (const d of srv.blockedDevices) {
+          mergedBlockedMap.set(d.deviceId.toUpperCase(), d);
+        }
+        const mergedBlocked = Array.from(mergedBlockedMap.values());
+        setBlockedDevices(mergedBlocked);
+        const emailSet = new Set(
+          [
+            ...(snapshotToUse.groupAccess?.blockedEmails || []),
+            ...(srv.blockedEmails || []),
+          ]
+            .map((e) => e.trim().toLowerCase())
+            .filter(Boolean)
+        );
+        snapshotToUse = {
+          ...snapshotToUse,
+          groupAccess: {
+            ...(snapshotToUse.groupAccess ?? DEFAULT_GROUP_ACCESS),
+            blockedDevices: mergedBlocked,
+            blockedEmails: Array.from(emailSet),
+          },
+        };
       } catch {
         // Offline / transient network tolerance
       }
@@ -1043,6 +1200,21 @@ export default function App() {
         pendingSync: false,
       });
 
+      const liveAuthUser = getCurrentAuthUser();
+      if (liveAuthUser?.emailVerified) {
+        await syncGroupSnapshotIncremental({
+          groupId: sheet.id,
+          ownerUid: liveAuthUser.uid,
+          title: workspaceLabel,
+          spreadsheetUrl: sheetUrl,
+          isPublicReadOnly: perms.isPublicAnyone,
+          restrictedToMembers: Boolean(snapshotToUse.groupAccess?.restrictedToMembers),
+          prevSnapshot: lastFirestoreBaselineRef.current[`group:${sheet.id}`] ?? null,
+          nextSnapshot: snapshotToUse,
+        }).catch(() => {});
+        lastFirestoreBaselineRef.current[`group:${sheet.id}`] = snapshotToUse;
+      }
+
       applySnapshot(snapshotToUse);
       setSession({
         mode: 'create-group',
@@ -1051,7 +1223,7 @@ export default function App() {
         workspaceName: workspaceLabel,
         spreadsheetId: sheet.id,
         spreadsheetUrl: sheetUrl,
-        shareInviteUrl: `${window.location.origin}/?grupo=${encodeURIComponent(sheet.id)}`,
+        shareInviteUrl: buildGroupInviteUrl(sheet.id),
         isPublicReadOnly: perms.isPublicAnyone,
       });
       setStage('workspace');
@@ -1264,41 +1436,82 @@ export default function App() {
     }
   };
 
+  const syncSnapshotToCloud = async (
+    targetSession: WorkspaceSession | null,
+    nextSnapshot: AtrilRepertoireSnapshot,
+    deletedSongBackup?: Song
+  ) => {
+    if (!targetSession || targetSession.isDemo) return;
+    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const authUser = getCurrentAuthUser();
+    const canSyncFirestore = Boolean(authUser?.emailVerified) && !isOfflineNow;
+    const canSyncDrive = Boolean(accessToken && targetSession.spreadsheetId) && !isOfflineNow;
+
+    persistSnapshotToCache(targetSession, nextSnapshot, !canSyncFirestore && !canSyncDrive);
+
+    if (canSyncFirestore && authUser) {
+      if (targetSession.mode === 'personal') {
+        const key = `personal:${authUser.uid}`;
+        await syncPersonalSnapshotIncremental({
+          uid: authUser.uid,
+          deviceId: deviceId || 'DEV-LOCAL',
+          title: targetSession.workspaceName || 'Mi Repertorio',
+          spreadsheetId: targetSession.spreadsheetId,
+          spreadsheetUrl: targetSession.spreadsheetUrl,
+          prevSnapshot: lastFirestoreBaselineRef.current[key] ?? null,
+          nextSnapshot,
+        });
+        lastFirestoreBaselineRef.current[key] = nextSnapshot;
+      } else if (targetSession.mode === 'create-group' && targetSession.spreadsheetId) {
+        const key = `group:${targetSession.spreadsheetId}`;
+        await syncGroupSnapshotIncremental({
+          groupId: targetSession.spreadsheetId,
+          ownerUid: authUser.uid,
+          title: targetSession.workspaceName,
+          spreadsheetUrl: targetSession.spreadsheetUrl,
+          isPublicReadOnly: targetSession.isPublicReadOnly,
+          restrictedToMembers: Boolean(nextSnapshot.groupAccess?.restrictedToMembers),
+          prevSnapshot: lastFirestoreBaselineRef.current[key] ?? null,
+          nextSnapshot,
+        });
+        lastFirestoreBaselineRef.current[key] = nextSnapshot;
+      }
+    }
+
+    if (canSyncDrive && accessToken && targetSession.spreadsheetId) {
+      await saveSpreadsheetSnapshot(
+        accessToken,
+        targetSession.spreadsheetId,
+        nextSnapshot,
+        deletedSongBackup
+      );
+    }
+
+    if (canSyncFirestore || canSyncDrive) {
+      persistSnapshotToCache(targetSession, nextSnapshot, false);
+    }
+  };
+
   const syncSnapshotToDrive = async (
     nextSnapshot: AtrilRepertoireSnapshot,
     deletedSongBackup?: Song
   ) => {
-    persistSnapshotToCache(session, nextSnapshot, !accessToken || !navigator.onLine);
-    if (!accessToken || !session?.spreadsheetId || session.isDemo) return;
-    await saveSpreadsheetSnapshot(
-      accessToken,
-      session.spreadsheetId,
-      nextSnapshot,
-      deletedSongBackup
-    );
-    persistSnapshotToCache(session, nextSnapshot, false);
+    await syncSnapshotToCloud(session, nextSnapshot, deletedSongBackup);
   };
 
-  const queueBackgroundSync = (
-    nextSnapshot: AtrilRepertoireSnapshot,
-    deletedSongBackup?: Song
-  ) => {
-    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
-    persistSnapshotToCache(session, nextSnapshot, isOfflineNow || !accessToken);
-    if (!accessToken || !session?.spreadsheetId || session.isDemo || isOfflineNow) {
-      return;
-    }
-    const token = accessToken;
-    const sheetId = session.spreadsheetId;
-    const sessionCopy = session;
+  const flushCoalescedCloudSync = () => {
+    const latest = latestPendingSnapshotRef.current;
+    if (!latest) return;
+    latestPendingSnapshotRef.current = null;
+
+    const { session: sessionCopy, snapshot: nextSnapshot, deletedSongBackup } = latest;
     pendingSyncCountRef.current += 1;
     setIsSyncing(true);
+
     const run = syncQueueRef.current
       .catch(() => {})
-      .then(() => saveSpreadsheetSnapshot(token, sheetId, nextSnapshot, deletedSongBackup))
-      .then(() => {
-        persistSnapshotToCache(sessionCopy, nextSnapshot, false);
-      });
+      .then(() => syncSnapshotToCloud(sessionCopy, nextSnapshot, deletedSongBackup));
+
     syncQueueRef.current = run
       .catch((err) => {
         persistSnapshotToCache(sessionCopy, nextSnapshot, true);
@@ -1306,7 +1519,7 @@ export default function App() {
           setAccessToken(null);
         }
         setHubError(
-          err instanceof Error ? err.message : 'Error guardando cambios en Google Drive.'
+          err instanceof Error ? err.message : 'Error guardando cambios en la nube.'
         );
       })
       .finally(() => {
@@ -1314,7 +1527,38 @@ export default function App() {
         if (pendingSyncCountRef.current === 0) {
           setIsSyncing(false);
         }
+        if (latestPendingSnapshotRef.current) {
+          flushCoalescedCloudSync();
+        }
       });
+  };
+
+  const queueBackgroundSync = (
+    nextSnapshot: AtrilRepertoireSnapshot,
+    deletedSongBackup?: Song
+  ) => {
+    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const authUser = getCurrentAuthUser();
+    const hasCloudRoute = Boolean(authUser?.emailVerified) || Boolean(accessToken);
+    persistSnapshotToCache(session, nextSnapshot, isOfflineNow || !hasCloudRoute);
+
+    if (!session || session.isDemo || isOfflineNow || !hasCloudRoute) {
+      return;
+    }
+
+    latestPendingSnapshotRef.current = {
+      session,
+      snapshot: nextSnapshot,
+      deletedSongBackup,
+    };
+
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      flushCoalescedCloudSync();
+    }, 350);
   };
 
   const handleReloadFromCloud = async () => {
@@ -1693,21 +1937,13 @@ export default function App() {
   const handleRefreshAccessLists = useCallback(async () => {
     if (!session?.spreadsheetId) return;
     try {
-      const res = await fetch(
-        `/api/groups/${encodeURIComponent(session.spreadsheetId)}/access`
-      );
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        joinedDevices?: GroupDeviceEntry[];
-        blockedDevices?: GroupDeviceEntry[];
-      };
-      setJoinedDevices(data.joinedDevices ?? []);
-      const serverBlocked = data.blockedDevices ?? [];
+      const data = await listGroupAccessFromFirestore(session.spreadsheetId);
+      setJoinedDevices(data.joinedDevices);
       const mergedMap = new Map<string, GroupDeviceEntry>();
       for (const d of groupAccess.blockedDevices || []) {
         mergedMap.set(d.deviceId.toUpperCase(), d);
       }
-      for (const d of serverBlocked) {
+      for (const d of data.blockedDevices) {
         mergedMap.set(d.deviceId.toUpperCase(), d);
       }
       setBlockedDevices(Array.from(mergedMap.values()));
@@ -1752,27 +1988,17 @@ export default function App() {
       onConfirm: async () => {
         setIsConfirmBusy(true);
         try {
-          const res = await fetch(
-            `/api/groups/${encodeURIComponent(sheetId)}/block`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(device),
-            }
-          );
-          const data = res.ok
-            ? ((await res.json()) as {
-                joinedDevices?: GroupDeviceEntry[];
-                blockedDevices?: GroupDeviceEntry[];
-                blockedEmails?: string[];
-              })
-            : {};
+          await blockGroupDeviceInFirestore({
+            groupId: sheetId,
+            device,
+          }).catch(() => {});
+          const refreshed = await listGroupAccessFromFirestore(sheetId).catch(() => null);
           const nextJoined =
-            data.joinedDevices ??
+            refreshed?.joinedDevices ??
             joinedDevices.filter(
               (d) => d.deviceId.toUpperCase() !== device.deviceId.toUpperCase()
             );
-          const nextBlocked = data.blockedDevices ?? [
+          const nextBlocked = refreshed?.blockedDevices ?? [
             device,
             ...blockedDevices.filter(
               (d) => d.deviceId.toUpperCase() !== device.deviceId.toUpperCase()
@@ -1781,7 +2007,7 @@ export default function App() {
           const emailSet = new Set(
             [
               ...(groupAccess.blockedEmails || []),
-              ...(data.blockedEmails || []),
+              ...(refreshed?.blockedEmails || []),
               ...(device.email ? [device.email] : []),
             ]
               .map((e) => e.trim().toLowerCase())
@@ -1802,10 +2028,7 @@ export default function App() {
             ritmosOrder,
             groupAccess: nextAccess,
           };
-          persistSnapshotToCache(session, nextSnap, !accessToken || !navigator.onLine);
-          if (accessToken && !session.isDemo) {
-            await syncSnapshotToDrive(nextSnap);
-          }
+          await syncSnapshotToCloud(session, nextSnap);
           setConfirmDialog((d) => ({ ...d, isOpen: false }));
         } finally {
           setIsConfirmBusy(false);
@@ -1817,34 +2040,24 @@ export default function App() {
   const handleUnblockGroupDevice = async (device: GroupDeviceEntry) => {
     if (!session?.spreadsheetId) return;
     const sheetId = session.spreadsheetId;
-    const res = await fetch(
-      `/api/groups/${encodeURIComponent(sheetId)}/unblock`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId: device.deviceId, email: device.email }),
-      }
-    );
-    const data = res.ok
-      ? ((await res.json()) as {
-          joinedDevices?: GroupDeviceEntry[];
-          blockedDevices?: GroupDeviceEntry[];
-          blockedEmails?: string[];
-        })
-      : {};
+    await unblockGroupDeviceInFirestore({
+      groupId: sheetId,
+      device,
+    }).catch(() => {});
+    const refreshed = await listGroupAccessFromFirestore(sheetId).catch(() => null);
     const nextBlocked =
-      data.blockedDevices ??
+      refreshed?.blockedDevices ??
       blockedDevices.filter(
         (d) => d.deviceId.toUpperCase() !== device.deviceId.toUpperCase()
       );
     const removedEmail = (device.email || '').trim().toLowerCase();
     const nextBlockedEmails =
-      data.blockedEmails ??
+      refreshed?.blockedEmails ??
       (groupAccess.blockedEmails || []).filter(
         (e) => e.trim().toLowerCase() !== removedEmail
       );
     setBlockedDevices(nextBlocked);
-    if (data.joinedDevices) setJoinedDevices(data.joinedDevices);
+    if (refreshed?.joinedDevices) setJoinedDevices(refreshed.joinedDevices);
 
     const nextAccess: GroupAccessConfig = {
       ...groupAccess,

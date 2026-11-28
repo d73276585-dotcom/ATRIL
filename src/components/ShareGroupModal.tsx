@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { GroupDeviceEntry } from '../types/repertoire';
+import { buildGroupInviteUrl } from '../services/googleSheetsPublic';
 
 interface ShareGroupModalProps {
   isOpen: boolean;
@@ -75,7 +76,7 @@ export function ShareGroupModal({
 
   if (!isOpen || !spreadsheetId) return null;
 
-  const inviteUrl = `${window.location.origin}/?grupo=${encodeURIComponent(spreadsheetId)}`;
+  const inviteUrl = buildGroupInviteUrl(spreadsheetId);
   const sheetLink =
     spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit?usp=sharing`;
 

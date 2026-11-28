@@ -4,6 +4,7 @@ import {
   normalizeActivationCode,
   validateCodeBelongsToDevice,
 } from '../utils/activation';
+import { verifyDeviceActivationOnline } from '../services/googleSheetsPublic';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface ActivationScreenProps {
@@ -52,16 +53,7 @@ export function ActivationScreen({
 
     setIsVerifying(true);
     try {
-      const res = await fetch('/api/activation/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, deviceId }),
-      });
-
-      const data = (await res.json()) as {
-        authorized?: boolean;
-        reason?: string;
-      };
+      const data = await verifyDeviceActivationOnline(code, deviceId);
 
       if (data.authorized) {
         onActivated(code);

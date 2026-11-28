@@ -15,19 +15,31 @@ const BOUND_ACCOUNT_KEY = 'atril_bound_account_v1';
 const PERSONAL_CACHE_KEY = 'atril_personal_cache_v1';
 const OWNED_GROUPS_CACHE_KEY = 'atril_owned_groups_cache_v1';
 const GROUP_CACHE_PREFIX = 'atril_group_cache_v1_';
+const MEMBER_NAME_KEY = 'atril_member_name_v1';
 
 const DB_NAME = 'acordecloud_device_db';
-const STORE_NAME = 'device_meta';
+const DB_VERSION = 2;
+const META_STORE_NAME = 'device_meta';
+const WORKSPACE_STORE_NAME = 'workspace_cache';
+
+const memoryWorkspaceCache = new Map<string, string>();
+const pendingIdbTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+let dbPromise: Promise<IDBDatabase | null> | null = null;
 
 function openDeviceDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve) => {
     try {
-      const req = indexedDB.open(DB_NAME, 1);
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME);
+        if (!db.objectStoreNames.contains(META_STORE_NAME)) {
+          db.createObjectStore(META_STORE_NAME);
+        }
+        if (!db.objectStoreNames.contains(WORKSPACE_STORE_NAME)) {
+          db.createObjectStore(WORKSPACE_STORE_NAME);
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -36,15 +48,16 @@ function openDeviceDb(): Promise<IDBDatabase | null> {
       resolve(null);
     }
   });
+  return dbPromise;
 }
 
-async function readIdb(key: string): Promise<string | null> {
+async function readIdbStore(storeName: string, key: string): Promise<string | null> {
   const db = await openDeviceDb();
   if (!db) return null;
   return new Promise((resolve) => {
     try {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(key);
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
       req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
       req.onerror = () => resolve(null);
     } catch {
@@ -53,19 +66,111 @@ async function readIdb(key: string): Promise<string | null> {
   });
 }
 
-async function writeIdb(key: string, value: string): Promise<void> {
+async function writeIdbStore(storeName: string, key: string, value: string): Promise<void> {
   const db = await openDeviceDb();
   if (!db) return;
   return new Promise((resolve) => {
     try {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(value, key);
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).put(value, key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {
       resolve();
     }
   });
+}
+
+async function readAllWorkspaceCacheFromIdb(): Promise<void> {
+  const db = await openDeviceDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(WORKSPACE_STORE_NAME, 'readonly');
+      const store = tx.objectStore(WORKSPACE_STORE_NAME);
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor) {
+          if (typeof cursor.key === 'string' && typeof cursor.value === 'string') {
+            memoryWorkspaceCache.set(cursor.key, cursor.value);
+          }
+          cursor.continue();
+        } else {
+          resolve();
+        }
+      };
+      req.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
+ * Hydrates in-memory workspace cache asynchronously from IndexedDB without blocking the UI thread,
+ * migrating any legacy localStorage snapshots into IndexedDB cleanly.
+ */
+export async function hydrateStorageFromIdb(): Promise<void> {
+  await readAllWorkspaceCacheFromIdb();
+
+  if (typeof localStorage === 'undefined') return;
+  const legacyKeys: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (
+      k &&
+      (k === PERSONAL_CACHE_KEY ||
+        k === OWNED_GROUPS_CACHE_KEY ||
+        k === JOINED_GROUPS_KEY ||
+        k.startsWith(GROUP_CACHE_PREFIX))
+    ) {
+      legacyKeys.push(k);
+    }
+  }
+
+  for (const key of legacyKeys) {
+    if (!memoryWorkspaceCache.has(key)) {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        memoryWorkspaceCache.set(key, raw);
+        await writeIdbStore(WORKSPACE_STORE_NAME, key, raw);
+      }
+    }
+  }
+}
+
+function readCachedJson<T>(key: string): T | null {
+  let raw = memoryWorkspaceCache.get(key) ?? null;
+  if (!raw && typeof localStorage !== 'undefined') {
+    try {
+      raw = localStorage.getItem(key);
+      if (raw) {
+        memoryWorkspaceCache.set(key, raw);
+      }
+    } catch {
+      raw = null;
+    }
+  }
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function scheduleCoalescedIdbWrite(key: string, serialized: string): void {
+  memoryWorkspaceCache.set(key, serialized);
+  const prevTimer = pendingIdbTimers.get(key);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+  }
+  const timer = setTimeout(() => {
+    pendingIdbTimers.delete(key);
+    void writeIdbStore(WORKSPACE_STORE_NAME, key, serialized);
+  }, 120);
+  pendingIdbTimers.set(key, timer);
 }
 
 function createDeviceId(): string {
@@ -82,23 +187,23 @@ export async function getOrCreateDeviceIdentity(): Promise<{
 }> {
   let deviceId = localStorage.getItem(DEVICE_ID_KEY);
   if (!deviceId) {
-    deviceId = await readIdb(DEVICE_ID_KEY);
+    deviceId = await readIdbStore(META_STORE_NAME, DEVICE_ID_KEY);
   }
   if (!deviceId) {
     deviceId = createDeviceId();
   }
   localStorage.setItem(DEVICE_ID_KEY, deviceId);
-  await writeIdb(DEVICE_ID_KEY, deviceId);
+  await writeIdbStore(META_STORE_NAME, DEVICE_ID_KEY, deviceId);
 
   let requestCode = localStorage.getItem(REQUEST_CODE_KEY);
   if (!requestCode) {
-    requestCode = await readIdb(REQUEST_CODE_KEY);
+    requestCode = await readIdbStore(META_STORE_NAME, REQUEST_CODE_KEY);
   }
   if (!requestCode) {
     requestCode = generateDeviceRequestCode(deviceId);
   }
   localStorage.setItem(REQUEST_CODE_KEY, requestCode);
-  await writeIdb(REQUEST_CODE_KEY, requestCode);
+  await writeIdbStore(META_STORE_NAME, REQUEST_CODE_KEY, requestCode);
 
   return { deviceId, requestCode };
 }
@@ -118,7 +223,9 @@ export function loadSavedActivation(): ActivationRecord | null {
 }
 
 export function saveActivationRecord(record: ActivationRecord): void {
-  localStorage.setItem(ACTIVATION_RECORD_KEY, JSON.stringify(record));
+  const serialized = JSON.stringify(record);
+  localStorage.setItem(ACTIVATION_RECORD_KEY, serialized);
+  void writeIdbStore(META_STORE_NAME, ACTIVATION_RECORD_KEY, serialized);
 }
 
 export function clearActivationRecord(): void {
@@ -142,11 +249,11 @@ export function getBoundGoogleAccount(): BoundGoogleAccount | null {
 export async function loadBoundGoogleAccount(): Promise<BoundGoogleAccount | null> {
   const local = getBoundGoogleAccount();
   if (local) {
-    await writeIdb(BOUND_ACCOUNT_KEY, JSON.stringify(local));
+    await writeIdbStore(META_STORE_NAME, BOUND_ACCOUNT_KEY, JSON.stringify(local));
     return local;
   }
   try {
-    const rawIdb = await readIdb(BOUND_ACCOUNT_KEY);
+    const rawIdb = await readIdbStore(META_STORE_NAME, BOUND_ACCOUNT_KEY);
     if (!rawIdb) return null;
     const parsed = JSON.parse(rawIdb) as BoundGoogleAccount;
     if (parsed && typeof parsed.email === 'string' && parsed.email.trim()) {
@@ -171,91 +278,56 @@ export async function saveBoundGoogleAccount(account: BoundGoogleAccount): Promi
   } catch {
     // ignore storage quota errors
   }
-  await writeIdb(BOUND_ACCOUNT_KEY, serialized);
+  await writeIdbStore(META_STORE_NAME, BOUND_ACCOUNT_KEY, serialized);
 }
 
 export function loadPersonalCache(): CachedWorkspaceRecord | null {
-  try {
-    const raw = localStorage.getItem(PERSONAL_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedWorkspaceRecord;
-    if (parsed && parsed.snapshot && Array.isArray(parsed.snapshot.songs)) {
-      return parsed;
-    }
-    return null;
-  } catch {
-    return null;
+  const parsed = readCachedJson<CachedWorkspaceRecord>(PERSONAL_CACHE_KEY);
+  if (parsed && parsed.snapshot && Array.isArray(parsed.snapshot.songs)) {
+    return parsed;
   }
+  return null;
 }
 
 export function savePersonalCache(record: CachedWorkspaceRecord): void {
-  try {
-    localStorage.setItem(PERSONAL_CACHE_KEY, JSON.stringify(record));
-  } catch {
-    // ignore storage quota errors
-  }
+  const serialized = JSON.stringify(record);
+  scheduleCoalescedIdbWrite(PERSONAL_CACHE_KEY, serialized);
 }
 
 export function loadOwnedGroupsCache(): DriveSheetSummary[] {
-  try {
-    const raw = localStorage.getItem(OWNED_GROUPS_CACHE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (g): g is DriveSheetSummary =>
-        Boolean(g && typeof g.id === 'string' && typeof g.name === 'string')
-    );
-  } catch {
-    return [];
-  }
+  const parsed = readCachedJson<unknown>(OWNED_GROUPS_CACHE_KEY);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (g): g is DriveSheetSummary =>
+      Boolean(g && typeof g.id === 'string' && typeof g.name === 'string')
+  );
 }
 
 export function saveOwnedGroupsCache(groups: DriveSheetSummary[]): void {
-  try {
-    localStorage.setItem(OWNED_GROUPS_CACHE_KEY, JSON.stringify(groups));
-  } catch {
-    // ignore storage quota errors
-  }
+  scheduleCoalescedIdbWrite(OWNED_GROUPS_CACHE_KEY, JSON.stringify(groups));
 }
 
 export function loadGroupCache(spreadsheetId: string): CachedWorkspaceRecord | null {
   if (!spreadsheetId) return null;
-  try {
-    const raw = localStorage.getItem(`${GROUP_CACHE_PREFIX}${spreadsheetId}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedWorkspaceRecord;
-    if (parsed && parsed.snapshot && Array.isArray(parsed.snapshot.songs)) {
-      return parsed;
-    }
-    return null;
-  } catch {
-    return null;
+  const parsed = readCachedJson<CachedWorkspaceRecord>(`${GROUP_CACHE_PREFIX}${spreadsheetId}`);
+  if (parsed && parsed.snapshot && Array.isArray(parsed.snapshot.songs)) {
+    return parsed;
   }
+  return null;
 }
 
 export function saveGroupCache(spreadsheetId: string, record: CachedWorkspaceRecord): void {
   if (!spreadsheetId) return;
-  try {
-    localStorage.setItem(`${GROUP_CACHE_PREFIX}${spreadsheetId}`, JSON.stringify(record));
-  } catch {
-    // ignore storage quota errors
-  }
+  scheduleCoalescedIdbWrite(`${GROUP_CACHE_PREFIX}${spreadsheetId}`, JSON.stringify(record));
 }
 
 export function loadJoinedGroups(): SavedJoinedGroup[] {
-  try {
-    const raw = localStorage.getItem(JOINED_GROUPS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (g): g is SavedJoinedGroup =>
-        Boolean(g && typeof g.spreadsheetId === 'string' && typeof g.name === 'string')
-    );
-  } catch {
-    return [];
-  }
+  const parsed = readCachedJson<unknown>(JOINED_GROUPS_KEY);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (g): g is SavedJoinedGroup =>
+      Boolean(g && typeof g.spreadsheetId === 'string' && typeof g.name === 'string')
+  );
 }
 
 export function saveJoinedGroup(group: SavedJoinedGroup): SavedJoinedGroup[] {
@@ -263,25 +335,15 @@ export function saveJoinedGroup(group: SavedJoinedGroup): SavedJoinedGroup[] {
     (g) => g.spreadsheetId !== group.spreadsheetId
   );
   const next = [group, ...current].slice(0, 20);
-  try {
-    localStorage.setItem(JOINED_GROUPS_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage errors
-  }
+  scheduleCoalescedIdbWrite(JOINED_GROUPS_KEY, JSON.stringify(next));
   return next;
 }
 
 export function removeJoinedGroup(spreadsheetId: string): SavedJoinedGroup[] {
   const next = loadJoinedGroups().filter((g) => g.spreadsheetId !== spreadsheetId);
-  try {
-    localStorage.setItem(JOINED_GROUPS_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage errors
-  }
+  scheduleCoalescedIdbWrite(JOINED_GROUPS_KEY, JSON.stringify(next));
   return next;
 }
-
-const MEMBER_NAME_KEY = 'atril_member_name_v1';
 
 export function loadMemberDisplayName(): string {
   try {
