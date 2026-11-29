@@ -10,10 +10,10 @@ import {
   formatShortPersonName,
   getGlobalSingerStorageKey,
   deriveDeviceCode,
-  deriveActivationKey,
-  verifyActivationKeyForAccountAndDevice,
-  validateDriveDeviceBinding,
-  DEVICE_ALREADY_BOUND_ERROR,
+  verifyDeviceCodeForAccountAndDevice,
+  evaluateAppsScriptActivationResponse,
+  getLockedAccountMessage,
+  GAS_WEB_APP_URL,
 } from './activation';
 import { isPopupFallbackError, WORKSPACE_SCOPES } from '../services/firebaseAuth';
 
@@ -141,66 +141,80 @@ test('scopes Modo Ensayo singer storage key independently per workspace', () => 
   assert.notEqual(groupAKey, joinAKey);
 });
 
-test('derives deterministic HMAC-SHA256 device codes and offline activation keys per email + deviceId', async () => {
+test('derives unique ATR- device codes per (email + deviceId) so second devices generate new codes', async () => {
   const email = 'D8420421@gmail.com';
-  const deviceA = 'DEV-AAAA1111-BBBB';
-  const deviceB = 'DEV-CCCC2222-DDDD';
+  const phoneDevice = 'DEV-AAAA1111-BBBB';
+  const tabletDevice = 'DEV-CCCC2222-DDDD';
 
-  const codeA1 = await deriveDeviceCode(email, deviceA);
-  const codeA2 = await deriveDeviceCode('  d8420421@gmail.com ', 'dev-aaaa1111-bbbb');
-  const codeB = await deriveDeviceCode(email, deviceB);
+  const phoneCode1 = await deriveDeviceCode(email, phoneDevice);
+  const phoneCode2 = await deriveDeviceCode('  d8420421@gmail.com ', 'dev-aaaa1111-bbbb');
+  const tabletCode = await deriveDeviceCode(email, tabletDevice);
 
-  assert.match(codeA1, /^ATR-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
-  assert.equal(codeA1, codeA2);
-  assert.notEqual(codeA1, codeB);
+  assert.match(phoneCode1, /^ATR-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
+  assert.equal(phoneCode1, phoneCode2);
+  assert.notEqual(phoneCode1, tabletCode);
 
-  const keyA = await deriveActivationKey(codeA1);
-  assert.match(keyA, /^ACT-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{5}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{5}$/);
-
-  const ok = await verifyActivationKeyForAccountAndDevice({
-    activationKey: keyA.toLowerCase(),
+  const ok = await verifyDeviceCodeForAccountAndDevice({
+    enteredCode: phoneCode1.toLowerCase(),
     email,
-    deviceId: deviceA,
+    deviceId: phoneDevice,
   });
   assert.equal(ok.valid, true);
-  assert.equal(ok.normalizedKey, keyA);
+  assert.equal(ok.deviceCode, phoneCode1);
 
-  const wrongDevice = await verifyActivationKeyForAccountAndDevice({
-    activationKey: keyA,
+  const wrongDevice = await verifyDeviceCodeForAccountAndDevice({
+    enteredCode: phoneCode1,
     email,
-    deviceId: deviceB,
+    deviceId: tabletDevice,
   });
   assert.equal(wrongDevice.valid, false);
 
-  const wrongEmail = await verifyActivationKeyForAccountAndDevice({
-    activationKey: keyA,
+  const wrongEmail = await verifyDeviceCodeForAccountAndDevice({
+    enteredCode: phoneCode1,
     email: 'otro@gmail.com',
-    deviceId: deviceA,
+    deviceId: phoneDevice,
   });
   assert.equal(wrongEmail.valid, false);
 
-  const deviceCodeAsKey = await verifyActivationKeyForAccountAndDevice({
-    activationKey: codeA1,
+  const badFormat = await verifyDeviceCodeForAccountAndDevice({
+    enteredCode: 'ACT-12345-67890',
     email,
-    deviceId: deviceA,
-  });
-  assert.equal(deviceCodeAsKey.valid, false);
-
-  const badFormat = await verifyActivationKeyForAccountAndDevice({
-    activationKey: 'INVALID-123',
-    email,
-    deviceId: deviceA,
+    deviceId: phoneDevice,
   });
   assert.equal(badFormat.valid, false);
 });
 
-test('enforces strict 1-account = 1-device Google Drive license binding', () => {
-  assert.equal(validateDriveDeviceBinding(null, 'DEV-1111').allowed, true);
-  assert.equal(validateDriveDeviceBinding('DEV-1111', 'dev-1111').allowed, true);
+test('evaluates Google Apps Script DISPONIBLE -> USADO responses and preserves GAS_WEB_APP_URL', () => {
+  assert.ok(GAS_WEB_APP_URL.startsWith('https://script.google.com/macros/s/'));
 
-  const conflict = validateDriveDeviceBinding('DEV-1111', 'DEV-2222');
-  assert.equal(conflict.allowed, false);
-  assert.equal(conflict.reason, DEVICE_ALREADY_BOUND_ERROR);
+  const ok = evaluateAppsScriptActivationResponse({
+    authorized: true,
+    status: 'USADO',
+    usedAt: '2026-11-29 06:15:00',
+  });
+  assert.equal(ok.authorized, true);
+  assert.equal(ok.status, 'USADO');
+  assert.equal(ok.usedAt, '2026-11-29 06:15:00');
+
+  const alreadyUsed = evaluateAppsScriptActivationResponse({
+    authorized: false,
+    status: 'USADO',
+    reason: 'Este código ya fue USADO anteriormente.',
+  });
+  assert.equal(alreadyUsed.authorized, false);
+  assert.equal(alreadyUsed.status, 'USADO');
+
+  const notFound = evaluateAppsScriptActivationResponse({
+    authorized: false,
+    status: 'NOT_FOUND',
+  });
+  assert.equal(notFound.authorized, false);
+  assert.equal(notFound.status, 'NOT_FOUND');
+
+  assert.equal(
+    getLockedAccountMessage('D8420421@gmail.com'),
+    'Este dispositivo está vinculado exclusivamente a la cuenta d8420421@gmail.com. No se permite cambiar de cuenta de Google en este equipo.'
+  );
 });
 
 test('configures GoogleAuthProvider strictly with drive.file and detects COOP/popup fallback errors', () => {
@@ -214,3 +228,4 @@ test('configures GoogleAuthProvider strictly with drive.file and detects COOP/po
   );
   assert.equal(isPopupFallbackError({ code: 'auth/network-request-failed' }), false);
 });
+

@@ -1,11 +1,17 @@
 export const ACTIVATION_SPREADSHEET_ID = '1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE';
 export const ACTIVATION_SPREADSHEET_URL = `https://docs.google.com/spreadsheets/d/${ACTIVATION_SPREADSHEET_ID}/edit?usp=drivesdk`;
 
-export const DEVICE_ALREADY_BOUND_ERROR = 'Esta cuenta ya está vinculada a otro dispositivo';
+// URL del Web App de Google Apps Script vinculado a la hoja de cálculo de licencias
+export const GAS_WEB_APP_URL =
+  'https://script.google.com/macros/s/AKfycbwQjGhUbPZgNeJDxc60Y6R5bBeA3Y2Y68rvyl2dRle0WqbbUooczAtaPUQx44r4akg/exec';
 
-// Internal deterministic HMAC-SHA256 domain seeds for 100% static offline licensing
+export function getLockedAccountMessage(boundEmail: string): string {
+  const cleanEmail = boundEmail.trim().toLowerCase();
+  return `Este dispositivo está vinculado exclusivamente a la cuenta ${cleanEmail}. No se permite cambiar de cuenta de Google en este equipo.`;
+}
+
+// Semilla determinista interna para vincular cada código ATR-... a (correo + deviceId)
 export const ATRIL_DEVICE_CODE_SEED = 'ATRIL_APP_DEVICE_HMAC_2026_V2';
-export const ATRIL_LICENSE_KEY_SEED = 'ATRIL_APP_LICENSE_HMAC_2026_V2';
 
 const ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 
@@ -53,8 +59,9 @@ export function normalizeActivationCode(code: string): string {
 }
 
 /**
- * Deterministically derives a short Device Code (ATR-XXXX-XXXX) from
- * the user's Google email + persistent deviceId using Web Crypto HMAC-SHA256.
+ * Deriva determinísticamente un código único de dispositivo (ATR-XXXX-XXXX)
+ * a partir del correo de Google del usuario + deviceId persistente del equipo.
+ * Si el mismo correo se abre en otro equipo, su deviceId cambia y genera un código nuevo.
  */
 export async function deriveDeviceCode(email: string, deviceId: string): Promise<string> {
   const normEmail = email.trim().toLowerCase();
@@ -71,102 +78,131 @@ export async function deriveDeviceCode(email: string, deviceId: string): Promise
 }
 
 /**
- * Deterministically derives an unlimited offline Activation Key (ACT-XXXXX-XXXXX)
- * from a user's Device Code (ATR-XXXX-XXXX) using Web Crypto HMAC-SHA256.
+ * Valida localmente (100 % offline) que el código ATR-... ingresado o guardado
+ * corresponde exactamente al par (email + deviceId) de este equipo.
  */
-export async function deriveActivationKey(deviceCode: string): Promise<string> {
-  const normalized = normalizeActivationCode(deviceCode);
-  if (!normalized) {
-    throw new Error('Código de dispositivo inválido.');
-  }
-  const digest = await computeHmacSha256Bytes(
-    ATRIL_LICENSE_KEY_SEED,
-    `KEY:${normalized}`
-  );
-  const keyBody = bytesToBase32Code(digest, 10);
-  return `ACT-${keyBody.slice(0, 5)}-${keyBody.slice(5, 10)}`;
-}
-
-/**
- * Verifies completely offline that a user-entered Activation Key matches
- * the deterministic HMAC-SHA256 key derived from (email + deviceId).
- */
-export async function verifyActivationKeyForAccountAndDevice(params: {
-  activationKey: string;
+export async function verifyDeviceCodeForAccountAndDevice(params: {
+  enteredCode: string;
   email: string;
   deviceId: string;
 }): Promise<{
   valid: boolean;
   deviceCode: string;
-  normalizedKey: string;
   reason?: string;
 }> {
-  const normalizedInput = normalizeActivationCode(params.activationKey);
-  const deviceCode = await deriveDeviceCode(params.email, params.deviceId);
-  const expectedKey = await deriveActivationKey(deviceCode);
+  const normalizedInput = normalizeActivationCode(params.enteredCode);
+  const expectedCode = await deriveDeviceCode(params.email, params.deviceId);
 
   if (!normalizedInput) {
     return {
       valid: false,
-      deviceCode,
-      normalizedKey: normalizedInput,
-      reason: 'Ingresa la clave de activación entregada por el administrador.',
+      deviceCode: expectedCode,
+      reason: 'Ingresa tu código de dispositivo (ATR-XXXX-XXXX) y presiona Activar.',
     };
   }
 
-  if (normalizedInput === deviceCode) {
+  if (!/^ATR-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/.test(normalizedInput)) {
     return {
       valid: false,
-      deviceCode,
-      normalizedKey: normalizedInput,
-      reason:
-        'Ese es tu código de dispositivo. Envíaselo al administrador para recibir tu clave de activación (ACT-...).',
+      deviceCode: expectedCode,
+      reason: 'Formato inválido. El código debe tener el formato ATR-XXXX-XXXX.',
     };
   }
 
-  if (!/^ACT-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{5}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{5}$/.test(normalizedInput)) {
+  if (!timingSafeStringEqual(normalizedInput, expectedCode)) {
     return {
       valid: false,
-      deviceCode,
-      normalizedKey: normalizedInput,
-      reason: 'Clave de activación inválida. Verifica que tenga el formato ACT-XXXXX-XXXXX.',
-    };
-  }
-
-  if (!timingSafeStringEqual(normalizedInput, expectedKey)) {
-    return {
-      valid: false,
-      deviceCode,
-      normalizedKey: normalizedInput,
-      reason:
-        'Esta clave de activación no corresponde a tu cuenta y dispositivo actual.',
+      deviceCode: expectedCode,
+      reason: 'Este código no corresponde a tu cuenta de Google y dispositivo actual.',
     };
   }
 
   return {
     valid: true,
-    deviceCode,
-    normalizedKey: expectedKey,
+    deviceCode: expectedCode,
   };
 }
 
+export interface AppsScriptActivationResult {
+  authorized: boolean;
+  status?: 'DISPONIBLE' | 'USADO' | 'NOT_FOUND' | 'BLOCKED' | 'ERROR';
+  usedAt?: string;
+  reason: string;
+  invalidServerResponse?: boolean;
+}
+
 /**
- * Validates whether a Google Drive license config allows the current device.
+ * Evalúa la respuesta JSON devuelta por el Web App de Google Apps Script
+ * tras consultar y marcar CODIGO / ESTADO (DISPONIBLE -> USADO) / FECHA DE USO.
  */
-export function validateDriveDeviceBinding(
-  driveAuthorizedDeviceId: string | null | undefined,
-  currentDeviceId: string
-): { allowed: boolean; reason?: string } {
-  const driveId = (driveAuthorizedDeviceId || '').trim().toUpperCase();
-  const localId = currentDeviceId.trim().toUpperCase();
-  if (!driveId) return { allowed: true };
-  if (driveId !== localId) {
+export function evaluateAppsScriptActivationResponse(
+  payload: unknown
+): AppsScriptActivationResult {
+  if (!payload || typeof payload !== 'object') {
     return {
-      allowed: false,
-      reason: DEVICE_ALREADY_BOUND_ERROR,
+      authorized: false,
+      status: 'ERROR',
+      invalidServerResponse: true,
+      reason:
+        'Respuesta no válida del servidor de licencias (Apps Script). Verifica el despliegue de doPost/doGet.',
     };
   }
-  return { allowed: true };
+
+  const obj = payload as Record<string, unknown>;
+  const rawStatus = typeof obj.status === 'string' ? obj.status.trim().toUpperCase() : '';
+  const usedAt = typeof obj.usedAt === 'string' ? obj.usedAt.trim() : undefined;
+  const reasonFromServer =
+    typeof obj.reason === 'string' && obj.reason.trim()
+      ? obj.reason.trim()
+      : typeof obj.message === 'string' && obj.message.trim()
+        ? obj.message.trim()
+        : '';
+
+  if (obj.authorized === true) {
+    return {
+      authorized: true,
+      status: 'USADO',
+      usedAt,
+      reason: reasonFromServer || 'Dispositivo activado correctamente.',
+    };
+  }
+
+  if (obj.authorized === false) {
+    if (rawStatus === 'USADO') {
+      return {
+        authorized: false,
+        status: 'USADO',
+        usedAt,
+        reason:
+          reasonFromServer ||
+          'Este código ya figura como USADO en la hoja de licencias. Solicita una nueva activación.',
+      };
+    }
+    if (rawStatus === 'NOT_FOUND') {
+      return {
+        authorized: false,
+        status: 'NOT_FOUND',
+        reason:
+          reasonFromServer ||
+          'El código no aparece como DISPONIBLE en la hoja de licencias. Envíalo al administrador por WhatsApp.',
+      };
+    }
+    return {
+      authorized: false,
+      status: rawStatus === 'BLOCKED' ? 'BLOCKED' : 'ERROR',
+      reason:
+        reasonFromServer ||
+        'No se pudo activar este código. Verifica que figure como DISPONIBLE en la hoja.',
+    };
+  }
+
+  return {
+    authorized: false,
+    status: 'ERROR',
+    invalidServerResponse: true,
+    reason:
+      'El Web App de Google Apps Script aún no tiene la función de activación (CODIGO / ESTADO / FECHA DE USO). Actualiza el script publicado.',
+  };
 }
 
 // Legacy synchronous helpers retained for device-bound codes & CSV evaluation tests

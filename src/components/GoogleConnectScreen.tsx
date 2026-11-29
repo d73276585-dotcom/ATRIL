@@ -39,13 +39,13 @@ export function GoogleConnectScreen({
         </h1>
         <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
           {lockedEmail
-            ? `Este dispositivo está vinculado permanentemente a ${lockedEmail}.`
-            : 'Inicia sesión con tu cuenta de Google para generar tu código de dispositivo, activar tu licencia y sincronizar tus repertorios en tu Google Drive.'}
+            ? `Este dispositivo está vinculado exclusivamente a la cuenta ${lockedEmail}. No se permite cambiar de cuenta de Google en este equipo.`
+            : 'Inicia sesión con tu cuenta de Google para generar tu código de dispositivo (ATR-...), activar este equipo y sincronizar tus repertorios en tu Google Drive.'}
         </p>
 
         <div className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/60 px-3 py-1.5 text-[11px] font-bold text-blue-700 dark:text-blue-300">
           <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-          <span>Cuenta única por dispositivo (1 Cuenta = 1 Dispositivo)</span>
+          <span>1 Activación por Equipo · 1 Cuenta Fija</span>
         </div>
 
         {errorMsg && (

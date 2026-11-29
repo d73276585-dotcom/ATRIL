@@ -1,8 +1,9 @@
 import {
   ACTIVATION_SPREADSHEET_ID,
-  evaluateSheetActivationRows,
-  parseCsvRows,
-  validateCodeBelongsToDevice,
+  evaluateAppsScriptActivationResponse,
+  GAS_WEB_APP_URL,
+  normalizeActivationCode,
+  type AppsScriptActivationResult,
 } from '../utils/activation';
 
 export function buildPublicSheetCsvUrl(spreadsheetId: string, tabName?: string): string {
@@ -49,43 +50,67 @@ export async function fetchPublicSheetTabCsv(
   }
 }
 
-export async function verifyDeviceActivationOnline(
-  code: string,
-  deviceId: string
-): Promise<{
-  authorized: boolean;
-  reason: string;
-  sheetAccessRestricted?: boolean;
-}> {
-  const deviceCheck = validateCodeBelongsToDevice(code, deviceId);
-  if (!deviceCheck.valid) {
+/**
+ * Consulta el Web App de Google Apps Script para validar el código ATR-... en Google Sheets:
+ * - Si existe y su ESTADO es DISPONIBLE, lo marca como USADO + registra FECHA DE USO y autoriza el equipo.
+ * - Si no existe o ya figura como USADO, rechaza la activación.
+ */
+export async function activateDeviceViaAppsScript(params: {
+  code: string;
+  email: string;
+  deviceId: string;
+}): Promise<AppsScriptActivationResult> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
       authorized: false,
-      reason: deviceCheck.reason ?? 'Código no válido para este dispositivo.',
+      status: 'ERROR',
+      reason:
+        'Necesitas conexión a internet para activar este dispositivo por primera vez.',
     };
   }
 
+  const cleanCode = normalizeActivationCode(params.code);
+  const cleanEmail = params.email.trim().toLowerCase();
+  const cleanDeviceId = params.deviceId.trim().toUpperCase();
+
   try {
-    const csvText = await fetchPublicSheetTabCsv(ACTIVATION_SPREADSHEET_ID);
-    if (!csvText) {
+    const res = await fetch(GAS_WEB_APP_URL, {
+      method: 'POST',
+      mode: 'cors',
+      redirect: 'follow',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify({
+        action: 'activateLicense',
+        codigo: cleanCode,
+        email: cleanEmail,
+        deviceId: cleanDeviceId,
+        spreadsheetId: ACTIVATION_SPREADSHEET_ID,
+      }),
+    });
+
+    const rawText = await res.text();
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
       return {
         authorized: false,
-        sheetAccessRestricted: true,
+        status: 'ERROR',
+        invalidServerResponse: true,
         reason:
-          'No se pudo validar tu código en este momento. Intenta de nuevo en unos segundos o consulta con el administrador.',
+          'No se pudo leer la respuesta de Google Apps Script. Verifica que el Web App esté publicado para "Cualquier persona".',
       };
     }
-    const rows = parseCsvRows(csvText);
-    const evaluation = evaluateSheetActivationRows(rows, code, deviceId);
-    return {
-      authorized: evaluation.authorized,
-      reason: evaluation.reason,
-    };
+
+    return evaluateAppsScriptActivationResponse(parsed);
   } catch {
     return {
       authorized: false,
-      sheetAccessRestricted: true,
-      reason: 'Error de conexión al consultar la hoja de cálculo de activación.',
+      status: 'ERROR',
+      reason:
+        'Error de red al conectar con el Web App de licencias en Google Apps Script.',
     };
   }
 }

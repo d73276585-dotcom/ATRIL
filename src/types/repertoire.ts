@@ -74,21 +74,9 @@ export interface ActivationRecord {
   deviceId: string;
   email?: string;
   requestCode: string;
-  activationKey?: string;
   activated: boolean;
   activatedAt?: string;
-  driveSynced?: boolean;
   sheetRowInfo?: string;
-}
-
-export interface DriveLicenseConfig {
-  app: 'ATRIL';
-  version: 2;
-  authorizedDeviceId: string;
-  email: string;
-  deviceCode: string;
-  activatedAt: string;
-  updatedAt: string;
 }
 
 export interface BoundGoogleAccount {

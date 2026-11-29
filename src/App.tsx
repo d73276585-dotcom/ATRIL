@@ -23,7 +23,6 @@ import {
 import { buildGroupInviteUrl } from './services/googleSheetsPublic';
 import {
   createGroupSpreadsheet,
-  DeviceConflictError,
   enableGroupLinkSharing,
   findOrCreatePersonalSpreadsheet,
   GoogleWorkspaceError,
@@ -32,12 +31,10 @@ import {
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
   saveSpreadsheetSnapshot,
-  syncOrVerifyDriveLicenseConfig,
   type DriveSheetSummary,
 } from './services/googleWorkspace';
 import {
   clearActivationRecord,
-  clearBoundGoogleAccount,
   getBoundGoogleAccount,
   getOrCreateDeviceIdentity,
   hydrateStorageFromIdb,
@@ -62,10 +59,10 @@ import {
 import {
   checkGroupMemberAccess,
   deriveDeviceCode,
-  DEVICE_ALREADY_BOUND_ERROR,
   extractSpreadsheetId,
   formatShortPersonName,
-  verifyActivationKeyForAccountAndDevice,
+  getLockedAccountMessage,
+  verifyDeviceCodeForAccountAndDevice,
 } from './utils/activation';
 import { reconcileAtrilSnapshots } from './utils/syncReconcile';
 import {
@@ -360,9 +357,12 @@ export default function App() {
         const bound = getBoundGoogleAccount();
         const userEmail = (user.email || '').trim().toLowerCase();
         if (bound && userEmail && userEmail !== bound.email.toLowerCase()) {
+          const lockedMsg = getLockedAccountMessage(bound.email);
           void logoutGoogle();
           setGoogleUser(null);
           setAccessToken(null);
+          setAuthError(lockedMsg);
+          setHubError(lockedMsg);
           return;
         }
         setGoogleUser(user);
@@ -373,23 +373,6 @@ export default function App() {
         setAccessToken(null);
       }
     );
-
-    const resetOnDeviceConflict = async (message: string) => {
-      deviceConflictRef.current = true;
-      clearActivationRecord();
-      await clearBoundGoogleAccount();
-      await logoutGoogle().catch(() => {});
-      if (!mounted) return;
-      setGoogleUser(null);
-      setAccessToken(null);
-      setBoundAccount(null);
-      setPendingEmail('');
-      setGeneratedCode('');
-      setIsActivated(false);
-      setAuthError(message || DEVICE_ALREADY_BOUND_ERROR);
-      setHubError(message || DEVICE_ALREADY_BOUND_ERROR);
-      setStage('google-connect');
-    };
 
     const tryOpenPendingSharedGroup = async (
       sharedGroupParam: string,
@@ -530,6 +513,20 @@ export default function App() {
         void ensureUserProfile(currentAuthUser, devId);
       }
 
+      const checkLocalOfflineLicense = async (emailToVerify: string): Promise<boolean> => {
+        if (!savedActivation?.activated || savedActivation.deviceId !== devId) return false;
+        const savedEmail = (savedActivation.email || '').trim().toLowerCase();
+        const normTarget = emailToVerify.trim().toLowerCase();
+        if (!normTarget) return false;
+        if (savedEmail && savedEmail !== normTarget) return false;
+        const check = await verifyDeviceCodeForAccountAndDevice({
+          enteredCode: savedActivation.requestCode,
+          email: normTarget,
+          deviceId: devId,
+        });
+        return check.valid;
+      };
+
       // 1) Returning from signInWithRedirect OAuth flow
       if (redirectOutcome?.user) {
         const signedEmail = (redirectOutcome.user.email || '').trim().toLowerCase();
@@ -538,13 +535,13 @@ export default function App() {
           signedEmail &&
           signedEmail !== loadedBound.email.toLowerCase()
         ) {
+          const lockedMsg = getLockedAccountMessage(loadedBound.email);
           await logoutGoogle().catch(() => {});
           if (!mounted) return;
           setGoogleUser(null);
           setAccessToken(null);
-          setAuthError(
-            `Este dispositivo está bloqueado y vinculado únicamente a ${loadedBound.email}. No se permite cambiar de cuenta.`
-          );
+          setAuthError(lockedMsg);
+          setHubError(lockedMsg);
           setStage(savedActivation?.activated ? 'hub' : 'google-connect');
           return;
         }
@@ -556,37 +553,9 @@ export default function App() {
           setGeneratedCode(devCode);
           setPendingEmail(signedEmail);
 
-          const hasValidOfflineLicense = Boolean(
-            savedActivation?.activated &&
-              savedActivation.deviceId === devId &&
-              savedActivation.activationKey &&
-              (
-                await verifyActivationKeyForAccountAndDevice({
-                  activationKey: savedActivation.activationKey,
-                  email: signedEmail,
-                  deviceId: devId,
-                })
-              ).valid
-          );
-
+          const hasValidOfflineLicense = await checkLocalOfflineLicense(signedEmail);
           const tok = redirectOutcome.accessToken;
-          if (tok && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-            try {
-              await syncOrVerifyDriveLicenseConfig(tok, {
-                deviceId: devId,
-                email: signedEmail,
-                deviceCode: devCode,
-                writeIfMissing: hasValidOfflineLicense,
-              });
-            } catch (err) {
-              if (err instanceof DeviceConflictError) {
-                await resetOnDeviceConflict(err.message);
-                return;
-              }
-            }
-          }
 
-          if (!mounted) return;
           setGoogleUser(redirectOutcome.user);
           setAccessToken(tok);
 
@@ -631,51 +600,28 @@ export default function App() {
         }
       }
 
-      // 2) Normal boot: check offline-valid license bound to (email + deviceId)
-      if (savedActivation?.activated && savedActivation.deviceId === devId && loadedBound) {
-        const offlineCheck = await verifyActivationKeyForAccountAndDevice({
-          activationKey: savedActivation.activationKey || '',
-          email: loadedBound.email,
-          deviceId: devId,
-        });
+      // 2) Normal boot: 100 % offline validation of local license bound to (boundEmail + deviceId)
+      if (loadedBound?.email && (await checkLocalOfflineLicense(loadedBound.email))) {
+        const devCode = await deriveDeviceCode(loadedBound.email, devId);
+        saveLastRequestCode(devCode);
+        if (!mounted) return;
+        setGeneratedCode(devCode);
+        setPendingEmail(loadedBound.email);
+        setIsActivated(true);
 
-        if (offlineCheck.valid) {
-          saveLastRequestCode(offlineCheck.deviceCode);
-          if (!mounted) return;
-          setGeneratedCode(offlineCheck.deviceCode);
-          setPendingEmail(loadedBound.email);
-          setIsActivated(true);
-
-          const tok = await getAccessToken();
-          if (tok && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-            try {
-              await syncOrVerifyDriveLicenseConfig(tok, {
-                deviceId: devId,
-                email: loadedBound.email,
-                deviceCode: offlineCheck.deviceCode,
-                writeIfMissing: true,
-              });
-            } catch (err) {
-              if (err instanceof DeviceConflictError) {
-                await resetOnDeviceConflict(err.message);
-                return;
-              }
-            }
-          }
-
-          if (sharedGroupParam && (await tryOpenPendingSharedGroup(sharedGroupParam, devId, loadedBound, tok))) {
-            return;
-          }
-          if (mounted) setStage('hub');
+        const tok = await getAccessToken();
+        if (sharedGroupParam && (await tryOpenPendingSharedGroup(sharedGroupParam, devId, loadedBound, tok))) {
           return;
         }
-
-        // Tampered or legacy incompatible local record: require activation for bound account
-        clearActivationRecord();
-        if (mounted) setIsActivated(false);
+        if (mounted) setStage('hub');
+        return;
       }
 
-      // 3) Bound Google account exists without active license -> deterministic ActivationScreen
+      if (savedActivation?.activated && savedActivation.deviceId !== devId) {
+        clearActivationRecord();
+      }
+
+      // 3) Bound Google account exists without active license -> deterministic ActivationScreen (new deviceId -> new ATR-... code)
       if (loadedBound?.email) {
         const devCode = await deriveDeviceCode(loadedBound.email, devId);
         saveLastRequestCode(devCode);
@@ -687,7 +633,7 @@ export default function App() {
         return;
       }
 
-      // 4) Fresh device -> start at Google Connect first so email + Drive license lock can be verified
+      // 4) Fresh device -> sign in with Google first to derive ATR-... code from (email + deviceId)
       if (mounted) {
         setIsActivated(false);
         setStage('google-connect');
@@ -747,24 +693,6 @@ export default function App() {
     }
   };
 
-  const handleDeviceConflict = useCallback(async (message?: string) => {
-    deviceConflictRef.current = true;
-    clearActivationRecord();
-    await clearBoundGoogleAccount();
-    await logoutGoogle().catch(() => {});
-    setGoogleUser(null);
-    setAccessToken(null);
-    setBoundAccount(null);
-    setPendingEmail('');
-    setGeneratedCode('');
-    setIsActivated(false);
-    setSession(null);
-    const conflictMsg = message || DEVICE_ALREADY_BOUND_ERROR;
-    setAuthError(conflictMsg);
-    setHubError(conflictMsg);
-    setStage('google-connect');
-  }, []);
-
   const handleSwitchPendingAccount = useCallback(async () => {
     await logoutGoogle().catch(() => {});
     setGoogleUser(null);
@@ -807,12 +735,13 @@ export default function App() {
         existingBound &&
         signedEmail !== existingBound.email.toLowerCase()
       ) {
+        const lockedMsg = getLockedAccountMessage(existingBound.email);
+        deviceConflictRef.current = true;
         await logoutGoogle().catch(() => {});
         setGoogleUser(null);
         setAccessToken(null);
-        setAuthError(
-          `Este dispositivo está bloqueado y vinculado únicamente a ${existingBound.email}. No se permite cambiar de cuenta.`
-        );
+        setAuthError(lockedMsg);
+        setHubError(lockedMsg);
         return null;
       }
 
@@ -822,34 +751,19 @@ export default function App() {
       setPendingEmail(signedEmail);
 
       const savedActivation = await loadSavedActivationAsync();
+      const savedEmail = (savedActivation?.email || '').trim().toLowerCase();
       const hasValidOfflineLicense = Boolean(
         savedActivation?.activated &&
           savedActivation.deviceId === activeDeviceId &&
-          savedActivation.activationKey &&
+          (!savedEmail || savedEmail === signedEmail) &&
           (
-            await verifyActivationKeyForAccountAndDevice({
-              activationKey: savedActivation.activationKey,
+            await verifyDeviceCodeForAccountAndDevice({
+              enteredCode: savedActivation.requestCode,
               email: signedEmail,
               deviceId: activeDeviceId,
             })
           ).valid
       );
-
-      // Strict 1-account = 1-device anti-sharing check in user's Google Drive (ATRIL/atril_config_licencia.json)
-      try {
-        await syncOrVerifyDriveLicenseConfig(token, {
-          deviceId: activeDeviceId,
-          email: signedEmail,
-          deviceCode: devCode,
-          writeIfMissing: hasValidOfflineLicense,
-        });
-      } catch (err) {
-        if (err instanceof DeviceConflictError) {
-          await handleDeviceConflict(err.message);
-          return null;
-        }
-        // Transient network hiccup when already licensed locally: continue cleanly
-      }
 
       setGoogleUser(signedUser);
       setAccessToken(token);
@@ -946,12 +860,10 @@ export default function App() {
 
   const handleActivated = async ({
     deviceCode,
-    activationKey,
-    driveSynced,
+    usedAt,
   }: {
     deviceCode: string;
-    activationKey: string;
-    driveSynced: boolean;
+    usedAt?: string;
   }) => {
     const activeEmail = (
       pendingEmail ||
@@ -966,10 +878,8 @@ export default function App() {
       deviceId,
       requestCode: deviceCode,
       email: activeEmail || undefined,
-      activationKey,
-      driveSynced,
       activated: true,
-      activatedAt: new Date().toISOString(),
+      activatedAt: usedAt || new Date().toISOString(),
     });
     saveLastRequestCode(deviceCode);
     setGeneratedCode(deviceCode);
@@ -2381,14 +2291,10 @@ export default function App() {
           deviceId={deviceId}
           userEmail={pendingEmail || boundAccount?.email || googleUser?.email || ''}
           generatedCode={generatedCode}
-          accessToken={accessToken}
           isDark={isDark}
           onToggleTheme={() => setIsDark((d) => !d)}
           onActivated={(payload) => {
             void handleActivated(payload);
-          }}
-          onDeviceConflict={(msg) => {
-            void handleDeviceConflict(msg);
           }}
           onSwitchAccount={
             !boundAccount

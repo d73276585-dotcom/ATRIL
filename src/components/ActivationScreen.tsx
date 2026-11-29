@@ -11,14 +11,10 @@ import {
   Sun,
 } from 'lucide-react';
 import {
-  DEVICE_ALREADY_BOUND_ERROR,
   normalizeActivationCode,
-  verifyActivationKeyForAccountAndDevice,
+  verifyDeviceCodeForAccountAndDevice,
 } from '../utils/activation';
-import {
-  DeviceConflictError,
-  syncOrVerifyDriveLicenseConfig,
-} from '../services/googleWorkspace';
+import { activateDeviceViaAppsScript } from '../services/googleSheetsPublic';
 import { buildWhatsAppActivationUrl } from '../utils/correlativeOrder';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -26,15 +22,12 @@ interface ActivationScreenProps {
   deviceId: string;
   userEmail: string;
   generatedCode: string;
-  accessToken: string | null;
   isDark: boolean;
   onToggleTheme: () => void;
   onActivated: (payload: {
     deviceCode: string;
-    activationKey: string;
-    driveSynced: boolean;
+    usedAt?: string;
   }) => void;
-  onDeviceConflict: (message: string) => void;
   onSwitchAccount?: () => void;
 }
 
@@ -42,11 +35,9 @@ export function ActivationScreen({
   deviceId,
   userEmail,
   generatedCode,
-  accessToken,
   isDark,
   onToggleTheme,
   onActivated,
-  onDeviceConflict,
   onSwitchAccount,
 }: ActivationScreenProps) {
   const [inputCode, setInputCode] = useState('');
@@ -68,56 +59,44 @@ export function ActivationScreen({
 
   const handleVerify = async () => {
     setErrorMsg(null);
-    const cleanedKey = normalizeActivationCode(inputCode);
+    const cleanedCode = normalizeActivationCode(inputCode);
 
     setIsVerifying(true);
     try {
-      const check = await verifyActivationKeyForAccountAndDevice({
-        activationKey: cleanedKey,
+      const localCheck = await verifyDeviceCodeForAccountAndDevice({
+        enteredCode: cleanedCode,
         email: userEmail,
         deviceId,
       });
 
-      if (!check.valid) {
+      if (!localCheck.valid) {
         setErrorMsg(
-          check.reason ??
-            'La clave de activación no es válida para esta cuenta y dispositivo.'
+          localCheck.reason ??
+            'Este código no corresponde a tu cuenta de Google y dispositivo actual.'
         );
         return;
       }
 
-      let driveSynced = false;
-      const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
-      if (accessToken && isOnlineNow) {
-        try {
-          await syncOrVerifyDriveLicenseConfig(accessToken, {
-            deviceId,
-            email: userEmail,
-            deviceCode: check.deviceCode,
-            writeIfMissing: true,
-          });
-          driveSynced = true;
-        } catch (err) {
-          if (err instanceof DeviceConflictError) {
-            setErrorMsg(DEVICE_ALREADY_BOUND_ERROR);
-            onDeviceConflict(DEVICE_ALREADY_BOUND_ERROR);
-            return;
-          }
-          // Offline / transient Drive hiccup: local offline activation still succeeds and syncs next connection
-          driveSynced = false;
-        }
+      const remoteResult = await activateDeviceViaAppsScript({
+        code: localCheck.deviceCode,
+        email: userEmail,
+        deviceId,
+      });
+
+      if (!remoteResult.authorized) {
+        setErrorMsg(remoteResult.reason);
+        return;
       }
 
       onActivated({
-        deviceCode: check.deviceCode,
-        activationKey: check.normalizedKey,
-        driveSynced,
+        deviceCode: localCheck.deviceCode,
+        usedAt: remoteResult.usedAt,
       });
     } catch (err) {
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : 'No se pudo validar la clave de activación.'
+          : 'No se pudo validar el código con el servidor de licencias.'
       );
     } finally {
       setIsVerifying(false);
@@ -219,8 +198,8 @@ export function ActivationScreen({
               </div>
             </div>
             <p className="mt-3 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-              Envía este código al administrador para recibir tu clave de activación offline
-              vinculada exclusivamente a tu cuenta y este dispositivo.
+              Envía este código al administrador por WhatsApp para que lo habilite en el sistema.
+              Luego ingrésalo abajo y presiona Activar.
             </p>
           </div>
 
@@ -229,7 +208,7 @@ export function ActivationScreen({
               htmlFor="activation-code-input"
               className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400"
             >
-              Clave de activación
+              Código de activación
             </label>
             <div className="mt-1.5 flex flex-col sm:flex-row gap-2.5">
               <div className="relative flex-1">
@@ -239,7 +218,7 @@ export function ActivationScreen({
                   type="text"
                   value={inputCode}
                   onChange={(e) => setInputCode(e.target.value)}
-                  placeholder="ACT-XXXXX-XXXXX"
+                  placeholder="ATR-XXXX-XXXX"
                   className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 pl-9 pr-3 py-2 text-sm chord-font uppercase tracking-wide text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                 />
               </div>
