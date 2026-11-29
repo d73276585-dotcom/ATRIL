@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check, FolderInput, Search, X } from 'lucide-react';
 import type { DriveSheetSummary } from '../services/googleWorkspace';
 import type { Song } from '../types/repertoire';
+import { formatGroupDisplayName } from '../utils/activation';
 
 interface ImportFromPersonalModalProps {
   isOpen: boolean;
@@ -159,10 +160,7 @@ export function ImportFromPersonalModal({
               >
                 {sourceGroups.map((g) => (
                   <option key={g.id} value={g.id}>
-                    {g.name
-                      .replace('Grupo: ', '')
-                      .replace(' - Atril', '')
-                      .replace(' - AcordeCloud', '')}
+                    {formatGroupDisplayName(g.name) || 'GRUPO'}
                   </option>
                 ))}
               </select>

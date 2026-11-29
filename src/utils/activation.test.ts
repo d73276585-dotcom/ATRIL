@@ -10,7 +10,9 @@ import {
   formatShortPersonName,
   getGlobalSingerStorageKey,
   clearWorkspaceSingersLocalStorage,
+  removeSingerFromWorkspaceLocalStorage,
   formatGroupHeaderName,
+  formatGroupDisplayName,
   isLocalPendingGroupId,
   deriveDeviceCode,
   verifyDeviceCodeForAccountAndDevice,
@@ -269,9 +271,48 @@ test('clearWorkspaceSingersLocalStorage isolates singer cleanup strictly to the 
   assert.equal(store.get('atril_global_singer_create-group_grp-B'), 'LUCIA');
 });
 
-test('formatGroupHeaderName and isLocalPendingGroupId normalize group labels and IDs cleanly', () => {
+test('removeSingerFromWorkspaceLocalStorage removes only the targeted singer in the active workspace', () => {
+  const store = new Map<string, string>([
+    ['atril_global_singer_personal', 'JUAN'],
+    ['atril_global_singer_personal__singers_order', '["JUAN","MARIA"]'],
+    ['atril_global_singer_create-group_grp-A', 'JUAN'],
+    ['atril_global_singer_create-group_grp-A__singers_order', '["JUAN","PEDRO"]'],
+    ['atril_global_singer_create-group_grp-B', 'JUAN'],
+    ['atril_global_singer_create-group_grp-B__singers_order', '["JUAN","LUCIA"]'],
+  ]);
+  const mockStorage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = {
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value);
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+  };
+
+  removeSingerFromWorkspaceLocalStorage(
+    { mode: 'create-group', spreadsheetId: 'grp-A' },
+    'JUAN',
+    mockStorage
+  );
+
+  assert.equal(store.has('atril_global_singer_create-group_grp-A'), false);
+  assert.equal(store.get('atril_global_singer_create-group_grp-A__singers_order'), '["PEDRO"]');
+  assert.equal(store.get('atril_global_singer_personal'), 'JUAN');
+  assert.equal(store.get('atril_global_singer_personal__singers_order'), '["JUAN","MARIA"]');
+  assert.equal(store.get('atril_global_singer_create-group_grp-B'), 'JUAN');
+  assert.equal(store.get('atril_global_singer_create-group_grp-B__singers_order'), '["JUAN","LUCIA"]');
+});
+
+test('formatGroupHeaderName, formatGroupDisplayName, and isLocalPendingGroupId normalize group labels and IDs cleanly', () => {
   assert.equal(formatGroupHeaderName('Grupo: Banda Norte - Atril'), 'Banda Norte');
   assert.equal(formatGroupHeaderName('Grupo: Mariachi Sol - AcordeCloud'), 'Mariachi Sol');
+  assert.equal(formatGroupHeaderName('Grupo: Ensayo Sur – Google Drive'), 'Ensayo Sur');
+  assert.equal(formatGroupHeaderName('Banda Sur - Google Drive'), 'Banda Sur');
+  assert.equal(formatGroupDisplayName('Grupo: Ensayo Sur – Google Drive'), 'ENSAYO SUR');
+  assert.equal(formatGroupDisplayName('Grupo: Banda Norte - Atril - Google Sheets'), 'BANDA NORTE');
   assert.equal(isLocalPendingGroupId('grp_1732800000_ab12'), true);
   assert.equal(isLocalPendingGroupId('demo-group-sheet-123'), true);
   assert.equal(isLocalPendingGroupId('1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE'), false);

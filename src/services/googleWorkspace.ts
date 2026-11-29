@@ -10,12 +10,11 @@ import {
   DEFAULT_RITMOS_ORDER,
   SEED_SONGS,
 } from '../data/seedRepertoire';
-import { parseCsvRows } from '../utils/activation';
+import { formatGroupDisplayName, parseCsvRows } from '../utils/activation';
 import {
   extractSpreadsheetTitleFromHtml,
   fetchPublicSheetTabCsv,
 } from './googleSheetsPublic';
-import { loadGroupSnapshotFromFirestore } from './firebaseDb';
 import { sortSongsCorrelative } from '../utils/correlativeOrder';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
@@ -137,8 +136,8 @@ export async function createGroupSpreadsheet(
   accessToken: string,
   groupName: string
 ): Promise<DriveSheetSummary> {
-  const safeName = groupName.trim() || 'Mi Banda';
-  const title = `Grupo: ${safeName} - Atril`;
+  const safeName = formatGroupDisplayName(groupName) || 'MI BANDA';
+  const title = `Grupo: ${safeName}`;
   return createRepertoireSpreadsheet(accessToken, title, {
     songs: SEED_SONGS,
     repertorios: cloneDefaultRepertoires(),
@@ -770,14 +769,6 @@ export async function loadPublicGroupSpreadsheet(
     return {
       title: resolvedTitle,
       snapshot,
-    };
-  }
-
-  const firestoreGroup = await loadGroupSnapshotFromFirestore(spreadsheetId).catch(() => null);
-  if (firestoreGroup) {
-    return {
-      title: firestoreGroup.title,
-      snapshot: firestoreGroup.snapshot,
     };
   }
 

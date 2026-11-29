@@ -186,3 +186,50 @@ export function clearSingersFromWorkspaceSnapshot(params: {
     repertorios: nextRepertorios,
   };
 }
+
+export function removeSingerFromWorkspaceSnapshot(params: {
+  songs: Song[];
+  repertorios: RepertoriosMap;
+  singerName: string;
+}): { songs: Song[]; repertorios: RepertoriosMap } {
+  const target = params.singerName.trim().toUpperCase();
+  if (!target) {
+    return { songs: params.songs, repertorios: params.repertorios };
+  }
+
+  const nextSongs = params.songs.map((song) => {
+    const nextTonos: Record<string, string> = {};
+    for (const [cantante, tono] of Object.entries(song.tonosCantantes || {})) {
+      if (cantante.trim().toUpperCase() !== target) {
+        nextTonos[cantante] = tono;
+      }
+    }
+    return {
+      ...song,
+      tonosCantantes: nextTonos,
+    };
+  });
+
+  const nextRepertorios: RepertoriosMap = {};
+  for (const [repId, rep] of Object.entries(params.repertorios)) {
+    const nextCantantesCanciones: Record<string, string> = {};
+    for (const [songId, assignedSinger] of Object.entries(rep.cantantesCanciones || {})) {
+      if ((assignedSinger || '').trim().toUpperCase() !== target) {
+        nextCantantesCanciones[songId] = assignedSinger;
+      }
+    }
+    const nextMainSinger =
+      (rep.cantante || '').trim().toUpperCase() === target ? '' : rep.cantante;
+
+    nextRepertorios[repId] = {
+      ...rep,
+      cantante: nextMainSinger,
+      cantantesCanciones: nextCantantesCanciones,
+    };
+  }
+
+  return {
+    songs: nextSongs,
+    repertorios: nextRepertorios,
+  };
+}

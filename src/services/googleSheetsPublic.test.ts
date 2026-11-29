@@ -33,5 +33,9 @@ test('extractSpreadsheetTitleFromHtml cleans Google Sheets suffix and ignores si
     extractSpreadsheetTitleFromHtml('<title>Mi Lista - Hojas de cálculo de Google</title>'),
     'Mi Lista'
   );
+  assert.equal(
+    extractSpreadsheetTitleFromHtml('<title>Grupo: Ensayo Sur – Google Drive</title>'),
+    'Grupo: Ensayo Sur'
+  );
   assert.equal(extractSpreadsheetTitleFromHtml('<title>Google Sheets - Sign in</title>'), null);
 });

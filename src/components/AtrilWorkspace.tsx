@@ -56,7 +56,7 @@ interface AtrilWorkspaceProps {
   onDeleteRepertorio: (repId: string, onDeleted?: () => void) => void;
   onSaveSongsOrder: (nextSongs: Song[]) => void;
   onSaveRitmosOrder: (nextOrder: string[]) => void;
-  onClearContextSingers: (onCleared?: () => void) => void;
+  onDeleteContextSinger: (singerName: string, onDeleted?: () => void) => void;
 }
 
 export function AtrilWorkspace({
@@ -82,7 +82,7 @@ export function AtrilWorkspace({
   onDeleteRepertorio,
   onSaveSongsOrder,
   onSaveRitmosOrder,
-  onClearContextSingers,
+  onDeleteContextSinger,
 }: AtrilWorkspaceProps) {
   const [currentView, setCurrentView] = useState<AtrilView>('generos');
   const [activeContextMode, setActiveContextMode] = useState<ContextMode>('generos');
@@ -641,7 +641,7 @@ export function AtrilWorkspace({
               filteredSongs={filteredSongs}
               repertorios={repertorios}
               globalActiveSinger={globalActiveSinger}
-              availableSingersCount={availableSingers.length}
+              availableSingers={availableSingers}
               onOpenGlobalSingerSelect={() =>
                 setSingerSelectModal({
                   isOpen: true,
@@ -650,10 +650,15 @@ export function AtrilWorkspace({
                   currentValue: globalActiveSinger,
                 })
               }
-              onClearContextSingers={() =>
-                onClearContextSingers(() => {
-                  setGlobalActiveSinger('');
-                  setSingersOrder([]);
+              onDeleteSinger={(singerName) =>
+                onDeleteContextSinger(singerName, () => {
+                  const normTarget = singerName.trim().toUpperCase();
+                  if (globalActiveSinger.trim().toUpperCase() === normTarget) {
+                    setGlobalActiveSinger('');
+                  }
+                  setSingersOrder((prev) =>
+                    prev.filter((s) => s.trim().toUpperCase() !== normTarget)
+                  );
                 })
               }
               onOpenRepertorio={(repKey) => {
@@ -690,7 +695,24 @@ export function AtrilWorkspace({
       <SingerSelectModal
         modal={singerSelectModal}
         availableSingers={availableSingers}
+        isAdminActive={isAdminActive}
         onSelect={handleSelectSingerOption}
+        onDeleteSinger={(singerName) =>
+          onDeleteContextSinger(singerName, () => {
+            const normTarget = singerName.trim().toUpperCase();
+            if (globalActiveSinger.trim().toUpperCase() === normTarget) {
+              setGlobalActiveSinger('');
+            }
+            setSingersOrder((prev) =>
+              prev.filter((s) => s.trim().toUpperCase() !== normTarget)
+            );
+            setSingerSelectModal((s) => ({
+              ...s,
+              currentValue:
+                s.currentValue.trim().toUpperCase() === normTarget ? '' : s.currentValue,
+            }));
+          })
+        }
         onClose={() => setSingerSelectModal((s) => ({ ...s, isOpen: false }))}
       />
 

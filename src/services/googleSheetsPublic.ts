@@ -23,7 +23,7 @@ export function extractSpreadsheetTitleFromHtml(html: string): string | null {
   const match = html.match(/<title>([^<]+)<\/title>/i);
   if (!match?.[1]) return null;
   const cleaned = match[1]
-    .replace(/\s*-\s*(Google Sheets|Hojas de c[aá]lculo de Google)\s*$/i, '')
+    .replace(/\s*[-–—]\s*(Google Drive|Google Sheets|Hojas de c[aá]lculo de Google)\s*$/i, '')
     .trim();
   if (!cleaned || cleaned.toLowerCase().includes('sign in')) {
     return null;

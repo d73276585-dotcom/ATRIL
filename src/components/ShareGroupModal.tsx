@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import type { GroupDeviceEntry } from '../types/repertoire';
 import { buildGroupInviteUrl } from '../services/googleSheetsPublic';
-import { formatGroupHeaderName, isLocalPendingGroupId } from '../utils/activation';
+import { formatGroupDisplayName, isLocalPendingGroupId } from '../utils/activation';
 
 interface ShareGroupModalProps {
   isOpen: boolean;
@@ -78,7 +78,7 @@ export function ShareGroupModal({
   if (!isOpen || !spreadsheetId) return null;
 
   const isPendingDrive = isLocalPendingGroupId(spreadsheetId);
-  const cleanName = formatGroupHeaderName(groupName) || groupName;
+  const cleanName = formatGroupDisplayName(groupName) || 'GRUPO';
   const inviteUrl = buildGroupInviteUrl(spreadsheetId);
   const sheetLink =
     spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit?usp=sharing`;
@@ -122,7 +122,7 @@ export function ShareGroupModal({
               id="share-group-title"
               className="text-base font-bold text-slate-900 dark:text-slate-100 truncate"
             >
-              Compartir ({groupName})
+              Compartir ({cleanName})
             </h2>
           </div>
           <button

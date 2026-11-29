@@ -2,7 +2,6 @@ import {
   collection,
   doc,
   getDoc,
-  getDocFromServer,
   getDocs,
   initializeFirestore,
   persistentLocalCache,
@@ -100,16 +99,8 @@ export function handleFirestoreError(
 }
 
 async function testConnection(): Promise<void> {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
+  // No-op: groups and repertoire sync run primarily via Google Drive + local cache
 }
-
-void testConnection();
 
 const knownDocIdsCache = new Map<string, Set<string>>();
 
@@ -138,8 +129,11 @@ function isFirestoreOfflineLikeError(err: unknown): boolean {
       : '';
   return (
     code === 'unavailable' ||
+    code === 'permission-denied' ||
     msg.includes('client is offline') ||
-    msg.includes('failed to get document because the client is offline')
+    msg.includes('failed to get document because the client is offline') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('permission-denied')
   );
 }
 
@@ -451,7 +445,12 @@ export async function syncPersonalSnapshotIncremental(params: {
     }
   }
 
-  await writer.commitAll(`users/${uid}`);
+  try {
+    await writer.commitAll(`users/${uid}`);
+  } catch (error) {
+    if (isFirestoreOfflineLikeError(error)) return;
+    throw error;
+  }
 
   markKnownId(stateScope, 'main', true);
   for (const s of diff.upsertSongs) {
@@ -468,98 +467,21 @@ export async function syncPersonalSnapshotIncremental(params: {
   }
 }
 
-export async function loadOwnedGroupsFromFirestore(uid: string): Promise<DriveSheetSummary[]> {
-  if (!auth.currentUser || auth.currentUser.uid !== uid || !auth.currentUser.emailVerified) {
-    return [];
-  }
-  const path = 'groups';
-  try {
-    const q = query(collection(db, 'groups'), where('ownerUid', '==', uid));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data() as Record<string, unknown>;
-      return {
-        id: d.id,
-        name: String(data.title || `Grupo: ${d.id} - Atril`),
-        webViewLink:
-          typeof data.spreadsheetUrl === 'string' && data.spreadsheetUrl
-            ? data.spreadsheetUrl
-            : `https://docs.google.com/spreadsheets/d/${d.id}/edit`,
-      };
-    });
-  } catch (error) {
-    if (isFirestoreOfflineLikeError(error)) return [];
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+export async function loadOwnedGroupsFromFirestore(_uid: string): Promise<DriveSheetSummary[]> {
+  return [];
 }
 
-export async function loadGroupSnapshotFromFirestore(groupId: string): Promise<{
+export async function loadGroupSnapshotFromFirestore(_groupId: string): Promise<{
   title: string;
   ownerUid: string;
   isPublicReadOnly: boolean;
   restrictedToMembers: boolean;
   snapshot: AtrilRepertoireSnapshot;
 } | null> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) return null;
-
-  const safeGroupId = sanitizeFirestoreId(groupId, BLUEPRINT_LIMITS.ID_MAX_LEN);
-  const groupPath = `groups/${safeGroupId}`;
-  try {
-    const groupSnap = await getDoc(doc(db, 'groups', safeGroupId));
-    if (!groupSnap.exists()) return null;
-
-    const groupData = groupSnap.data() as Record<string, unknown>;
-    const isOwner = groupData.ownerUid === user.uid;
-    const isPublic = Boolean(groupData.isPublicReadOnly);
-    if (!isOwner && !isPublic) return null;
-
-    const songsQuery = isOwner
-      ? query(collection(db, 'groups', safeGroupId, 'songs'), where('ownerUid', '==', user.uid))
-      : query(collection(db, 'groups', safeGroupId, 'songs'), where('isPublicReadOnly', '==', true));
-
-    const repsQuery = isOwner
-      ? query(collection(db, 'groups', safeGroupId, 'repertoires'), where('ownerUid', '==', user.uid))
-      : query(collection(db, 'groups', safeGroupId, 'repertoires'), where('isPublicReadOnly', '==', true));
-
-    const [songsSnap, repsSnap] = await Promise.all([getDocs(songsQuery), getDocs(repsQuery)]);
-
-    if (isOwner) {
-      knownDocIdsCache.set(`group:${safeGroupId}:root`, new Set([safeGroupId]));
-      knownDocIdsCache.set(`group:${safeGroupId}:songs`, new Set(songsSnap.docs.map((d) => d.id)));
-      knownDocIdsCache.set(`group:${safeGroupId}:repertoires`, new Set(repsSnap.docs.map((d) => d.id)));
-    }
-
-    const songs = sortSongsCorrelative(
-      songsSnap.docs.map((d) => docToSong(d.data() as Record<string, unknown>, d.id))
-    );
-
-    const repertorios: RepertoriosMap = {};
-    for (const d of repsSnap.docs) {
-      const item = docToRepertoire(d.data() as Record<string, unknown>, d.id);
-      repertorios[item.id] = item;
-    }
-
-    return {
-      title: String(groupData.title || 'Grupo Compartido'),
-      ownerUid: String(groupData.ownerUid || ''),
-      isPublicReadOnly: isPublic,
-      restrictedToMembers: Boolean(groupData.restrictedToMembers),
-      snapshot: {
-        songs,
-        repertorios,
-        ritmosOrder: Array.isArray(groupData.ritmosOrder)
-          ? groupData.ritmosOrder.map(String)
-          : [],
-      },
-    };
-  } catch (error) {
-    if (isFirestoreOfflineLikeError(error)) return null;
-    handleFirestoreError(error, OperationType.GET, groupPath);
-  }
+  return null;
 }
 
-export async function syncGroupSnapshotIncremental(params: {
+export async function syncGroupSnapshotIncremental(_params: {
   groupId: string;
   ownerUid: string;
   title: string;
@@ -569,556 +491,40 @@ export async function syncGroupSnapshotIncremental(params: {
   prevSnapshot?: AtrilRepertoireSnapshot | null;
   nextSnapshot: AtrilRepertoireSnapshot;
 }): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || user.uid !== params.ownerUid || !user.emailVerified) return;
-
-  const safeGroupId = sanitizeFirestoreId(params.groupId, BLUEPRINT_LIMITS.ID_MAX_LEN);
-  const rootScope = `group:${safeGroupId}:root`;
-  const songScope = `group:${safeGroupId}:songs`;
-  const repScope = `group:${safeGroupId}:repertoires`;
-
-  let knownRoot = getKnownSet(rootScope);
-  let knownSongs = getKnownSet(songScope);
-  let knownReps = getKnownSet(repScope);
-
-  if (!knownRoot || !knownSongs || !knownReps) {
-    try {
-      const [rootSnap, songsSnap, repsSnap] = await Promise.all([
-        getDoc(doc(db, 'groups', safeGroupId)),
-        getDocs(query(collection(db, 'groups', safeGroupId, 'songs'), where('ownerUid', '==', user.uid))),
-        getDocs(query(collection(db, 'groups', safeGroupId, 'repertoires'), where('ownerUid', '==', user.uid))),
-      ]);
-      knownRoot = new Set(rootSnap.exists() ? [safeGroupId] : []);
-      knownSongs = new Set(songsSnap.docs.map((d) => d.id));
-      knownReps = new Set(repsSnap.docs.map((d) => d.id));
-      knownDocIdsCache.set(rootScope, knownRoot);
-      knownDocIdsCache.set(songScope, knownSongs);
-      knownDocIdsCache.set(repScope, knownReps);
-    } catch (error) {
-      if (isFirestoreOfflineLikeError(error)) return;
-      handleFirestoreError(error, OperationType.LIST, `groups/${safeGroupId}`);
-    }
-  }
-
-  const diff = buildFirestoreSnapshotDiff({
-    prev: params.prevSnapshot,
-    next: params.nextSnapshot,
-  });
-
-  const writer = new ChunkedBatchWriter();
-  const groupRef = doc(db, 'groups', safeGroupId);
-  const cleanTitle = clampStr(params.title || 'Grupo Compartido', BLUEPRINT_LIMITS.TITLE_MAX_LEN, 'Grupo');
-  const cleanRitmos = sanitizeRitmosOrder(params.nextSnapshot.ritmosOrder || []);
-  const cleanUrl = clampStr(
-    params.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${safeGroupId}/edit`,
-    BLUEPRINT_LIMITS.URL_MAX_LEN,
-    ''
-  );
-
-  if (!knownRoot.has(safeGroupId)) {
-    const createRoot: Record<string, unknown> = {
-      id: safeGroupId,
-      ownerUid: user.uid,
-      title: cleanTitle,
-      spreadsheetId: safeGroupId,
-      isPublicReadOnly: Boolean(params.isPublicReadOnly),
-      restrictedToMembers: Boolean(params.restrictedToMembers),
-      ritmosOrder: cleanRitmos,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (cleanUrl) createRoot.spreadsheetUrl = cleanUrl;
-    writer.getBatch().set(groupRef, createRoot);
-  } else {
-    const updateRoot: Record<string, unknown> = {
-      title: cleanTitle,
-      isPublicReadOnly: Boolean(params.isPublicReadOnly),
-      restrictedToMembers: Boolean(params.restrictedToMembers),
-      ritmosOrder: cleanRitmos,
-      updatedAt: serverTimestamp(),
-    };
-    if (cleanUrl) updateRoot.spreadsheetUrl = cleanUrl;
-    writer.getBatch().update(groupRef, updateRoot);
-  }
-
-  const shouldForcePublicSync = !knownRoot.has(safeGroupId);
-  const songsToWrite = shouldForcePublicSync ? params.nextSnapshot.songs : diff.upsertSongs;
-
-  for (const song of songsToWrite) {
-    const payload = toFirestoreSongPayload(song, user.uid, params.isPublicReadOnly);
-    const ref = doc(db, 'groups', safeGroupId, 'songs', payload.id);
-    if (knownSongs.has(payload.id)) {
-      writer.getBatch().update(ref, {
-        isPublicReadOnly: payload.isPublicReadOnly,
-        orden: payload.orden,
-        titulo: payload.titulo,
-        tonoOriginal: payload.tonoOriginal,
-        modalidad: payload.modalidad,
-        genero: payload.genero,
-        ritmo: payload.ritmo,
-        letraConAcordes: payload.letraConAcordes,
-        tonosCantantes: payload.tonosCantantes,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      writer.getBatch().set(ref, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  }
-
-  for (const deletedId of diff.deleteSongIds) {
-    if (knownSongs.has(deletedId)) {
-      writer.getBatch().delete(doc(db, 'groups', safeGroupId, 'songs', deletedId));
-    }
-  }
-
-  const repIdsToWrite = shouldForcePublicSync
-    ? Object.keys(params.nextSnapshot.repertorios).map((k) => sanitizeFirestoreId(k))
-    : diff.upsertRepertoireIds;
-
-  for (const repId of repIdsToWrite) {
-    const rawRep =
-      params.nextSnapshot.repertorios[repId] ||
-      Object.entries(params.nextSnapshot.repertorios).find(
-        ([k]) => sanitizeFirestoreId(k) === repId
-      )?.[1];
-    if (!rawRep) continue;
-    const payload = toFirestoreRepertoirePayload(repId, rawRep, user.uid, params.isPublicReadOnly);
-    const ref = doc(db, 'groups', safeGroupId, 'repertoires', payload.id);
-    if (knownReps.has(payload.id)) {
-      writer.getBatch().update(ref, {
-        isPublicReadOnly: payload.isPublicReadOnly,
-        nombre: payload.nombre,
-        cantante: payload.cantante,
-        canciones: payload.canciones,
-        cantantesCanciones: payload.cantantesCanciones,
-        colores: payload.colores,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      writer.getBatch().set(ref, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  }
-
-  for (const deletedRepId of diff.deleteRepertoireIds) {
-    if (knownReps.has(deletedRepId)) {
-      writer.getBatch().delete(doc(db, 'groups', safeGroupId, 'repertoires', deletedRepId));
-    }
-  }
-
-  await writer.commitAll(`groups/${safeGroupId}`);
-
-  markKnownId(rootScope, safeGroupId, true);
-  for (const s of songsToWrite) {
-    markKnownId(songScope, sanitizeFirestoreId(String(s.id)), true);
-  }
-  for (const id of diff.deleteSongIds) {
-    markKnownId(songScope, id, false);
-  }
-  for (const id of repIdsToWrite) {
-    markKnownId(repScope, id, true);
-  }
-  for (const id of diff.deleteRepertoireIds) {
-    markKnownId(repScope, id, false);
-  }
+  // Groups are stored and synced via Google Drive (drive.file) + local IndexedDB/localStorage cache.
 }
 
-function timestampToIso(val: unknown): string {
-  if (val && typeof val === 'object' && 'toDate' in val && typeof (val as { toDate?: () => Date }).toDate === 'function') {
-    return (val as { toDate: () => Date }).toDate().toISOString();
-  }
-  if (typeof val === 'string') return val;
-  return new Date().toISOString();
-}
-
-export async function registerMemberDeviceInFirestore(params: {
+export async function registerMemberDeviceInFirestore(_params: {
   groupId: string;
   deviceId: string;
   name?: string;
   email?: string;
 }): Promise<{ allowed: boolean; reason?: string }> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) {
-    return { allowed: true };
-  }
-
-  const safeGroupId = sanitizeFirestoreId(params.groupId, BLUEPRINT_LIMITS.ID_MAX_LEN);
-  const safeDeviceId = sanitizeFirestoreId(params.deviceId.toUpperCase(), BLUEPRINT_LIMITS.SHORT_ID_MAX_LEN);
-  const safeName = clampStr(params.name || user.displayName || 'Integrante', BLUEPRINT_LIMITS.DISPLAY_NAME_MAX_LEN, 'Integrante');
-  const safeEmail = clampStr(
-    (params.email || user.email || `${user.uid}@atril.local`).toLowerCase(),
-    BLUEPRINT_LIMITS.EMAIL_MAX_LEN
-  );
-
-  try {
-    // Check own member & device docs via scoped list queries (never trips NullPointer on missing docs)
-    const [myDevicesSnap, myMemberSnap] = await Promise.all([
-      getDocs(
-        query(
-          collection(db, 'groups', safeGroupId, 'devices'),
-          where('memberUid', '==', user.uid)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'groups', safeGroupId, 'members'),
-          where('memberUid', '==', user.uid)
-        )
-      ),
-    ]);
-
-    const blockedDevice = myDevicesSnap.docs.find(
-      (d) => d.data().status === 'blocked'
-    );
-    const blockedMember = myMemberSnap.docs.find(
-      (d) => d.data().blocked === true
-    );
-    if (blockedDevice || blockedMember) {
-      return {
-        allowed: false,
-        reason:
-          'Este dispositivo o cuenta está en la lista negra del grupo. El administrador retiró tu autorización.',
-      };
-    }
-
-    let groupSnap;
-    try {
-      groupSnap = await getDoc(doc(db, 'groups', safeGroupId));
-    } catch (err) {
-      if (isFirestoreOfflineLikeError(err)) return { allowed: true };
-      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-      if (msg.includes('permission') || msg.includes('insufficient')) {
-        return {
-          allowed: false,
-          reason:
-            'Este dispositivo o cuenta está en la lista negra del grupo o el grupo es privado.',
-        };
-      }
-      handleFirestoreError(err, OperationType.GET, `groups/${safeGroupId}`);
-    }
-
-    if (!groupSnap.exists()) {
-      return { allowed: true };
-    }
-    const groupData = groupSnap.data() as Record<string, unknown>;
-    const groupOwnerUid = String(groupData.ownerUid || '');
-    if (!groupData.isPublicReadOnly && groupOwnerUid !== user.uid) {
-      return {
-        allowed: false,
-        reason: 'El administrador desactivó el enlace compartido de este grupo.',
-      };
-    }
-
-    const batch = writeBatch(db);
-    const existingDeviceDoc = myDevicesSnap.docs.find((d) => d.id === safeDeviceId);
-    const devRef = doc(db, 'groups', safeGroupId, 'devices', safeDeviceId);
-    if (!existingDeviceDoc) {
-      batch.set(devRef, {
-        groupId: safeGroupId,
-        deviceId: safeDeviceId,
-        groupOwnerUid,
-        memberUid: user.uid,
-        name: safeName,
-        status: 'active',
-        joinedAt: serverTimestamp(),
-        lastSeenAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.update(devRef, {
-        name: safeName,
-        lastSeenAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    const existingMemberDoc = myMemberSnap.docs.find((d) => d.id === user.uid);
-    const memberRef = doc(db, 'groups', safeGroupId, 'members', user.uid);
-    if (!existingMemberDoc) {
-      batch.set(memberRef, {
-        groupId: safeGroupId,
-        memberUid: user.uid,
-        groupOwnerUid,
-        deviceId: safeDeviceId,
-        email: safeEmail,
-        displayName: safeName,
-        blocked: false,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.update(memberRef, {
-        deviceId: safeDeviceId,
-        email: safeEmail,
-        displayName: safeName,
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    await batch.commit();
-    return { allowed: true };
-  } catch (error) {
-    if (isFirestoreOfflineLikeError(error)) return { allowed: true };
-    const msg = error instanceof Error ? error.message.toLowerCase() : '';
-    if (msg.includes('permission') || msg.includes('insufficient')) {
-      return {
-        allowed: false,
-        reason:
-          'Este dispositivo o cuenta está en la lista negra del grupo. El administrador retiró tu autorización.',
-      };
-    }
-    handleFirestoreError(error, OperationType.WRITE, `groups/${safeGroupId}/devices/${safeDeviceId}`);
-  }
+  return { allowed: true };
 }
 
 export interface ExtendedGroupDeviceEntry extends GroupDeviceEntry {
   memberUid?: string;
 }
 
-export async function listGroupAccessFromFirestore(groupId: string): Promise<{
+export async function listGroupAccessFromFirestore(_groupId: string): Promise<{
   joinedDevices: ExtendedGroupDeviceEntry[];
   blockedDevices: ExtendedGroupDeviceEntry[];
   blockedEmails: string[];
 }> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) {
-    return { joinedDevices: [], blockedDevices: [], blockedEmails: [] };
-  }
-  const safeGroupId = sanitizeFirestoreId(groupId, BLUEPRINT_LIMITS.ID_MAX_LEN);
-  try {
-    const [devicesSnap, blockedSnap, membersSnap] = await Promise.all([
-      getDocs(
-        query(
-          collection(db, 'groups', safeGroupId, 'devices'),
-          where('groupOwnerUid', '==', user.uid)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'groups', safeGroupId, 'blocked'),
-          where('groupOwnerUid', '==', user.uid)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'groups', safeGroupId, 'members'),
-          where('groupOwnerUid', '==', user.uid)
-        )
-      ),
-    ]);
-
-    const memberByUid = new Map<string, { email?: string; blocked?: boolean }>();
-    const blockedEmailsSet = new Set<string>();
-    for (const m of membersSnap.docs) {
-      const data = m.data() as Record<string, unknown>;
-      const email = typeof data.email === 'string' ? data.email.trim().toLowerCase() : undefined;
-      const blocked = Boolean(data.blocked);
-      memberByUid.set(m.id, { email, blocked });
-      if (blocked && email) blockedEmailsSet.add(email);
-    }
-
-    const joinedDevices: ExtendedGroupDeviceEntry[] = [];
-    const blockedMap = new Map<string, ExtendedGroupDeviceEntry>();
-
-    for (const b of blockedSnap.docs) {
-      const data = b.data() as Record<string, unknown>;
-      const memberUid = typeof data.memberUid === 'string' ? data.memberUid : undefined;
-      const email = memberUid ? memberByUid.get(memberUid)?.email : undefined;
-      if (email) blockedEmailsSet.add(email);
-      blockedMap.set(b.id, {
-        deviceId: String(data.deviceId || b.id),
-        name: String(data.name || 'Integrante'),
-        email,
-        memberUid,
-        joinedAt: timestampToIso(data.createdAt),
-        lastSeenAt: timestampToIso(data.updatedAt),
-      });
-    }
-
-    for (const d of devicesSnap.docs) {
-      const data = d.data() as Record<string, unknown>;
-      const memberUid = typeof data.memberUid === 'string' ? data.memberUid : undefined;
-      const email = memberUid ? memberByUid.get(memberUid)?.email : undefined;
-      const entry: ExtendedGroupDeviceEntry = {
-        deviceId: String(data.deviceId || d.id),
-        name: String(data.name || 'Integrante'),
-        email,
-        memberUid,
-        joinedAt: timestampToIso(data.joinedAt),
-        lastSeenAt: timestampToIso(data.lastSeenAt),
-      };
-      if (data.status === 'blocked' || blockedMap.has(d.id)) {
-        blockedMap.set(d.id, entry);
-      } else {
-        joinedDevices.push(entry);
-      }
-    }
-
-    return {
-      joinedDevices,
-      blockedDevices: Array.from(blockedMap.values()),
-      blockedEmails: Array.from(blockedEmailsSet),
-    };
-  } catch (error) {
-    if (isFirestoreOfflineLikeError(error)) {
-      return { joinedDevices: [], blockedDevices: [], blockedEmails: [] };
-    }
-    handleFirestoreError(error, OperationType.LIST, `groups/${safeGroupId}/devices`);
-  }
+  return { joinedDevices: [], blockedDevices: [], blockedEmails: [] };
 }
 
-export async function blockGroupDeviceInFirestore(params: {
+export async function blockGroupDeviceInFirestore(_params: {
   groupId: string;
   device: ExtendedGroupDeviceEntry;
 }): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) return;
-
-  const safeGroupId = sanitizeFirestoreId(params.groupId, BLUEPRINT_LIMITS.ID_MAX_LEN);
-  const safeDeviceId = sanitizeFirestoreId(params.device.deviceId.toUpperCase(), BLUEPRINT_LIMITS.SHORT_ID_MAX_LEN);
-  const safeName = clampStr(params.device.name || 'Integrante', BLUEPRINT_LIMITS.DISPLAY_NAME_MAX_LEN, 'Integrante');
-  const targetMemberUid = params.device.memberUid
-    ? sanitizeFirestoreId(params.device.memberUid, BLUEPRINT_LIMITS.ID_MAX_LEN)
-    : undefined;
-
-  try {
-    const batch = writeBatch(db);
-    const devRef = doc(db, 'groups', safeGroupId, 'devices', safeDeviceId);
-    const existingDevs = await getDocs(
-      query(
-        collection(db, 'groups', safeGroupId, 'devices'),
-        where('groupOwnerUid', '==', user.uid)
-      )
-    );
-    const foundDev = existingDevs.docs.find((d) => d.id === safeDeviceId);
-    const resolvedMemberUid =
-      targetMemberUid ||
-      (foundDev && typeof foundDev.data().memberUid === 'string'
-        ? String(foundDev.data().memberUid)
-        : undefined);
-
-    if (foundDev) {
-      batch.update(devRef, {
-        status: 'blocked',
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    const blockedRef = doc(db, 'groups', safeGroupId, 'blocked', safeDeviceId);
-    const blockedDocPayload: Record<string, unknown> = {
-      groupId: safeGroupId,
-      deviceId: safeDeviceId,
-      groupOwnerUid: user.uid,
-      name: safeName,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (resolvedMemberUid) {
-      blockedDocPayload.memberUid = resolvedMemberUid;
-    }
-    batch.set(blockedRef, blockedDocPayload);
-
-    if (resolvedMemberUid) {
-      batch.set(doc(db, 'groups', safeGroupId, 'blocked_uids', resolvedMemberUid), {
-        groupId: safeGroupId,
-        uid: resolvedMemberUid,
-        groupOwnerUid: user.uid,
-        createdAt: serverTimestamp(),
-      });
-      const existingMembers = await getDocs(
-        query(
-          collection(db, 'groups', safeGroupId, 'members'),
-          where('groupOwnerUid', '==', user.uid)
-        )
-      );
-      if (existingMembers.docs.some((m) => m.id === resolvedMemberUid)) {
-        batch.update(doc(db, 'groups', safeGroupId, 'members', resolvedMemberUid), {
-          blocked: true,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    }
-
-    await batch.commit();
-  } catch (error) {
-    if (isFirestoreOfflineLikeError(error)) return;
-    handleFirestoreError(error, OperationType.WRITE, `groups/${safeGroupId}/blocked/${safeDeviceId}`);
-  }
+  // Handled in group Google Drive CONFIG (group_access) + local cache.
 }
 
-export async function unblockGroupDeviceInFirestore(params: {
+export async function unblockGroupDeviceInFirestore(_params: {
   groupId: string;
   device: ExtendedGroupDeviceEntry;
 }): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) return;
-
-  const safeGroupId = sanitizeFirestoreId(params.groupId, BLUEPRINT_LIMITS.ID_MAX_LEN);
-  const safeDeviceId = sanitizeFirestoreId(params.device.deviceId.toUpperCase(), BLUEPRINT_LIMITS.SHORT_ID_MAX_LEN);
-
-  try {
-    const [devicesSnap, blockedSnap, membersSnap] = await Promise.all([
-      getDocs(
-        query(
-          collection(db, 'groups', safeGroupId, 'devices'),
-          where('groupOwnerUid', '==', user.uid)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'groups', safeGroupId, 'blocked'),
-          where('groupOwnerUid', '==', user.uid)
-        )
-      ),
-      getDocs(
-        query(
-          collection(db, 'groups', safeGroupId, 'members'),
-          where('groupOwnerUid', '==', user.uid)
-        )
-      ),
-    ]);
-
-    const foundDev = devicesSnap.docs.find((d) => d.id === safeDeviceId);
-    const foundBlocked = blockedSnap.docs.find((d) => d.id === safeDeviceId);
-    const resolvedMemberUid =
-      params.device.memberUid ||
-      (foundBlocked && typeof foundBlocked.data().memberUid === 'string'
-        ? String(foundBlocked.data().memberUid)
-        : undefined) ||
-      (foundDev && typeof foundDev.data().memberUid === 'string'
-        ? String(foundDev.data().memberUid)
-        : undefined);
-
-    const batch = writeBatch(db);
-    if (foundBlocked) {
-      batch.delete(doc(db, 'groups', safeGroupId, 'blocked', safeDeviceId));
-    }
-    if (foundDev) {
-      batch.update(doc(db, 'groups', safeGroupId, 'devices', safeDeviceId), {
-        status: 'active',
-        updatedAt: serverTimestamp(),
-      });
-    }
-    if (resolvedMemberUid) {
-      batch.delete(doc(db, 'groups', safeGroupId, 'blocked_uids', resolvedMemberUid));
-      if (membersSnap.docs.some((m) => m.id === resolvedMemberUid)) {
-        batch.update(doc(db, 'groups', safeGroupId, 'members', resolvedMemberUid), {
-          blocked: false,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    }
-
-    await batch.commit();
-  } catch (error) {
-    if (isFirestoreOfflineLikeError(error)) return;
-    handleFirestoreError(error, OperationType.WRITE, `groups/${safeGroupId}/blocked/${safeDeviceId}`);
-  }
+  // Handled in group Google Drive CONFIG (group_access) + local cache.
 }

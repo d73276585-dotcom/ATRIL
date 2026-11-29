@@ -15,7 +15,7 @@ import {
   Users,
 } from 'lucide-react';
 import type { WorkspaceSession } from '../types/repertoire';
-import { formatGroupHeaderName, formatShortPersonName } from '../utils/activation';
+import { formatGroupDisplayName, formatShortPersonName } from '../utils/activation';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AtrilHeaderProps {
@@ -71,7 +71,7 @@ export function AtrilHeader({
   const showImportButton = Boolean(isAdminActive && onOpenImportModal);
   const isGroupSession = session.mode === 'create-group' || session.mode === 'join-group';
   const groupDisplayName = isGroupSession
-    ? formatGroupHeaderName(session.workspaceName) || 'Grupo'
+    ? formatGroupDisplayName(session.workspaceName) || 'GRUPO'
     : '';
   const displayShortName =
     formatShortPersonName(session.userName) || session.workspaceName;

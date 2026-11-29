@@ -7,14 +7,18 @@ import { orderSongSingerKeys } from '../utils/correlativeOrder';
 interface SingerSelectModalProps {
   modal: SingerSelectModalState;
   availableSingers: string[];
+  isAdminActive?: boolean;
   onSelect: (singer: string) => void;
+  onDeleteSinger?: (singer: string) => void;
   onClose: () => void;
 }
 
 export function SingerSelectModal({
   modal,
   availableSingers,
+  isAdminActive = false,
   onSelect,
+  onDeleteSinger,
   onClose,
 }: SingerSelectModalProps) {
   if (!modal.isOpen) return null;
@@ -67,30 +71,42 @@ export function SingerSelectModal({
             </p>
           ) : (
             availableSingers.map((singer, idx) => (
-              <button
-                key={singer}
-                type="button"
-                onClick={() => onSelect(singer)}
-                className={`w-full text-left px-4 py-3 rounded-xl text-xs font-bold transition flex items-center justify-between border ${
-                  modal.currentValue === singer
-                    ? 'bg-indigo-600 text-white border-indigo-500 shadow'
-                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border-transparent'
-                }`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`font-mono text-[10px] shrink-0 ${
-                      modal.currentValue === singer
-                        ? 'text-indigo-200'
-                        : 'text-indigo-600 dark:text-indigo-400'
-                    }`}
-                  >
-                    {idx + 1}.
+              <div key={singer} className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onSelect(singer)}
+                  className={`flex-1 min-w-0 text-left px-4 py-3 rounded-xl text-xs font-bold transition flex items-center justify-between border ${
+                    modal.currentValue === singer
+                      ? 'bg-indigo-600 text-white border-indigo-500 shadow'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`font-mono text-[10px] shrink-0 ${
+                        modal.currentValue === singer
+                          ? 'text-indigo-200'
+                          : 'text-indigo-600 dark:text-indigo-400'
+                      }`}
+                    >
+                      {idx + 1}.
+                    </span>
+                    <span className="truncate">{singer}</span>
                   </span>
-                  <span className="truncate">{singer}</span>
-                </span>
-                {modal.currentValue === singer && <Check className="h-3.5 w-3.5 shrink-0" />}
-              </button>
+                  {modal.currentValue === singer && <Check className="h-3.5 w-3.5 shrink-0" />}
+                </button>
+                {modal.type === 'global' && isAdminActive && onDeleteSinger && (
+                  <button
+                    type="button"
+                    onClick={() => onDeleteSinger(singer)}
+                    aria-label={`Eliminar cantante ${singer} de Modo Ensayo`}
+                    title={`Eliminar a ${singer} de este repertorio o grupo`}
+                    className="p-2.5 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/60 transition shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             ))
           )}
         </div>

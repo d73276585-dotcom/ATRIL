@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import type { DriveSheetSummary } from '../services/googleWorkspace';
 import type { SavedJoinedGroup } from '../types/repertoire';
-import { formatShortPersonName } from '../utils/activation';
+import { formatGroupDisplayName, formatShortPersonName } from '../utils/activation';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface ModeHubScreenProps {
@@ -248,11 +248,8 @@ export function ModeHubScreen({
                           onClick={() => onOpenExistingGroup(sheet)}
                           className="w-full text-left rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:border-emerald-500 px-3 py-2 text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center justify-between gap-2 transition-colors"
                         >
-                          <span className="truncate">
-                            {sheet.name
-                              .replace('Grupo: ', '')
-                              .replace(' - Atril', '')
-                              .replace(' - AcordeCloud', '')}
+                          <span className="truncate uppercase">
+                            {formatGroupDisplayName(sheet.name) || 'GRUPO'}
                           </span>
                           <ArrowRight className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         </button>
@@ -293,7 +290,9 @@ export function ModeHubScreen({
                       Grupos guardados
                     </p>
                     <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto pr-0.5">
-                      {joinedGroups.map((g) => (
+                      {joinedGroups.map((g) => {
+                        const displayGroupName = formatGroupDisplayName(g.name) || 'GRUPO';
+                        return (
                         <div
                           key={g.spreadsheetId}
                           className="flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5"
@@ -304,20 +303,21 @@ export function ModeHubScreen({
                             onClick={() => onJoinGroup(g.inviteLink || g.spreadsheetId)}
                             className="flex-1 min-w-0 text-left text-xs font-bold text-slate-800 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center justify-between gap-2 transition-colors py-0.5"
                           >
-                            <span className="truncate">{g.name}</span>
+                            <span className="truncate uppercase">{displayGroupName}</span>
                             <ArrowRight className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                           </button>
                           <button
                             type="button"
                             onClick={() => onRemoveJoinedGroup(g.spreadsheetId)}
-                            aria-label={`Olvidar grupo ${g.name}`}
+                            aria-label={`Olvidar grupo ${displayGroupName}`}
                             title="Quitar de recientes"
                             className="p-1 text-slate-400 hover:text-rose-500 rounded-lg transition-colors shrink-0"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}

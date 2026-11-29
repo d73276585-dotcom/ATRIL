@@ -559,12 +559,66 @@ export function clearWorkspaceSingersLocalStorage(
   }
 }
 
+export function removeSingerFromWorkspaceLocalStorage(
+  session: {
+    mode: 'personal' | 'create-group' | 'join-group';
+    spreadsheetId?: string | null;
+    workspaceName?: string | null;
+  },
+  singerName: string,
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
+): void {
+  const targetStorage =
+    storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined);
+  const cleanSinger = singerName.trim().toUpperCase();
+  if (!targetStorage || !cleanSinger) return;
+
+  const baseKey = getGlobalSingerStorageKey(session);
+  const orderKey = `${baseKey}__singers_order`;
+
+  try {
+    const active = targetStorage.getItem(baseKey);
+    if (active && active.trim().toUpperCase() === cleanSinger) {
+      targetStorage.removeItem(baseKey);
+    }
+
+    const rawOrder = targetStorage.getItem(orderKey);
+    if (rawOrder) {
+      const parsed = JSON.parse(rawOrder) as unknown;
+      if (Array.isArray(parsed)) {
+        const filtered = parsed
+          .map((item) => String(item).trim().toUpperCase())
+          .filter((item) => Boolean(item) && item !== cleanSinger);
+        if (filtered.length === 0) {
+          targetStorage.removeItem(orderKey);
+        } else {
+          targetStorage.setItem(orderKey, JSON.stringify(filtered));
+        }
+      }
+    }
+  } catch {
+    // ignore storage access errors
+  }
+}
+
 export function formatGroupHeaderName(rawName?: string | null): string {
-  return (rawName || '')
-    .replace(/^Grupo:\s*/i, '')
-    .replace(/\s*-\s*Atril$/i, '')
-    .replace(/\s*-\s*AcordeCloud$/i, '')
-    .trim();
+  let current = (rawName || '').trim();
+  let prev = '';
+  while (current !== prev) {
+    prev = current;
+    current = current
+      .replace(/^Grupo:\s*/i, '')
+      .replace(
+        /\s*[-–—]\s*(Atril|AcordeCloud|Google Drive|Google Sheets|Hojas de c[aá]lculo de Google)\s*$/i,
+        ''
+      )
+      .trim();
+  }
+  return current;
+}
+
+export function formatGroupDisplayName(rawName?: string | null): string {
+  return formatGroupHeaderName(rawName).toUpperCase();
 }
 
 export function isLocalPendingGroupId(id?: string | null): boolean {

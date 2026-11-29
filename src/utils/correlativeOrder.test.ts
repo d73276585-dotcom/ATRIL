@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildWhatsAppActivationUrl,
   clearSingersFromWorkspaceSnapshot,
+  removeSingerFromWorkspaceSnapshot,
   getNextRepertoireMeta,
   getNextSongCorrelativeMeta,
   mergeCorrelativeSingersOrder,
@@ -154,6 +155,49 @@ test('clearSingersFromWorkspaceSnapshot clears all singer keys and repertoires o
   assert.deepEqual(cleared.repertorios.rep1.colores, { '1': 'bg-blue-500' });
 
   // Original references (e.g. from another cached group) remain untouched
+  assert.deepEqual(originalSongs[0].tonosCantantes, { JUAN: 'D', MARIA: 'F' });
+  assert.equal(originalReps.rep1.cantante, 'JUAN');
+});
+
+test('removeSingerFromWorkspaceSnapshot removes only the specified singer inside the target snapshot', () => {
+  const originalSongs: Song[] = [
+    makeSong('1', 1, { JUAN: 'D', MARIA: 'F' }),
+    makeSong('2', 2, { JUAN: 'A', PEDRO: 'G' }),
+  ];
+  const originalReps: RepertoriosMap = {
+    rep1: {
+      id: 'rep1',
+      nombre: 'ENSAYO 1',
+      cantante: 'JUAN',
+      canciones: ['1', '2'],
+      cantantesCanciones: { '1': 'JUAN', '2': 'PEDRO' },
+      colores: { '1': 'bg-blue-500' },
+    },
+    rep2: {
+      id: 'rep2',
+      nombre: 'ENSAYO 2',
+      cantante: 'MARIA',
+      canciones: ['1'],
+      cantantesCanciones: { '1': 'MARIA' },
+      colores: {},
+    },
+  };
+
+  const updated = removeSingerFromWorkspaceSnapshot({
+    songs: originalSongs,
+    repertorios: originalReps,
+    singerName: 'JUAN',
+  });
+
+  assert.deepEqual(updated.songs[0].tonosCantantes, { MARIA: 'F' });
+  assert.deepEqual(updated.songs[1].tonosCantantes, { PEDRO: 'G' });
+  assert.equal(updated.songs[0].titulo, 'CANCIÓN 1');
+  assert.equal(updated.repertorios.rep1.cantante, '');
+  assert.deepEqual(updated.repertorios.rep1.cantantesCanciones, { '2': 'PEDRO' });
+  assert.equal(updated.repertorios.rep2.cantante, 'MARIA');
+  assert.deepEqual(updated.repertorios.rep2.cantantesCanciones, { '1': 'MARIA' });
+
+  // Original snapshot references (e.g. other tab/group) remain untouched
   assert.deepEqual(originalSongs[0].tonosCantantes, { JUAN: 'D', MARIA: 'F' });
   assert.equal(originalReps.rep1.cantante, 'JUAN');
 });
