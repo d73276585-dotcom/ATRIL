@@ -3,7 +3,7 @@ export const ACTIVATION_SPREADSHEET_URL = `https://docs.google.com/spreadsheets/
 
 // URL del Web App de Google Apps Script vinculado a la hoja de cálculo de licencias
 export const GAS_WEB_APP_URL =
-  'https://script.google.com/macros/s/AKfycbwQjGhUbPZgNeJDxc60Y6R5bBeA3Y2Y68rvyl2dRle0WqbbUooczAtaPUQx44r4akg/exec';
+  'https://script.google.com/macros/s/AKfycbx1MCw82Uk2AJtR0rHsjDOKYRURXW3e4FX5i5T6nx8Lh-hN7b7HTgSxGg0BlC8x_jJ-4g/exec';
 
 export function getLockedAccountMessage(boundEmail: string): string {
   const cleanEmail = boundEmail.trim().toLowerCase();

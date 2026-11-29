@@ -185,7 +185,10 @@ test('derives unique ATR- device codes per (email + deviceId) so second devices 
 });
 
 test('evaluates Google Apps Script DISPONIBLE -> USADO responses and preserves GAS_WEB_APP_URL', () => {
-  assert.ok(GAS_WEB_APP_URL.startsWith('https://script.google.com/macros/s/'));
+  assert.equal(
+    GAS_WEB_APP_URL,
+    'https://script.google.com/macros/s/AKfycbx1MCw82Uk2AJtR0rHsjDOKYRURXW3e4FX5i5T6nx8Lh-hN7b7HTgSxGg0BlC8x_jJ-4g/exec'
+  );
 
   const ok = evaluateAppsScriptActivationResponse({
     authorized: true,
