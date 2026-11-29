@@ -39,6 +39,7 @@ interface AtrilWorkspaceProps {
   onReloadFromCloud: () => void;
   onBackToHub: () => void;
   onOpenShareModal: () => void;
+  onDeleteGroup?: () => void;
   onOpenImportModal?: () => void;
   importButtonLabel?: string;
   onSaveSong: (draft: {
@@ -73,6 +74,7 @@ export function AtrilWorkspace({
   onReloadFromCloud,
   onBackToHub,
   onOpenShareModal,
+  onDeleteGroup,
   onOpenImportModal,
   importButtonLabel,
   onSaveSong,
@@ -466,6 +468,9 @@ export function AtrilWorkspace({
             onOpenImportModal={onOpenImportModal}
             importButtonLabel={importButtonLabel}
             onOpenShareModal={onOpenShareModal}
+            onDeleteGroup={
+              session.mode === 'create-group' && isAdminActive ? onDeleteGroup : undefined
+            }
             onResetNavigation={() => {
               setSearchTerm('');
               setCurrentView('generos');
@@ -641,24 +646,12 @@ export function AtrilWorkspace({
               filteredSongs={filteredSongs}
               repertorios={repertorios}
               globalActiveSinger={globalActiveSinger}
-              availableSingers={availableSingers}
               onOpenGlobalSingerSelect={() =>
                 setSingerSelectModal({
                   isOpen: true,
                   type: 'global',
                   songId: null,
                   currentValue: globalActiveSinger,
-                })
-              }
-              onDeleteSinger={(singerName) =>
-                onDeleteContextSinger(singerName, () => {
-                  const normTarget = singerName.trim().toUpperCase();
-                  if (globalActiveSinger.trim().toUpperCase() === normTarget) {
-                    setGlobalActiveSinger('');
-                  }
-                  setSingersOrder((prev) =>
-                    prev.filter((s) => s.trim().toUpperCase() !== normTarget)
-                  );
                 })
               }
               onOpenRepertorio={(repKey) => {

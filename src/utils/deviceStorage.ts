@@ -14,6 +14,7 @@ const BOUND_ACCOUNT_KEY = 'atril_bound_account_v1';
 const PERSONAL_CACHE_KEY = 'atril_personal_cache_v1';
 const OWNED_GROUPS_CACHE_KEY = 'atril_owned_groups_cache_v1';
 const GROUP_CACHE_PREFIX = 'atril_group_cache_v1_';
+const PENDING_TRASH_GROUPS_KEY = 'atril_pending_trash_groups_v1';
 const MEMBER_NAME_KEY = 'atril_member_name_v1';
 
 const DB_NAME = 'acordecloud_device_db';
@@ -155,6 +156,7 @@ export async function hydrateStorageFromIdb(): Promise<void> {
       (k === PERSONAL_CACHE_KEY ||
         k === OWNED_GROUPS_CACHE_KEY ||
         k === JOINED_GROUPS_KEY ||
+        k === PENDING_TRASH_GROUPS_KEY ||
         k.startsWith(GROUP_CACHE_PREFIX))
     ) {
       legacyKeys.push(k);
@@ -194,6 +196,13 @@ function readCachedJson<T>(key: string): T | null {
 
 function scheduleCoalescedIdbWrite(key: string, serialized: string): void {
   memoryWorkspaceCache.set(key, serialized);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(key, serialized);
+    } catch {
+      // ignore storage quota errors
+    }
+  }
   const prevTimer = pendingIdbTimers.get(key);
   if (prevTimer) {
     clearTimeout(prevTimer);
@@ -466,4 +475,35 @@ export function saveMemberDisplayName(name: string): void {
   } catch {
     // ignore
   }
+}
+
+export function loadPendingTrashGroupIds(): string[] {
+  const parsed = readCachedJson<unknown>(PENDING_TRASH_GROUPS_KEY);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.map((id) => String(id).trim()).filter(Boolean);
+}
+
+export function addPendingTrashGroupId(spreadsheetId: string): void {
+  const cleanId = spreadsheetId.trim();
+  if (!cleanId) return;
+  const current = loadPendingTrashGroupIds();
+  if (current.includes(cleanId)) return;
+  scheduleCoalescedIdbWrite(PENDING_TRASH_GROUPS_KEY, JSON.stringify([...current, cleanId]));
+}
+
+export function removePendingTrashGroupId(spreadsheetId: string): void {
+  const cleanId = spreadsheetId.trim();
+  const next = loadPendingTrashGroupIds().filter((id) => id !== cleanId);
+  scheduleCoalescedIdbWrite(PENDING_TRASH_GROUPS_KEY, JSON.stringify(next));
+}
+
+export function hasPendingCloudSync(): boolean {
+  if (loadPersonalCache()?.pendingSync) return true;
+  if (loadPendingTrashGroupIds().length > 0) return true;
+  const owned = loadOwnedGroupsCache();
+  for (const g of owned) {
+    if (g.id.startsWith('grp_') || g.id.startsWith('demo-group')) return true;
+    if (loadGroupCache(g.id)?.pendingSync) return true;
+  }
+  return false;
 }

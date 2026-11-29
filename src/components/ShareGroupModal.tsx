@@ -10,6 +10,7 @@ import {
   ShieldBan,
   ShieldCheck,
   Smartphone,
+  Trash2,
   UserCheck,
   UserX,
   Users,
@@ -32,6 +33,7 @@ interface ShareGroupModalProps {
   onEnablePublicSharing: () => Promise<void>;
   onBlockDevice: (device: GroupDeviceEntry) => void;
   onUnblockDevice: (device: GroupDeviceEntry) => Promise<void>;
+  onDeleteGroup?: () => void;
   onClose: () => void;
 }
 
@@ -62,6 +64,7 @@ export function ShareGroupModal({
   onEnablePublicSharing,
   onBlockDevice,
   onUnblockDevice,
+  onDeleteGroup,
   onClose,
 }: ShareGroupModalProps) {
   const [copiedType, setCopiedType] = useState<'invite' | 'sheet' | null>(null);
@@ -328,6 +331,27 @@ export function ShareGroupModal({
             </div>
           )}
         </div>
+
+        {onDeleteGroup && (
+          <div className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400">
+                Eliminar grupo
+              </h3>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                Elimina este grupo de tus grupos creados y envíalo a la papelera de Google Drive.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onDeleteGroup}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 px-3.5 py-2 text-xs font-bold text-white transition-colors shadow shrink-0 cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Eliminar grupo</span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

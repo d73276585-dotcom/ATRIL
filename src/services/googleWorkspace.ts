@@ -145,6 +145,36 @@ export async function createGroupSpreadsheet(
   });
 }
 
+export async function trashDriveSpreadsheet(
+  accessToken: string,
+  spreadsheetId: string
+): Promise<void> {
+  const res = await googleFetch(
+    `${DRIVE_FILES_API}/${encodeURIComponent(spreadsheetId)}`,
+    accessToken,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ trashed: true }),
+    }
+  );
+  if (res.status === 404) {
+    return;
+  }
+  if (!res.ok) {
+    if (res.status === 401) {
+      throw new GoogleWorkspaceError(
+        'La sesión de Google Drive expiró. Reconecta tu cuenta para eliminar el grupo.',
+        401
+      );
+    }
+    const errText = await res.text();
+    throw new GoogleWorkspaceError(
+      `No se pudo eliminar el grupo en Google Drive: ${errText}`,
+      res.status
+    );
+  }
+}
+
 export interface DrivePermissionEntry {
   id: string;
   type: 'user' | 'group' | 'domain' | 'anyone' | string;

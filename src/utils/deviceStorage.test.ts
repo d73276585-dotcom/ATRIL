@@ -1,0 +1,87 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  addPendingTrashGroupId,
+  hasPendingCloudSync,
+  loadPendingTrashGroupIds,
+  removeGroupCache,
+  removePendingTrashGroupId,
+  saveGroupCache,
+  saveOwnedGroupsCache,
+  savePersonalCache,
+} from './deviceStorage';
+import type { AtrilRepertoireSnapshot } from '../types/repertoire';
+
+const emptySnap: AtrilRepertoireSnapshot = {
+  songs: [],
+  repertorios: {},
+  ritmosOrder: [],
+};
+
+test('tracks pending offline sync across personal cache, owned groups, and queued group deletions', () => {
+  savePersonalCache({
+    title: 'Mi Repertorio',
+    spreadsheetId: null,
+    spreadsheetUrl: null,
+    snapshot: emptySnap,
+    updatedAt: '2026-11-29T08:00:00.000Z',
+    pendingSync: false,
+  });
+  saveOwnedGroupsCache([]);
+  assert.equal(hasPendingCloudSync(), false);
+
+  // Queuing offline personal edit marks pending sync true
+  savePersonalCache({
+    title: 'Mi Repertorio',
+    spreadsheetId: null,
+    spreadsheetUrl: null,
+    snapshot: emptySnap,
+    updatedAt: '2026-11-29T08:01:00.000Z',
+    pendingSync: true,
+  });
+  assert.equal(hasPendingCloudSync(), true);
+
+  // Clearing personal pending sync restores false
+  savePersonalCache({
+    title: 'Mi Repertorio',
+    spreadsheetId: 'sheet-personal-1',
+    spreadsheetUrl: null,
+    snapshot: emptySnap,
+    updatedAt: '2026-11-29T08:02:00.000Z',
+    pendingSync: false,
+  });
+  assert.equal(hasPendingCloudSync(), false);
+
+  // Offline-created group (grp_...) or Drive-backed group with pendingSync=true triggers pending sync
+  saveOwnedGroupsCache([{ id: 'sheet-group-1', name: 'Grupo: BANDA' }]);
+  saveGroupCache('sheet-group-1', {
+    title: 'BANDA',
+    spreadsheetId: 'sheet-group-1',
+    spreadsheetUrl: null,
+    snapshot: emptySnap,
+    updatedAt: '2026-11-29T08:03:00.000Z',
+    pendingSync: true,
+  });
+  assert.equal(hasPendingCloudSync(), true);
+
+  saveGroupCache('sheet-group-1', {
+    title: 'BANDA',
+    spreadsheetId: 'sheet-group-1',
+    spreadsheetUrl: null,
+    snapshot: emptySnap,
+    updatedAt: '2026-11-29T08:04:00.000Z',
+    pendingSync: false,
+  });
+  assert.equal(hasPendingCloudSync(), false);
+
+  // Queuing offline Drive group deletion tracks trash ID until flushed
+  addPendingTrashGroupId('sheet-group-1');
+  assert.deepEqual(loadPendingTrashGroupIds(), ['sheet-group-1']);
+  assert.equal(hasPendingCloudSync(), true);
+
+  removePendingTrashGroupId('sheet-group-1');
+  assert.deepEqual(loadPendingTrashGroupIds(), []);
+  removeGroupCache('sheet-group-1');
+  saveOwnedGroupsCache([]);
+  assert.equal(hasPendingCloudSync(), false);
+});

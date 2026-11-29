@@ -11,6 +11,7 @@ import {
   Search,
   Share2,
   Sun,
+  Trash2,
   User,
   Users,
 } from 'lucide-react';
@@ -39,6 +40,7 @@ interface AtrilHeaderProps {
   onOpenImportModal?: () => void;
   importButtonLabel?: string;
   onOpenShareModal: () => void;
+  onDeleteGroup?: () => void;
   onResetNavigation: () => void;
   onBackToHub: () => void;
 }
@@ -64,6 +66,7 @@ export function AtrilHeader({
   onOpenImportModal,
   importButtonLabel = 'De Mi Repertorio',
   onOpenShareModal,
+  onDeleteGroup,
   onResetNavigation,
   onBackToHub,
 }: AtrilHeaderProps) {
@@ -317,6 +320,19 @@ export function AtrilHeader({
               <FolderInput className="h-3 w-3 sm:h-3.5 sm:w-3.5 shrink-0" />
               <span className="sm:hidden">{compactImportLabel}</span>
               <span className="hidden sm:inline">{importButtonLabel}</span>
+            </button>
+          )}
+
+          {showShareButton && onDeleteGroup && (
+            <button
+              type="button"
+              onClick={onDeleteGroup}
+              aria-label="Eliminar grupo"
+              title="Eliminar este grupo"
+              className="bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-300 font-bold text-[10.5px] sm:text-xs px-1.5 sm:px-2.5 h-[28px] sm:h-[32px] rounded-xl transition shadow-sm flex items-center justify-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Trash2 className="h-3 w-3 sm:h-3.5 sm:w-3.5 shrink-0" />
+              <span className="hidden sm:inline">Eliminar grupo</span>
             </button>
           )}
         </div>

@@ -25,23 +25,28 @@ import {
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
   saveSpreadsheetSnapshot,
+  trashDriveSpreadsheet,
   type DriveSheetSummary,
 } from './services/googleWorkspace';
 import {
+  addPendingTrashGroupId,
   clearActivationRecord,
   getBoundGoogleAccount,
   getOrCreateDeviceIdentity,
+  hasPendingCloudSync,
   hydrateStorageFromIdb,
   loadBoundGoogleAccount,
   loadGroupCache,
   loadJoinedGroups,
   loadMemberDisplayName,
   loadOwnedGroupsCache,
+  loadPendingTrashGroupIds,
   loadPersonalCache,
   loadSavedActivation,
   loadSavedActivationAsync,
   removeGroupCache,
   removeJoinedGroup,
+  removePendingTrashGroupId,
   saveActivationRecord,
   saveBoundGoogleAccount,
   saveGroupCache,
@@ -53,6 +58,7 @@ import {
 } from './utils/deviceStorage';
 import {
   checkGroupMemberAccess,
+  clearWorkspaceSingersLocalStorage,
   deriveDeviceCode,
   extractSpreadsheetId,
   formatGroupDisplayName,
@@ -167,6 +173,14 @@ export default function App() {
   const lastFirestoreBaselineRef = useRef<Record<string, AtrilRepertoireSnapshot>>({});
   const activeWorkspaceKeyRef = useRef<string>('');
   const demoSnapshotsRef = useRef<Record<string, AtrilRepertoireSnapshot>>({});
+  const accessTokenRef = useRef<string | null>(null);
+  const sessionRef = useRef<WorkspaceSession | null>(null);
+  const deviceIdRef = useRef<string>('');
+  const isAutoSyncRunningRef = useRef(false);
+
+  accessTokenRef.current = accessToken;
+  sessionRef.current = session;
+  deviceIdRef.current = deviceId;
 
   // Modals
   const [shareModalOpen, setShareModalOpen] = useState(false);
@@ -686,6 +700,22 @@ export default function App() {
 
   const migratePendingLocalWorkspacesToDrive = useCallback(
     async (token: string, liveAuthUser: User | null, activeDeviceId: string) => {
+      // 0) Flush any offline-queued Drive group deletions first
+      const pendingTrashIds = loadPendingTrashGroupIds();
+      const remainingTrashIds = new Set<string>();
+      for (const trashId of pendingTrashIds) {
+        if (isLocalPendingGroupId(trashId)) {
+          removePendingTrashGroupId(trashId);
+          continue;
+        }
+        try {
+          await trashDriveSpreadsheet(token, trashId);
+          removePendingTrashGroupId(trashId);
+        } catch {
+          remainingTrashIds.add(trashId);
+        }
+      }
+
       // 1) Personal workspace: create/find Drive file if missing, reconcile two-way
       const personalCached = loadPersonalCache();
       if (personalCached) {
@@ -758,7 +788,7 @@ export default function App() {
       }
 
       // 2) Owned groups: promote any local-pending grp_... groups to dedicated Drive files
-      const currentOwned = loadOwnedGroupsCache();
+      const currentOwned = loadOwnedGroupsCache().filter((g) => !remainingTrashIds.has(g.id));
       const pendingLocalGroups = currentOwned.filter((g) => isLocalPendingGroupId(g.id));
       const migratedMap = new Map<string, DriveSheetSummary>();
 
@@ -821,7 +851,9 @@ export default function App() {
         }
       }
 
-      const driveGroups = await listUserGroupSpreadsheets(token);
+      const driveGroups = (await listUserGroupSpreadsheets(token)).filter(
+        (g) => !remainingTrashIds.has(g.id)
+      );
       const groupMap = new Map<string, DriveSheetSummary>();
       for (const g of currentOwned) {
         if (isLocalPendingGroupId(g.id) && !migratedMap.has(g.id)) {
@@ -1812,14 +1844,10 @@ export default function App() {
     if (!targetSession || targetSession.isDemo) return;
     const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
     const authUser = getCurrentAuthUser();
+    const liveToken = accessTokenRef.current || accessToken;
     const canSyncPersonalFirestore =
       targetSession.mode === 'personal' && Boolean(authUser?.emailVerified) && !isOfflineNow;
-    const canSyncDrive =
-      Boolean(
-        accessToken &&
-          targetSession.spreadsheetId &&
-          !isLocalPendingGroupId(targetSession.spreadsheetId)
-      ) && !isOfflineNow;
+    const canSyncDrive = Boolean(liveToken) && !isOfflineNow;
 
     persistSnapshotToCache(targetSession, nextSnapshot, !canSyncPersonalFirestore && !canSyncDrive);
 
@@ -1827,7 +1855,7 @@ export default function App() {
       const key = `personal:${authUser.uid}`;
       await syncPersonalSnapshotIncremental({
         uid: authUser.uid,
-        deviceId: deviceId || 'DEV-LOCAL',
+        deviceId: deviceIdRef.current || deviceId || 'DEV-LOCAL',
         title: targetSession.workspaceName || 'Mi Repertorio',
         spreadsheetId: targetSession.spreadsheetId,
         spreadsheetUrl: targetSession.spreadsheetUrl,
@@ -1837,17 +1865,126 @@ export default function App() {
       lastFirestoreBaselineRef.current[key] = nextSnapshot;
     }
 
-    if (canSyncDrive && accessToken && targetSession.spreadsheetId) {
-      await saveSpreadsheetSnapshot(
-        accessToken,
-        targetSession.spreadsheetId,
-        nextSnapshot,
-        deletedSongBackup
-      );
+    let resolvedSession = targetSession;
+    let syncedToDrive = false;
+
+    if (canSyncDrive && liveToken) {
+      if (targetSession.mode === 'personal') {
+        let sheetId = targetSession.spreadsheetId;
+        let sheetUrl = targetSession.spreadsheetUrl;
+        let snapshotToSave = nextSnapshot;
+
+        if (!sheetId) {
+          const { sheet, createdNew } = await findOrCreatePersonalSpreadsheet(liveToken);
+          sheetId = sheet.id;
+          sheetUrl =
+            sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+          if (!createdNew) {
+            const loaded = await loadSpreadsheetSnapshot(liveToken, sheetId);
+            const personalCached = loadPersonalCache();
+            snapshotToSave = reconcileAtrilSnapshots({
+              base: personalCached?.syncedSnapshot,
+              local: nextSnapshot,
+              cloud: loaded.snapshot,
+              hasLocalPendingChanges: true,
+            }).merged;
+          }
+          resolvedSession = {
+            ...targetSession,
+            spreadsheetId: sheetId,
+            spreadsheetUrl: sheetUrl,
+          };
+          if (activeWorkspaceKeyRef.current === 'personal:main') {
+            setSession((prev) =>
+              prev && prev.mode === 'personal'
+                ? { ...prev, spreadsheetId: sheetId, spreadsheetUrl: sheetUrl }
+                : prev
+            );
+          }
+        }
+
+        await saveSpreadsheetSnapshot(liveToken, sheetId, snapshotToSave, deletedSongBackup);
+        persistSnapshotToCache(resolvedSession, snapshotToSave, false, snapshotToSave);
+        syncedToDrive = true;
+      } else if (targetSession.mode === 'create-group') {
+        const currentId = targetSession.spreadsheetId;
+        if (!currentId || isLocalPendingGroupId(currentId)) {
+          const cleanName = cleanGroupTitle(targetSession.workspaceName) || 'MI BANDA';
+          const sheet = await createGroupSpreadsheet(liveToken, cleanName);
+          let linkReady = false;
+          try {
+            await enableGroupLinkSharing(liveToken, sheet.id);
+            linkReady = true;
+          } catch {
+            linkReady = false;
+          }
+          await saveSpreadsheetSnapshot(liveToken, sheet.id, nextSnapshot, deletedSongBackup);
+          const sheetUrl =
+            sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+          if (currentId) {
+            removeGroupCache(currentId);
+            try {
+              const oldKey = getGlobalSingerStorageKey({
+                mode: 'create-group',
+                spreadsheetId: currentId,
+              });
+              const newKey = getGlobalSingerStorageKey({
+                mode: 'create-group',
+                spreadsheetId: sheet.id,
+              });
+              const prevSinger = localStorage.getItem(oldKey);
+              const prevOrder = localStorage.getItem(`${oldKey}__singers_order`);
+              if (prevSinger) localStorage.setItem(newKey, prevSinger);
+              if (prevOrder) localStorage.setItem(`${newKey}__singers_order`, prevOrder);
+              localStorage.removeItem(oldKey);
+              localStorage.removeItem(`${oldKey}__singers_order`);
+            } catch {
+              // ignore
+            }
+          }
+          const updatedOwned = [
+            sheet,
+            ...loadOwnedGroupsCache().filter((g) => g.id !== currentId && g.id !== sheet.id),
+          ];
+          setExistingGroups(updatedOwned);
+          saveOwnedGroupsCache(updatedOwned);
+
+          resolvedSession = {
+            ...targetSession,
+            spreadsheetId: sheet.id,
+            spreadsheetUrl: sheetUrl,
+            shareInviteUrl: buildGroupInviteUrl(sheet.id),
+            isPublicReadOnly: linkReady,
+          };
+          if (
+            activeWorkspaceKeyRef.current === `create-group:${currentId || ''}` ||
+            activeWorkspaceKeyRef.current === `create-group:${sheet.id}`
+          ) {
+            activeWorkspaceKeyRef.current = `create-group:${sheet.id}`;
+            setSession((prev) =>
+              prev && prev.mode === 'create-group' && prev.spreadsheetId === currentId
+                ? {
+                    ...prev,
+                    spreadsheetId: sheet.id,
+                    spreadsheetUrl: sheetUrl,
+                    shareInviteUrl: buildGroupInviteUrl(sheet.id),
+                    isPublicReadOnly: linkReady,
+                  }
+                : prev
+            );
+          }
+          persistSnapshotToCache(resolvedSession, nextSnapshot, false, nextSnapshot);
+          syncedToDrive = true;
+        } else {
+          await saveSpreadsheetSnapshot(liveToken, currentId, nextSnapshot, deletedSongBackup);
+          persistSnapshotToCache(resolvedSession, nextSnapshot, false, nextSnapshot);
+          syncedToDrive = true;
+        }
+      }
     }
 
-    if (canSyncPersonalFirestore || canSyncDrive) {
-      persistSnapshotToCache(targetSession, nextSnapshot, false);
+    if (!syncedToDrive && canSyncPersonalFirestore) {
+      persistSnapshotToCache(resolvedSession, nextSnapshot, !canSyncDrive);
     }
   };
 
@@ -1855,7 +1992,7 @@ export default function App() {
     nextSnapshot: AtrilRepertoireSnapshot,
     deletedSongBackup?: Song
   ) => {
-    await syncSnapshotToCloud(session, nextSnapshot, deletedSongBackup);
+    await syncSnapshotToCloud(sessionRef.current || session, nextSnapshot, deletedSongBackup);
   };
 
   const flushCoalescedCloudSync = () => {
@@ -1876,10 +2013,8 @@ export default function App() {
         persistSnapshotToCache(sessionCopy, nextSnapshot, true);
         if (err instanceof GoogleWorkspaceError && err.status === 401) {
           setAccessToken(null);
+          setHubError(err.message);
         }
-        setHubError(
-          err instanceof Error ? err.message : 'Error guardando cambios en la nube.'
-        );
       })
       .finally(() => {
         pendingSyncCountRef.current = Math.max(0, pendingSyncCountRef.current - 1);
@@ -1896,23 +2031,26 @@ export default function App() {
     nextSnapshot: AtrilRepertoireSnapshot,
     deletedSongBackup?: Song
   ) => {
+    const activeSession = sessionRef.current || session;
+    if (!activeSession) return;
     const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
     const authUser = getCurrentAuthUser();
-    const canSyncDrive = Boolean(
-      accessToken && session?.spreadsheetId && !isLocalPendingGroupId(session.spreadsheetId)
-    );
+    const liveToken = accessTokenRef.current || accessToken;
     const hasCloudRoute =
-      session?.mode === 'personal'
-        ? Boolean(authUser?.emailVerified) || Boolean(accessToken)
-        : canSyncDrive;
-    persistSnapshotToCache(session, nextSnapshot, isOfflineNow || !hasCloudRoute);
+      activeSession.mode === 'personal'
+        ? Boolean(authUser?.emailVerified) || Boolean(liveToken)
+        : activeSession.mode === 'create-group'
+          ? Boolean(liveToken)
+          : false;
 
-    if (!session || session.isDemo || isOfflineNow || !hasCloudRoute) {
+    persistSnapshotToCache(activeSession, nextSnapshot, isOfflineNow || !hasCloudRoute);
+
+    if (activeSession.isDemo || isOfflineNow || !hasCloudRoute) {
       return;
     }
 
     latestPendingSnapshotRef.current = {
-      session,
+      session: activeSession,
       snapshot: nextSnapshot,
       deletedSongBackup,
     };
@@ -1925,6 +2063,88 @@ export default function App() {
       flushCoalescedCloudSync();
     }, 350);
   };
+
+  const runAutoBackgroundSync = useCallback(async () => {
+    if (isAutoSyncRunningRef.current) return;
+    const tok = accessTokenRef.current;
+    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (!tok || isOfflineNow) return;
+
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+      flushCoalescedCloudSync();
+    }
+
+    await syncQueueRef.current.catch(() => {});
+    if (!hasPendingCloudSync()) return;
+
+    isAutoSyncRunningRef.current = true;
+    setIsSyncing(true);
+    try {
+      const liveAuthUser = getCurrentAuthUser();
+      const { migratedMap } = await migratePendingLocalWorkspacesToDrive(
+        tok,
+        liveAuthUser,
+        deviceIdRef.current || 'DEV-LOCAL'
+      );
+
+      const currentSess = sessionRef.current;
+      if (currentSess && !currentSess.isDemo) {
+        if (currentSess.mode === 'personal') {
+          const personalCached = loadPersonalCache();
+          if (personalCached && activeWorkspaceKeyRef.current === 'personal:main') {
+            applySnapshot(personalCached.snapshot);
+            setSession((prev) =>
+              prev && prev.mode === 'personal'
+                ? {
+                    ...prev,
+                    spreadsheetId: personalCached.spreadsheetId ?? prev.spreadsheetId,
+                    spreadsheetUrl: personalCached.spreadsheetUrl ?? prev.spreadsheetUrl,
+                  }
+                : prev
+            );
+          }
+        } else if (currentSess.mode === 'create-group' && currentSess.spreadsheetId) {
+          const promotedSheet = migratedMap.get(currentSess.spreadsheetId);
+          const resolvedId = promotedSheet?.id ?? currentSess.spreadsheetId;
+          const refreshedGroup = loadGroupCache(resolvedId);
+          if (refreshedGroup) {
+            if (promotedSheet) {
+              activeWorkspaceKeyRef.current = `create-group:${resolvedId}`;
+            }
+            applySnapshot(refreshedGroup.snapshot);
+            setSession((prev) =>
+              prev && prev.mode === 'create-group'
+                ? {
+                    ...prev,
+                    spreadsheetId: resolvedId,
+                    spreadsheetUrl: refreshedGroup.spreadsheetUrl ?? prev.spreadsheetUrl,
+                    shareInviteUrl: isLocalPendingGroupId(resolvedId)
+                      ? null
+                      : buildGroupInviteUrl(resolvedId),
+                    isPublicReadOnly: Boolean(refreshedGroup.isPublicReadOnly),
+                  }
+                : prev
+            );
+          }
+        }
+      }
+    } catch {
+      // Retain pending local cache cleanly for next online sync
+    } finally {
+      isAutoSyncRunningRef.current = false;
+      if (pendingSyncCountRef.current === 0) {
+        setIsSyncing(false);
+      }
+    }
+  }, [migratePendingLocalWorkspacesToDrive]);
+
+  useEffect(() => {
+    if (!isOnline || !accessToken) return;
+    if (stage !== 'hub' && stage !== 'workspace') return;
+    void runAutoBackgroundSync();
+  }, [isOnline, accessToken, stage, runAutoBackgroundSync]);
 
   const handleReloadFromCloud = async () => {
     if (!session || session.isDemo) return;
@@ -2112,24 +2332,16 @@ export default function App() {
           : `¿Estás seguro que deseas eliminar "${song.titulo}"?`,
       confirmLabel: 'Sí, Eliminar',
       tone: 'danger',
-      onConfirm: async () => {
-        setIsConfirmBusy(true);
-        try {
-          setSongs(nextSongs);
-          const nextSnap: AtrilRepertoireSnapshot = {
-            songs: nextSongs,
-            repertorios,
-            ritmosOrder,
-            groupAccess,
-          };
-          persistSnapshotToCache(session, nextSnap, !accessToken || !navigator.onLine);
-          if (accessToken && session.spreadsheetId && !session.isDemo) {
-            await syncSnapshotToDrive(nextSnap, song);
-          }
-          setConfirmDialog((d) => ({ ...d, isOpen: false }));
-        } finally {
-          setIsConfirmBusy(false);
-        }
+      onConfirm: () => {
+        setSongs(nextSongs);
+        const nextSnap: AtrilRepertoireSnapshot = {
+          songs: nextSongs,
+          repertorios,
+          ritmosOrder,
+          groupAccess,
+        };
+        queueBackgroundSync(nextSnap, song);
+        setConfirmDialog((d) => ({ ...d, isOpen: false }));
       },
     });
   };
@@ -2444,6 +2656,102 @@ export default function App() {
     });
   };
 
+  const handleDeleteCurrentGroup = () => {
+    const activeSession = sessionRef.current || session;
+    if (!activeSession || activeSession.mode !== 'create-group' || !activeSession.isAdmin) {
+      return;
+    }
+    const targetId = activeSession.spreadsheetId;
+    if (!targetId) return;
+    const cleanName = cleanGroupTitle(activeSession.workspaceName) || 'GRUPO';
+    const isDriveGroup = !activeSession.isDemo && !isLocalPendingGroupId(targetId);
+
+    setConfirmDialog({
+      isOpen: true,
+      title: `Eliminar grupo "${cleanName}"`,
+      message: isDriveGroup
+        ? `¿Estás seguro que deseas eliminar el grupo "${cleanName}"? Se moverá a la papelera de Google Drive y dejará de aparecer en Tus grupos creados.`
+        : `¿Estás seguro que deseas eliminar el grupo "${cleanName}"? Se borrará de este dispositivo y de Tus grupos creados.`,
+      confirmLabel: 'Sí, Eliminar grupo',
+      tone: 'danger',
+      onConfirm: async () => {
+        setIsConfirmBusy(true);
+        try {
+          if (debounceTimerRef.current) {
+            clearTimeout(debounceTimerRef.current);
+            debounceTimerRef.current = null;
+          }
+          if (latestPendingSnapshotRef.current?.session.spreadsheetId === targetId) {
+            latestPendingSnapshotRef.current = null;
+          }
+
+          if (activeSession.isDemo && !accessTokenRef.current) {
+            delete demoSnapshotsRef.current[`group:${targetId}`];
+            setExistingGroups((prev) => prev.filter((g) => g.id !== targetId));
+          } else {
+            const liveToken = accessTokenRef.current || accessToken;
+            const isOfflineNow =
+              typeof navigator !== 'undefined' && navigator.onLine === false;
+
+            if (isDriveGroup) {
+              if (liveToken && !isOfflineNow) {
+                try {
+                  await trashDriveSpreadsheet(liveToken, targetId);
+                  removePendingTrashGroupId(targetId);
+                } catch (err) {
+                  if (err instanceof GoogleWorkspaceError && err.status === 401) {
+                    setAccessToken(null);
+                  }
+                  addPendingTrashGroupId(targetId);
+                }
+              } else {
+                addPendingTrashGroupId(targetId);
+              }
+            }
+
+            const nextOwned = loadOwnedGroupsCache().filter((g) => g.id !== targetId);
+            setExistingGroups(nextOwned);
+            saveOwnedGroupsCache(nextOwned);
+            removeGroupCache(targetId);
+            setJoinedGroups(removeJoinedGroup(targetId));
+            clearWorkspaceSingersLocalStorage({
+              mode: 'create-group',
+              spreadsheetId: targetId,
+            });
+          }
+
+          activeWorkspaceKeyRef.current = '';
+          setShareModalOpen(false);
+          setSession(null);
+          setStage('hub');
+          setConfirmDialog((d) => ({ ...d, isOpen: false }));
+        } finally {
+          setIsConfirmBusy(false);
+        }
+      },
+    });
+  };
+
+  const handleRequestRemoveJoinedGroup = (spreadsheetId: string) => {
+    const target = joinedGroups.find((g) => g.spreadsheetId === spreadsheetId);
+    const cleanName = cleanGroupTitle(target?.name || '') || 'GRUPO';
+    setConfirmDialog({
+      isOpen: true,
+      title: `Eliminar grupo "${cleanName}"`,
+      message: `¿Estás seguro que deseas eliminar "${cleanName}" de tus grupos guardados? Podrás volver a unirte si tienes el enlace.`,
+      confirmLabel: 'Sí, Eliminar',
+      tone: 'danger',
+      onConfirm: () => {
+        setJoinedGroups(removeJoinedGroup(spreadsheetId));
+        const stillOwned = existingGroups.some((g) => g.id === spreadsheetId);
+        if (!stillOwned) {
+          removeGroupCache(spreadsheetId);
+        }
+        setConfirmDialog((d) => ({ ...d, isOpen: false }));
+      },
+    });
+  };
+
   if (stage === 'loading') {
     return (
       <div className="min-h-screen bg-slate-100 dark:bg-slate-950 flex items-center justify-center text-sm text-slate-600 dark:text-slate-400">
@@ -2493,7 +2801,7 @@ export default function App() {
           userName={googleUser?.displayName ?? boundAccount?.displayName ?? null}
           isOnline={isOnline}
           hasLiveToken={Boolean(accessToken)}
-          hasPendingSync={Boolean(loadPersonalCache()?.pendingSync)}
+          hasPendingSync={hasPendingCloudSync()}
           defaultMemberName={loadMemberDisplayName()}
           isDark={isDark}
           onToggleTheme={() => setIsDark((d) => !d)}
@@ -2516,7 +2824,7 @@ export default function App() {
             void handleJoinGroup(link, memberName);
           }}
           onRemoveJoinedGroup={(sheetId) => {
-            setJoinedGroups(removeJoinedGroup(sheetId));
+            handleRequestRemoveJoinedGroup(sheetId);
           }}
           onOpenLicenseInfo={() => setLicenseModalOpen(true)}
           onConnectGoogle={() => {
@@ -2542,10 +2850,20 @@ export default function App() {
             void handleReloadFromCloud();
           }}
           onBackToHub={() => {
+            if (debounceTimerRef.current) {
+              clearTimeout(debounceTimerRef.current);
+              debounceTimerRef.current = null;
+              flushCoalescedCloudSync();
+            }
             activeWorkspaceKeyRef.current = '';
             setStage('hub');
           }}
           onOpenShareModal={() => setShareModalOpen(true)}
+          onDeleteGroup={
+            session.mode === 'create-group' && session.isAdmin
+              ? handleDeleteCurrentGroup
+              : undefined
+          }
           onOpenImportModal={
             session.isAdmin &&
             (session.mode === 'create-group' ||
@@ -2580,6 +2898,11 @@ export default function App() {
         onEnablePublicSharing={handleEnablePublicSharing}
         onBlockDevice={handleBlockGroupDevice}
         onUnblockDevice={handleUnblockGroupDevice}
+        onDeleteGroup={
+          session?.mode === 'create-group' && session?.isAdmin
+            ? handleDeleteCurrentGroup
+            : undefined
+        }
         onClose={() => setShareModalOpen(false)}
       />
 
