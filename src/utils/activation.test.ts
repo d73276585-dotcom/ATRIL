@@ -9,13 +9,20 @@ import {
   checkGroupMemberAccess,
   formatShortPersonName,
   getGlobalSingerStorageKey,
+  clearWorkspaceSingersLocalStorage,
+  formatGroupHeaderName,
+  isLocalPendingGroupId,
   deriveDeviceCode,
   verifyDeviceCodeForAccountAndDevice,
   evaluateAppsScriptActivationResponse,
   getLockedAccountMessage,
   GAS_WEB_APP_URL,
 } from './activation';
-import { isPopupFallbackError, WORKSPACE_SCOPES } from '../services/firebaseAuth';
+import {
+  isPopupFallbackError,
+  shouldUseRedirectFallback,
+  WORKSPACE_SCOPES,
+} from '../services/firebaseAuth';
 
 test('device activation code binds strictly to originating device', () => {
   const deviceA = 'DEV-99887766-AAAA';
@@ -230,5 +237,44 @@ test('configures GoogleAuthProvider strictly with drive.file and detects COOP/po
     true
   );
   assert.equal(isPopupFallbackError({ code: 'auth/network-request-failed' }), false);
+
+  assert.equal(shouldUseRedirectFallback({ code: 'auth/popup-closed-by-user' }), false);
+  assert.equal(shouldUseRedirectFallback({ code: 'auth/cancelled-popup-request' }), false);
+  assert.equal(shouldUseRedirectFallback({ code: 'auth/popup-blocked' }), true);
 });
+
+test('clearWorkspaceSingersLocalStorage isolates singer cleanup strictly to the active workspace', () => {
+  const store = new Map<string, string>([
+    ['atril_global_singer_personal', 'JUAN'],
+    ['atril_global_singer_personal__singers_order', '["JUAN","MARIA"]'],
+    ['atril_global_singer_create-group_grp-A', 'PEDRO'],
+    ['atril_global_singer_create-group_grp-A__singers_order', '["PEDRO"]'],
+    ['atril_global_singer_create-group_grp-B', 'LUCIA'],
+    ['atril_global_singer_create-group_grp-B__singers_order', '["LUCIA"]'],
+  ]);
+  const mockStorage: Pick<Storage, 'removeItem'> = {
+    removeItem(key: string) {
+      store.delete(key);
+    },
+  };
+
+  clearWorkspaceSingersLocalStorage(
+    { mode: 'create-group', spreadsheetId: 'grp-A' },
+    mockStorage
+  );
+
+  assert.equal(store.has('atril_global_singer_create-group_grp-A'), false);
+  assert.equal(store.has('atril_global_singer_create-group_grp-A__singers_order'), false);
+  assert.equal(store.get('atril_global_singer_personal'), 'JUAN');
+  assert.equal(store.get('atril_global_singer_create-group_grp-B'), 'LUCIA');
+});
+
+test('formatGroupHeaderName and isLocalPendingGroupId normalize group labels and IDs cleanly', () => {
+  assert.equal(formatGroupHeaderName('Grupo: Banda Norte - Atril'), 'Banda Norte');
+  assert.equal(formatGroupHeaderName('Grupo: Mariachi Sol - AcordeCloud'), 'Mariachi Sol');
+  assert.equal(isLocalPendingGroupId('grp_1732800000_ab12'), true);
+  assert.equal(isLocalPendingGroupId('demo-group-sheet-123'), true);
+  assert.equal(isLocalPendingGroupId('1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE'), false);
+});
+
 

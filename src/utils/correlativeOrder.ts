@@ -162,3 +162,27 @@ export function orderSongSingerKeys(
     return 0;
   });
 }
+
+export function clearSingersFromWorkspaceSnapshot(params: {
+  songs: Song[];
+  repertorios: RepertoriosMap;
+}): { songs: Song[]; repertorios: RepertoriosMap } {
+  const nextSongs = params.songs.map((s) => ({
+    ...s,
+    tonosCantantes: {},
+  }));
+
+  const nextRepertorios: RepertoriosMap = {};
+  for (const [repId, rep] of Object.entries(params.repertorios)) {
+    nextRepertorios[repId] = {
+      ...rep,
+      cantante: '',
+      cantantesCanciones: {},
+    };
+  }
+
+  return {
+    songs: nextSongs,
+    repertorios: nextRepertorios,
+  };
+}

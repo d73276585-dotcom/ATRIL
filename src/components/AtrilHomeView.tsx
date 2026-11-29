@@ -9,6 +9,7 @@ import {
   ListChecks,
   Mic,
   Plus,
+  Trash2,
 } from 'lucide-react';
 import type { AtrilView, RepertoriosMap, Song } from '../types/repertoire';
 import { getDisplayKeyAndModalityText } from '../utils/chords';
@@ -22,7 +23,9 @@ interface AtrilHomeViewProps {
   filteredSongs: Song[];
   repertorios: RepertoriosMap;
   globalActiveSinger: string;
+  availableSingersCount: number;
   onOpenGlobalSingerSelect: () => void;
+  onClearContextSingers: () => void;
   onOpenRepertorio: (repKey: string) => void;
   onAddRepertorio: () => void;
   generosList: string[];
@@ -53,7 +56,9 @@ export function AtrilHomeView({
   filteredSongs,
   repertorios,
   globalActiveSinger,
+  availableSingersCount,
   onOpenGlobalSingerSelect,
+  onClearContextSingers,
   onOpenRepertorio,
   onAddRepertorio,
   generosList,
@@ -386,10 +391,23 @@ export function AtrilHomeView({
     <div className="h-full flex flex-col space-y-4 overflow-y-auto pb-10 pr-1">
       {/* MODO ENSAYO */}
       <section className="space-y-2 flex-shrink-0">
-        <h2 className="text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider flex items-center gap-1.5">
-          <Mic className="h-3.5 w-3.5" />
-          <span>Modo Ensayo</span>
-        </h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider flex items-center gap-1.5">
+            <Mic className="h-3.5 w-3.5" />
+            <span>Modo Ensayo</span>
+          </h2>
+          {isAdminActive && availableSingersCount > 0 && (
+            <button
+              type="button"
+              onClick={onClearContextSingers}
+              title="Eliminar todos los cantantes guardados solo en este repertorio o grupo activo"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-300 text-xs font-bold transition shadow-sm cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Limpiar cantantes ({availableSingersCount})</span>
+            </button>
+          )}
+        </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3 rounded-2xl flex items-center justify-between shadow-md gap-2">
           <div className="text-xs text-slate-600 dark:text-slate-300 hidden sm:block">
             Ajustar tonos en géneros a:

@@ -538,3 +538,37 @@ export function getGlobalSingerStorageKey(session: {
   const scopeId = (session.spreadsheetId || session.workspaceName || 'default').trim();
   return `atril_global_singer_${session.mode}_${scopeId}`;
 }
+
+export function clearWorkspaceSingersLocalStorage(
+  session: {
+    mode: 'personal' | 'create-group' | 'join-group';
+    spreadsheetId?: string | null;
+    workspaceName?: string | null;
+  },
+  storage?: Pick<Storage, 'removeItem'>
+): void {
+  const targetStorage =
+    storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined);
+  if (!targetStorage) return;
+  const baseKey = getGlobalSingerStorageKey(session);
+  try {
+    targetStorage.removeItem(baseKey);
+    targetStorage.removeItem(`${baseKey}__singers_order`);
+  } catch {
+    // ignore storage access errors
+  }
+}
+
+export function formatGroupHeaderName(rawName?: string | null): string {
+  return (rawName || '')
+    .replace(/^Grupo:\s*/i, '')
+    .replace(/\s*-\s*Atril$/i, '')
+    .replace(/\s*-\s*AcordeCloud$/i, '')
+    .trim();
+}
+
+export function isLocalPendingGroupId(id?: string | null): boolean {
+  const trimmed = (id || '').trim();
+  return trimmed.startsWith('grp_') || trimmed.startsWith('demo-group-sheet');
+}
+

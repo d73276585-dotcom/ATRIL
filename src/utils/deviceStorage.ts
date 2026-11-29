@@ -408,6 +408,23 @@ export function saveGroupCache(spreadsheetId: string, record: CachedWorkspaceRec
   scheduleCoalescedIdbWrite(`${GROUP_CACHE_PREFIX}${spreadsheetId}`, JSON.stringify(record));
 }
 
+export function removeGroupCache(spreadsheetId: string): void {
+  if (!spreadsheetId) return;
+  const key = `${GROUP_CACHE_PREFIX}${spreadsheetId}`;
+  memoryWorkspaceCache.delete(key);
+  const prevTimer = pendingIdbTimers.get(key);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    pendingIdbTimers.delete(key);
+  }
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+  void deleteIdbStore(WORKSPACE_STORE_NAME, key);
+}
+
 export function loadJoinedGroups(): SavedJoinedGroup[] {
   const parsed = readCachedJson<unknown>(JOINED_GROUPS_KEY);
   if (!Array.isArray(parsed)) return [];

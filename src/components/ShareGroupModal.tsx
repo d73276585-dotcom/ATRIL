@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { GroupDeviceEntry } from '../types/repertoire';
 import { buildGroupInviteUrl } from '../services/googleSheetsPublic';
+import { formatGroupHeaderName, isLocalPendingGroupId } from '../utils/activation';
 
 interface ShareGroupModalProps {
   isOpen: boolean;
@@ -76,6 +77,8 @@ export function ShareGroupModal({
 
   if (!isOpen || !spreadsheetId) return null;
 
+  const isPendingDrive = isLocalPendingGroupId(spreadsheetId);
+  const cleanName = formatGroupHeaderName(groupName) || groupName;
   const inviteUrl = buildGroupInviteUrl(spreadsheetId);
   const sheetLink =
     spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit?usp=sharing`;
@@ -91,7 +94,7 @@ export function ShareGroupModal({
   };
 
   const whatsappShareUrl = `https://wa.me/?text=${encodeURIComponent(
-    `Únete al grupo "${groupName}" en Atril (solo lectura):\n${inviteUrl}`
+    `Únete al grupo "${cleanName}" en Atril (solo lectura):\n${inviteUrl}`
   )}`;
 
   const handleManualRefresh = async () => {
@@ -134,85 +137,99 @@ export function ShareGroupModal({
 
         {/* 1. Simple Link Sharing */}
         <div className="min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 sm:p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-              {isPublicReadOnly ? (
-                <>
-                  <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                  <span>Enlace listo para compartir</span>
-                </>
-              ) : (
-                <>
-                  <Link2 className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                  <span>Paso 1: Activa el enlace del grupo</span>
-                </>
-              )}
-            </span>
+          {isPendingDrive ? (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">
+                <Link2 className="h-4 w-4 shrink-0" />
+                <span>Pendiente de sincronizar con Google Drive</span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Este grupo se creó instantáneamente en este dispositivo y ya puedes editar canciones y cantantes. Pulsa el botón de sincronización (arriba) cuando desees crear su archivo separado en Google Drive y generar el enlace compartido para tus músicos.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                  {isPublicReadOnly ? (
+                    <>
+                      <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                      <span>Enlace listo para compartir</span>
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                      <span>Paso 1: Activa el enlace del grupo</span>
+                    </>
+                  )}
+                </span>
 
-            {!isPublicReadOnly && (
-              <button
-                type="button"
-                disabled={isEnablingShare}
-                onClick={() => void onEnablePublicSharing()}
-                className="rounded-xl bg-blue-600 hover:bg-blue-500 px-3.5 py-1.5 text-xs font-bold text-white transition-colors shadow disabled:opacity-60"
-              >
-                {isEnablingShare ? 'Activando...' : 'Activar enlace'}
-              </button>
-            )}
-          </div>
+                {!isPublicReadOnly && (
+                  <button
+                    type="button"
+                    disabled={isEnablingShare}
+                    onClick={() => void onEnablePublicSharing()}
+                    className="rounded-xl bg-blue-600 hover:bg-blue-500 px-3.5 py-1.5 text-xs font-bold text-white transition-colors shadow disabled:opacity-60"
+                  >
+                    {isEnablingShare ? 'Activando...' : 'Activar enlace'}
+                  </button>
+                )}
+              </div>
 
-          <p className="text-xs text-slate-600 dark:text-slate-400">
-            Envía este enlace a tus músicos: podrán entrar directo en modo solo lectura la primera vez sin configuraciones complicadas.
-          </p>
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Envía este enlace a tus músicos: podrán entrar directo en modo solo lectura la primera vez sin configuraciones complicadas.
+              </p>
 
-          <div className="flex items-center gap-2 min-w-0 w-full">
-            <input
-              type="text"
-              readOnly
-              value={inviteUrl}
-              aria-label="Enlace de invitación al grupo"
-              className="flex-1 min-w-0 w-full min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs chord-font text-slate-800 dark:text-slate-200 truncate"
-            />
-            <button
-              type="button"
-              onClick={() => copyText(inviteUrl, 'invite')}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-3 sm:px-3.5 py-1.5 text-xs font-bold hover:opacity-90 whitespace-nowrap shrink-0"
-            >
-              {copiedType === 'invite' ? (
-                <>
-                  <Check className="h-3.5 w-3.5" />
-                  Copiado
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5" />
-                  Copiar
-                </>
-              )}
-            </button>
-          </div>
+              <div className="flex items-center gap-2 min-w-0 w-full">
+                <input
+                  type="text"
+                  readOnly
+                  value={inviteUrl}
+                  aria-label="Enlace de invitación al grupo"
+                  className="flex-1 min-w-0 w-full min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs chord-font text-slate-800 dark:text-slate-200 truncate"
+                />
+                <button
+                  type="button"
+                  onClick={() => copyText(inviteUrl, 'invite')}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-3 sm:px-3.5 py-1.5 text-xs font-bold hover:opacity-90 whitespace-nowrap shrink-0"
+                >
+                  {copiedType === 'invite' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" />
+                      Copiado
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      Copiar
+                    </>
+                  )}
+                </button>
+              </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <a
-              href={whatsappShareUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-1.5 text-xs font-bold text-white transition-colors shadow"
-            >
-              <MessageCircle className="h-4 w-4" />
-              Enviar enlace por WhatsApp
-            </a>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <a
+                  href={whatsappShareUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-1.5 text-xs font-bold text-white transition-colors shadow"
+                >
+                  <MessageCircle className="h-4 w-4" />
+                  Enviar enlace por WhatsApp
+                </a>
 
-            <a
-              href={sheetLink}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline"
-            >
-              Ver hoja en Sheets
-              <ExternalLink className="h-3.5 w-3.5" />
-            </a>
-          </div>
+                <a
+                  href={sheetLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline"
+                >
+                  Ver hoja en Sheets
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              </div>
+            </>
+          )}
         </div>
 
         {/* 2. List of Joined Members (Auto-tracked by device when they open the link) */}

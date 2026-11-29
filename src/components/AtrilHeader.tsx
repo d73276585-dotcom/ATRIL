@@ -12,9 +12,10 @@ import {
   Share2,
   Sun,
   User,
+  Users,
 } from 'lucide-react';
 import type { WorkspaceSession } from '../types/repertoire';
-import { formatShortPersonName } from '../utils/activation';
+import { formatGroupHeaderName, formatShortPersonName } from '../utils/activation';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AtrilHeaderProps {
@@ -68,6 +69,10 @@ export function AtrilHeader({
 }: AtrilHeaderProps) {
   const showShareButton = session.mode === 'create-group' && canAdmin;
   const showImportButton = Boolean(isAdminActive && onOpenImportModal);
+  const isGroupSession = session.mode === 'create-group' || session.mode === 'join-group';
+  const groupDisplayName = isGroupSession
+    ? formatGroupHeaderName(session.workspaceName) || 'Grupo'
+    : '';
   const displayShortName =
     formatShortPersonName(session.userName) || session.workspaceName;
   const compactImportLabel = showShareButton
@@ -80,7 +85,7 @@ export function AtrilHeader({
 
   return (
     <header className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-2.5 sm:p-3 rounded-2xl mb-3 shadow-lg flex flex-col gap-2 sm:gap-2.5 flex-shrink-0 z-20 sticky top-0 transition-colors">
-      {/* Row 1: Brand + Status Dot + Search & Sync + [Fullscreen, Theme, Exit] Utility Cluster */}
+      {/* Row 1: Brand + Active Group Name + Status Dot + Search & Sync + [Fullscreen, Theme, Exit] Utility Cluster */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-2.5">
         <div className="flex items-center justify-between gap-2 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -100,7 +105,7 @@ export function AtrilHeader({
               title="Volver al menú principal del repertorio"
             >
               <div className="flex items-center gap-1.5 min-w-0">
-                <h1 className="text-base font-bold text-slate-900 dark:text-slate-100 leading-tight truncate">
+                <h1 className="text-base font-bold text-slate-900 dark:text-slate-100 leading-tight shrink-0">
                   ATRIL
                 </h1>
                 <span
@@ -113,6 +118,20 @@ export function AtrilHeader({
                       : 'bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.75)]'
                   }`}
                 />
+                {isGroupSession && groupDisplayName && (
+                  <span
+                    data-testid="active-group-header-name"
+                    title={`Grupo activo: ${groupDisplayName}`}
+                    className={`inline-flex items-center gap-1 text-[11px] sm:text-xs font-bold px-2 py-0.5 rounded-lg border truncate max-w-[125px] sm:max-w-[260px] ${
+                      session.mode === 'create-group'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
+                        : 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800/70'
+                    }`}
+                  >
+                    <Users className="h-3 w-3 shrink-0" />
+                    <span className="truncate">{groupDisplayName}</span>
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                 <User className="h-3 w-3 shrink-0" />

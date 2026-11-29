@@ -45,6 +45,21 @@ let cachedAccessToken: string | null = null;
 
 export const getCurrentAuthUser = (): User | null => auth.currentUser;
 
+/**
+ * Waits briefly for Firebase Auth to hydrate persisted IndexedDB state without blocking offline boot.
+ */
+export const waitForAuthReady = async (timeoutMs = 1500): Promise<User | null> => {
+  try {
+    await Promise.race([
+      auth.authStateReady(),
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  } catch {
+    // ignore auth initialization errors offline
+  }
+  return auth.currentUser;
+};
+
 export function isPopupFallbackError(err: unknown): boolean {
   const code =
     typeof err === 'object' && err !== null && 'code' in err
@@ -68,6 +83,20 @@ export function isPopupFallbackError(err: unknown): boolean {
     msg.includes('popup-closed-by-user') ||
     msg.includes('popup-blocked')
   );
+}
+
+export function shouldUseRedirectFallback(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: string }).code).toLowerCase()
+      : '';
+  if (
+    code === 'auth/popup-closed-by-user' ||
+    code === 'auth/cancelled-popup-request'
+  ) {
+    return false;
+  }
+  return isPopupFallbackError(err);
 }
 
 function isEmbeddedIframe(): boolean {
@@ -154,7 +183,21 @@ export const consumeRedirectAuthResult = async (): Promise<{
   }
 };
 
-export const googleSignIn = async (loginHint?: string): Promise<GoogleSignInOutcome | null> => {
+export interface GoogleSignInOptions {
+  loginHint?: string;
+  allowRedirect?: boolean;
+}
+
+export const googleSignIn = async (
+  hintOrOptions?: string | GoogleSignInOptions
+): Promise<GoogleSignInOutcome | null> => {
+  const loginHint =
+    typeof hintOrOptions === 'string' ? hintOrOptions : hintOrOptions?.loginHint;
+  const allowRedirect =
+    typeof hintOrOptions === 'object' && hintOrOptions !== null
+      ? Boolean(hintOrOptions.allowRedirect)
+      : false;
+
   const provider = buildGoogleProvider(loginHint);
   try {
     isSigningIn = true;
@@ -176,22 +219,24 @@ export const googleSignIn = async (loginHint?: string): Promise<GoogleSignInOutc
     };
   } catch (err) {
     if (isPopupFallbackError(err)) {
-      let recentlyRedirected = false;
-      try {
-        const lastAttempt = Number(sessionStorage.getItem(REDIRECT_ATTEMPT_KEY) || '0');
-        recentlyRedirected = Date.now() - lastAttempt < REDIRECT_COOLDOWN_MS;
-      } catch {
-        recentlyRedirected = false;
-      }
-
-      if (!recentlyRedirected && !isEmbeddedIframe()) {
+      if (allowRedirect && shouldUseRedirectFallback(err)) {
+        let recentlyRedirected = false;
         try {
-          sessionStorage.setItem(REDIRECT_ATTEMPT_KEY, String(Date.now()));
+          const lastAttempt = Number(sessionStorage.getItem(REDIRECT_ATTEMPT_KEY) || '0');
+          recentlyRedirected = Date.now() - lastAttempt < REDIRECT_COOLDOWN_MS;
         } catch {
-          // ignore
+          recentlyRedirected = false;
         }
-        await signInWithRedirect(auth, provider);
-        return { status: 'redirecting' };
+
+        if (!recentlyRedirected && !isEmbeddedIframe()) {
+          try {
+            sessionStorage.setItem(REDIRECT_ATTEMPT_KEY, String(Date.now()));
+          } catch {
+            // ignore
+          }
+          await signInWithRedirect(auth, provider);
+          return { status: 'redirecting' };
+        }
       }
 
       if (isEmbeddedIframe()) {
@@ -201,7 +246,7 @@ export const googleSignIn = async (loginHint?: string): Promise<GoogleSignInOutc
       }
 
       throw new Error(
-        'No se completó el inicio de sesión con Google. Intenta de nuevo.'
+        'No se completó el inicio de sesión con Google. Permite la ventana emergente e intenta de nuevo.'
       );
     }
     throw err;

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildWhatsAppActivationUrl,
+  clearSingersFromWorkspaceSnapshot,
   getNextRepertoireMeta,
   getNextSongCorrelativeMeta,
   mergeCorrelativeSingersOrder,
@@ -122,3 +123,38 @@ test('mergeCorrelativeSingersOrder preserves insertion sequence instead of alpha
     ['ZULEMA', 'ALBERTO', 'CARLOS']
   );
 });
+
+test('clearSingersFromWorkspaceSnapshot clears all singer keys and repertoires only inside target snapshot', () => {
+  const originalSongs: Song[] = [
+    makeSong('1', 1, { JUAN: 'D', MARIA: 'F' }),
+    makeSong('2', 2, { PEDRO: 'G' }),
+  ];
+  const originalReps: RepertoriosMap = {
+    rep1: {
+      id: 'rep1',
+      nombre: 'ENSAYO 1',
+      cantante: 'JUAN',
+      canciones: ['1', '2'],
+      cantantesCanciones: { '1': 'MARIA', '2': 'PEDRO' },
+      colores: { '1': 'bg-blue-500' },
+    },
+  };
+
+  const cleared = clearSingersFromWorkspaceSnapshot({
+    songs: originalSongs,
+    repertorios: originalReps,
+  });
+
+  assert.deepEqual(cleared.songs[0].tonosCantantes, {});
+  assert.deepEqual(cleared.songs[1].tonosCantantes, {});
+  assert.equal(cleared.songs[0].titulo, 'CANCIÓN 1');
+  assert.equal(cleared.repertorios.rep1.cantante, '');
+  assert.deepEqual(cleared.repertorios.rep1.cantantesCanciones, {});
+  assert.deepEqual(cleared.repertorios.rep1.canciones, ['1', '2']);
+  assert.deepEqual(cleared.repertorios.rep1.colores, { '1': 'bg-blue-500' });
+
+  // Original references (e.g. from another cached group) remain untouched
+  assert.deepEqual(originalSongs[0].tonosCantantes, { JUAN: 'D', MARIA: 'F' });
+  assert.equal(originalReps.rep1.cantante, 'JUAN');
+});
+

@@ -56,6 +56,7 @@ interface AtrilWorkspaceProps {
   onDeleteRepertorio: (repId: string, onDeleted?: () => void) => void;
   onSaveSongsOrder: (nextSongs: Song[]) => void;
   onSaveRitmosOrder: (nextOrder: string[]) => void;
+  onClearContextSingers: (onCleared?: () => void) => void;
 }
 
 export function AtrilWorkspace({
@@ -81,6 +82,7 @@ export function AtrilWorkspace({
   onDeleteRepertorio,
   onSaveSongsOrder,
   onSaveRitmosOrder,
+  onClearContextSingers,
 }: AtrilWorkspaceProps) {
   const [currentView, setCurrentView] = useState<AtrilView>('generos');
   const [activeContextMode, setActiveContextMode] = useState<ContextMode>('generos');
@@ -162,6 +164,17 @@ export function AtrilWorkspace({
     () => mergeCorrelativeSingersOrder(singersOrder, orderedSongs, repertorios),
     [singersOrder, orderedSongs, repertorios]
   );
+
+  useEffect(() => {
+    if (globalActiveSinger && !availableSingers.includes(globalActiveSinger)) {
+      setGlobalActiveSinger('');
+      try {
+        localStorage.removeItem(singerStorageKey);
+      } catch {
+        // ignore
+      }
+    }
+  }, [availableSingers, globalActiveSinger, singerStorageKey]);
 
   const generosList = useMemo(() => {
     const set = new Set<string>();
@@ -628,12 +641,19 @@ export function AtrilWorkspace({
               filteredSongs={filteredSongs}
               repertorios={repertorios}
               globalActiveSinger={globalActiveSinger}
+              availableSingersCount={availableSingers.length}
               onOpenGlobalSingerSelect={() =>
                 setSingerSelectModal({
                   isOpen: true,
                   type: 'global',
                   songId: null,
                   currentValue: globalActiveSinger,
+                })
+              }
+              onClearContextSingers={() =>
+                onClearContextSingers(() => {
+                  setGlobalActiveSinger('');
+                  setSingersOrder([]);
                 })
               }
               onOpenRepertorio={(repKey) => {
