@@ -626,3 +626,73 @@ export function isLocalPendingGroupId(id?: string | null): boolean {
   return trimmed.startsWith('grp_') || trimmed.startsWith('demo-group-sheet');
 }
 
+export function findMatchingGroupByNameOrId<T extends { id: string; name: string }>(
+  groups: T[],
+  nameOrId: string
+): T | undefined {
+  const cleanId = nameOrId.trim();
+  const cleanName = formatGroupDisplayName(nameOrId);
+  if (!cleanId && !cleanName) return undefined;
+
+  const byId = groups.find((g) => g.id === cleanId);
+  if (byId) return byId;
+
+  if (!cleanName) return undefined;
+  const matches = groups.filter((g) => formatGroupDisplayName(g.name) === cleanName);
+  if (matches.length === 0) return undefined;
+  return matches.find((g) => !isLocalPendingGroupId(g.id)) ?? matches[0];
+}
+
+export function dedupeGroupSummaries<T extends { id: string; name: string }>(
+  groups: T[],
+  preferredIds?: ReadonlySet<string>
+): T[] {
+  const byId = new Map<string, T>();
+  for (const g of groups) {
+    if (!g || typeof g.id !== 'string' || !g.id.trim() || typeof g.name !== 'string') {
+      continue;
+    }
+    const existing = byId.get(g.id);
+    if (!existing) {
+      byId.set(g.id, g);
+    }
+  }
+
+  const byName = new Map<string, T>();
+  const orderedKeys: string[] = [];
+
+  for (const g of byId.values()) {
+    const normName = formatGroupDisplayName(g.name);
+    const dedupeKey = normName ? `name:${normName}` : `id:${g.id}`;
+    const existing = byName.get(dedupeKey);
+    if (!existing) {
+      byName.set(dedupeKey, g);
+      orderedKeys.push(dedupeKey);
+      continue;
+    }
+
+    const existingIsLocal = isLocalPendingGroupId(existing.id);
+    const candidateIsLocal = isLocalPendingGroupId(g.id);
+
+    // Always prefer real Google Drive spreadsheet ID over local grp_... placeholder
+    if (existingIsLocal && !candidateIsLocal) {
+      byName.set(dedupeKey, g);
+      continue;
+    }
+    if (!existingIsLocal && candidateIsLocal) {
+      continue;
+    }
+
+    if (preferredIds) {
+      const existingPreferred = preferredIds.has(existing.id);
+      const candidatePreferred = preferredIds.has(g.id);
+      if (!existingPreferred && candidatePreferred) {
+        byName.set(dedupeKey, g);
+      }
+    }
+  }
+
+  return orderedKeys
+    .map((key) => byName.get(key))
+    .filter((item): item is T => Boolean(item));
+}

@@ -14,6 +14,8 @@ import {
   formatGroupHeaderName,
   formatGroupDisplayName,
   isLocalPendingGroupId,
+  dedupeGroupSummaries,
+  findMatchingGroupByNameOrId,
   deriveDeviceCode,
   verifyDeviceCodeForAccountAndDevice,
   evaluateAppsScriptActivationResponse,
@@ -316,6 +318,28 @@ test('formatGroupHeaderName, formatGroupDisplayName, and isLocalPendingGroupId n
   assert.equal(isLocalPendingGroupId('grp_1732800000_ab12'), true);
   assert.equal(isLocalPendingGroupId('demo-group-sheet-123'), true);
   assert.equal(isLocalPendingGroupId('1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE'), false);
+});
+
+test('dedupeGroupSummaries removes duplicates by ID or normalized name and prefers Drive IDs over local grp_ IDs', () => {
+  const deduped = dedupeGroupSummaries([
+    { id: 'grp_1732800000_ab12', name: 'Grupo: Banda Norte - Atril' },
+    { id: '1AbCdEfGhIjKlMnOpQrStUvWxYz', name: 'BANDA NORTE – Google Drive' },
+    { id: '1AbCdEfGhIjKlMnOpQrStUvWxYz', name: 'Grupo: Banda Norte' },
+    { id: 'grp_1732800099_cd34', name: 'Grupo: Mariachi Sol' },
+    { id: 'grp_1732800099_cd34', name: 'Mariachi Sol' },
+  ]);
+
+  assert.equal(deduped.length, 2);
+  assert.deepEqual(deduped, [
+    { id: '1AbCdEfGhIjKlMnOpQrStUvWxYz', name: 'BANDA NORTE – Google Drive' },
+    { id: 'grp_1732800099_cd34', name: 'Grupo: Mariachi Sol' },
+  ]);
+
+  const matchByName = findMatchingGroupByNameOrId(deduped, 'banda norte');
+  assert.equal(matchByName?.id, '1AbCdEfGhIjKlMnOpQrStUvWxYz');
+
+  const matchById = findMatchingGroupByNameOrId(deduped, 'grp_1732800099_cd34');
+  assert.equal(matchById?.id, 'grp_1732800099_cd34');
 });
 
 

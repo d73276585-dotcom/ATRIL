@@ -27,10 +27,14 @@ interface ShareGroupModalProps {
   spreadsheetUrl: string | null;
   isPublicReadOnly: boolean;
   isEnablingShare: boolean;
+  isOnline?: boolean;
+  isSyncing?: boolean;
+  hasLiveToken?: boolean;
   joinedDevices: GroupDeviceEntry[];
   blockedDevices: GroupDeviceEntry[];
   onRefreshAccessLists: () => Promise<void>;
   onEnablePublicSharing: () => Promise<void>;
+  onSyncNow?: () => Promise<void>;
   onBlockDevice: (device: GroupDeviceEntry) => void;
   onUnblockDevice: (device: GroupDeviceEntry) => Promise<void>;
   onDeleteGroup?: () => void;
@@ -58,10 +62,14 @@ export function ShareGroupModal({
   spreadsheetUrl,
   isPublicReadOnly,
   isEnablingShare,
+  isOnline = true,
+  isSyncing = false,
+  hasLiveToken = false,
   joinedDevices,
   blockedDevices,
   onRefreshAccessLists,
   onEnablePublicSharing,
+  onSyncNow,
   onBlockDevice,
   onUnblockDevice,
   onDeleteGroup,
@@ -141,13 +149,35 @@ export function ShareGroupModal({
         {/* 1. Simple Link Sharing */}
         <div className="min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 sm:p-4 space-y-3">
           {isPendingDrive ? (
-            <div className="space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">
-                <Link2 className="h-4 w-4 shrink-0" />
-                <span>Pendiente de sincronizar con Google Drive</span>
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">
+                  <Link2 className="h-4 w-4 shrink-0" />
+                  <span>
+                    {!isOnline
+                      ? 'Guardado sin conexión (pendiente de internet)'
+                      : isSyncing || hasLiveToken
+                        ? 'Creando archivo y enlace en Google Drive...'
+                        : 'Enlace pendiente de sesión con Google Drive'}
+                  </span>
+                </div>
+                {isOnline && !hasLiveToken && onSyncNow && (
+                  <button
+                    type="button"
+                    disabled={isSyncing}
+                    onClick={() => void onSyncNow()}
+                    className="rounded-xl bg-blue-600 hover:bg-blue-500 px-3 py-1.5 text-xs font-bold text-white transition-colors shadow disabled:opacity-60"
+                  >
+                    {isSyncing ? 'Sincronizando...' : 'Conectar con Drive'}
+                  </button>
+                )}
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                Este grupo se creó instantáneamente en este dispositivo y ya puedes editar canciones y cantantes. Pulsa el botón de sincronización (arriba) cuando desees crear su archivo separado en Google Drive y generar el enlace compartido para tus músicos.
+                {!isOnline
+                  ? 'Este grupo y sus cambios están guardados en este dispositivo. Cuando vuelva la conexión a internet, se subirá automáticamente a Google Drive en segundo plano.'
+                  : hasLiveToken || isSyncing
+                    ? 'Estamos creando y enlazando automáticamente el archivo del grupo en tu Google Drive en segundo plano.'
+                    : 'Este grupo está guardado localmente. Conecta tu sesión de Google Drive una vez para generar el enlace compartido.'}
               </p>
             </div>
           ) : (

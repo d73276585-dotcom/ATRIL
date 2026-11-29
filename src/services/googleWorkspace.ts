@@ -72,7 +72,10 @@ export async function createRepertoireSpreadsheet(
 
   if (!createRes.ok) {
     const errText = await createRes.text();
-    throw new Error(`No se pudo crear la hoja en Google Drive: ${errText}`);
+    throw new GoogleWorkspaceError(
+      `No se pudo crear la hoja en Google Drive: ${errText}`,
+      createRes.status
+    );
   }
 
   const created = (await createRes.json()) as {
@@ -132,17 +135,39 @@ export async function listUserGroupSpreadsheets(
   return data.files ?? [];
 }
 
+export async function findOrCreateGroupSpreadsheet(
+  accessToken: string,
+  groupName: string,
+  initialSnapshot?: AtrilRepertoireSnapshot
+): Promise<{ sheet: DriveSheetSummary; createdNew: boolean }> {
+  const safeName = formatGroupDisplayName(groupName) || 'MI BANDA';
+  const title = `Grupo: ${safeName}`;
+  const existingGroups = await listUserGroupSpreadsheets(accessToken);
+  const existingMatch = existingGroups.find(
+    (g) => formatGroupDisplayName(g.name) === safeName
+  );
+  if (existingMatch) {
+    return { sheet: existingMatch, createdNew: false };
+  }
+
+  const sheet = await createRepertoireSpreadsheet(
+    accessToken,
+    title,
+    initialSnapshot ?? {
+      songs: SEED_SONGS,
+      repertorios: cloneDefaultRepertoires(),
+      ritmosOrder: [...DEFAULT_RITMOS_ORDER],
+    }
+  );
+  return { sheet, createdNew: true };
+}
+
 export async function createGroupSpreadsheet(
   accessToken: string,
   groupName: string
 ): Promise<DriveSheetSummary> {
-  const safeName = formatGroupDisplayName(groupName) || 'MI BANDA';
-  const title = `Grupo: ${safeName}`;
-  return createRepertoireSpreadsheet(accessToken, title, {
-    songs: SEED_SONGS,
-    repertorios: cloneDefaultRepertoires(),
-    ritmosOrder: [...DEFAULT_RITMOS_ORDER],
-  });
+  const { sheet } = await findOrCreateGroupSpreadsheet(accessToken, groupName);
+  return sheet;
 }
 
 export async function trashDriveSpreadsheet(
@@ -559,7 +584,12 @@ export async function saveSpreadsheetSnapshot(
     accessToken
   );
   if (!metaRes.ok) {
-    throw new Error('No se pudo acceder a la hoja para guardar los cambios.');
+    throw new GoogleWorkspaceError(
+      metaRes.status === 401
+        ? 'La sesión de Google Drive expiró. Reconecta tu cuenta para guardar.'
+        : 'No se pudo acceder a la hoja para guardar los cambios.',
+      metaRes.status
+    );
   }
 
   const meta = (await metaRes.json()) as {

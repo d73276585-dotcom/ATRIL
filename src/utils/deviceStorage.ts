@@ -5,6 +5,7 @@ import type {
   SavedJoinedGroup,
 } from '../types/repertoire';
 import type { DriveSheetSummary } from '../services/googleWorkspace';
+import { dedupeGroupSummaries } from './activation';
 
 const DEVICE_ID_KEY = 'acordecloud_device_id_v1';
 const REQUEST_CODE_KEY = 'acordecloud_request_code_v1';
@@ -16,6 +17,8 @@ const OWNED_GROUPS_CACHE_KEY = 'atril_owned_groups_cache_v1';
 const GROUP_CACHE_PREFIX = 'atril_group_cache_v1_';
 const PENDING_TRASH_GROUPS_KEY = 'atril_pending_trash_groups_v1';
 const MEMBER_NAME_KEY = 'atril_member_name_v1';
+const DRIVE_TOKEN_KEY = 'atril_drive_session_token_v1';
+const DEFAULT_DRIVE_TOKEN_TTL_MS = 50 * 60 * 1000;
 
 const DB_NAME = 'acordecloud_device_db';
 const DB_VERSION = 2;
@@ -393,14 +396,16 @@ export function savePersonalCache(record: CachedWorkspaceRecord): void {
 export function loadOwnedGroupsCache(): DriveSheetSummary[] {
   const parsed = readCachedJson<unknown>(OWNED_GROUPS_CACHE_KEY);
   if (!Array.isArray(parsed)) return [];
-  return parsed.filter(
+  const valid = parsed.filter(
     (g): g is DriveSheetSummary =>
       Boolean(g && typeof g.id === 'string' && typeof g.name === 'string')
   );
+  return dedupeGroupSummaries(valid);
 }
 
 export function saveOwnedGroupsCache(groups: DriveSheetSummary[]): void {
-  scheduleCoalescedIdbWrite(OWNED_GROUPS_CACHE_KEY, JSON.stringify(groups));
+  const deduped = dedupeGroupSummaries(groups);
+  scheduleCoalescedIdbWrite(OWNED_GROUPS_CACHE_KEY, JSON.stringify(deduped));
 }
 
 export function loadGroupCache(spreadsheetId: string): CachedWorkspaceRecord | null {
@@ -507,3 +512,124 @@ export function hasPendingCloudSync(): boolean {
   }
   return false;
 }
+
+interface StoredDriveTokenPayload {
+  token: string;
+  email: string;
+  expiresAt: number;
+}
+
+function parseStoredDriveToken(
+  raw: string | null,
+  expectedEmail?: string | null
+): StoredDriveTokenPayload | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredDriveTokenPayload>;
+    if (
+      !parsed ||
+      typeof parsed.token !== 'string' ||
+      !parsed.token.trim() ||
+      typeof parsed.expiresAt !== 'number' ||
+      parsed.expiresAt <= Date.now()
+    ) {
+      return null;
+    }
+    const storedEmail = typeof parsed.email === 'string' ? parsed.email.trim().toLowerCase() : '';
+    const normExpected = (expectedEmail || '').trim().toLowerCase();
+    if (normExpected && storedEmail && storedEmail !== normExpected) {
+      return null;
+    }
+    return {
+      token: parsed.token,
+      email: storedEmail,
+      expiresAt: parsed.expiresAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+let memoryDriveTokenSerialized: string | null = null;
+
+export function saveCachedDriveToken(
+  token: string,
+  email?: string | null,
+  ttlMs = DEFAULT_DRIVE_TOKEN_TTL_MS
+): void {
+  const cleanToken = token.trim();
+  if (!cleanToken) return;
+  const payload: StoredDriveTokenPayload = {
+    token: cleanToken,
+    email: (email || '').trim().toLowerCase(),
+    expiresAt: Date.now() + ttlMs,
+  };
+  const serialized = JSON.stringify(payload);
+  memoryDriveTokenSerialized = serialized;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(DRIVE_TOKEN_KEY, serialized);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+  void writeIdbStore(META_STORE_NAME, DRIVE_TOKEN_KEY, serialized);
+}
+
+export function loadCachedDriveToken(expectedEmail?: string | null): string | null {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const parsed = parseStoredDriveToken(
+        sessionStorage.getItem(DRIVE_TOKEN_KEY),
+        expectedEmail
+      );
+      if (parsed) return parsed.token;
+    }
+  } catch {
+    // ignore
+  }
+  const fromMemory = parseStoredDriveToken(memoryDriveTokenSerialized, expectedEmail);
+  return fromMemory ? fromMemory.token : null;
+}
+
+export async function loadCachedDriveTokenAsync(
+  expectedEmail?: string | null
+): Promise<string | null> {
+  const fromSession = loadCachedDriveToken(expectedEmail);
+  if (fromSession) return fromSession;
+  try {
+    const rawIdb = await readIdbStore(META_STORE_NAME, DRIVE_TOKEN_KEY);
+    const parsed = parseStoredDriveToken(rawIdb, expectedEmail);
+    if (!parsed) {
+      if (rawIdb) {
+        await deleteIdbStore(META_STORE_NAME, DRIVE_TOKEN_KEY);
+      }
+      return null;
+    }
+    const serialized = JSON.stringify(parsed);
+    memoryDriveTokenSerialized = serialized;
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(DRIVE_TOKEN_KEY, serialized);
+      }
+    } catch {
+      // ignore
+    }
+    return parsed.token;
+  } catch {
+    return null;
+  }
+}
+
+export function clearCachedDriveToken(): void {
+  memoryDriveTokenSerialized = null;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(DRIVE_TOKEN_KEY);
+    }
+  } catch {
+    // ignore
+  }
+  void deleteIdbStore(META_STORE_NAME, DRIVE_TOKEN_KEY);
+}
+

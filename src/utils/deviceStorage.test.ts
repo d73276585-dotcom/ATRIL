@@ -2,10 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addPendingTrashGroupId,
+  clearCachedDriveToken,
   hasPendingCloudSync,
+  loadCachedDriveToken,
+  loadOwnedGroupsCache,
   loadPendingTrashGroupIds,
   removeGroupCache,
   removePendingTrashGroupId,
+  saveCachedDriveToken,
   saveGroupCache,
   saveOwnedGroupsCache,
   savePersonalCache,
@@ -84,4 +88,30 @@ test('tracks pending offline sync across personal cache, owned groups, and queue
   removeGroupCache('sheet-group-1');
   saveOwnedGroupsCache([]);
   assert.equal(hasPendingCloudSync(), false);
+});
+
+test('saveOwnedGroupsCache deduplicates local pending IDs against real Drive IDs', () => {
+  saveOwnedGroupsCache([
+    { id: 'grp_123456_abcd', name: 'Grupo: Orquesta Sur - Atril' },
+    { id: '1DriveSheetIdXYZ1234567890', name: 'ORQUESTA SUR' },
+  ]);
+
+  const loaded = loadOwnedGroupsCache();
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].id, '1DriveSheetIdXYZ1234567890');
+  saveOwnedGroupsCache([]);
+});
+
+test('caches Drive OAuth token scoped by account email with expiration enforcement', () => {
+  clearCachedDriveToken();
+  saveCachedDriveToken('ya29.test-token-123', 'Usuario@Gmail.com', 60_000);
+
+  assert.equal(loadCachedDriveToken('usuario@gmail.com'), 'ya29.test-token-123');
+  assert.equal(loadCachedDriveToken('otro@gmail.com'), null);
+
+  clearCachedDriveToken();
+  assert.equal(loadCachedDriveToken('usuario@gmail.com'), null);
+
+  saveCachedDriveToken('ya29.expired', 'usuario@gmail.com', -1000);
+  assert.equal(loadCachedDriveToken('usuario@gmail.com'), null);
 });
