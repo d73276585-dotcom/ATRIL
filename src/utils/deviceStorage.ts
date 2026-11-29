@@ -5,7 +5,6 @@ import type {
   SavedJoinedGroup,
 } from '../types/repertoire';
 import type { DriveSheetSummary } from '../services/googleWorkspace';
-import { generateDeviceRequestCode } from './activation';
 
 const DEVICE_ID_KEY = 'acordecloud_device_id_v1';
 const REQUEST_CODE_KEY = 'acordecloud_request_code_v1';
@@ -31,6 +30,13 @@ function openDeviceDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(db);
+    };
+    const timer = setTimeout(() => finish(null), 1500);
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -42,10 +48,21 @@ function openDeviceDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(WORKSPACE_STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        clearTimeout(timer);
+        finish(req.result);
+      };
+      req.onerror = () => {
+        clearTimeout(timer);
+        finish(null);
+      };
+      req.onblocked = () => {
+        clearTimeout(timer);
+        finish(null);
+      };
     } catch {
-      resolve(null);
+      clearTimeout(timer);
+      finish(null);
     }
   });
   return dbPromise;
@@ -73,6 +90,21 @@ async function writeIdbStore(storeName: string, key: string, value: string): Pro
     try {
       const tx = db.transaction(storeName, 'readwrite');
       tx.objectStore(storeName).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function deleteIdbStore(storeName: string, key: string): Promise<void> {
+  const db = await openDeviceDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {
@@ -181,31 +213,40 @@ function createDeviceId(): string {
   return `DEV-${randomPart}`;
 }
 
+/**
+ * Retrieves or generates the persistent deviceId stored in BOTH localStorage and IndexedDB.
+ */
 export async function getOrCreateDeviceIdentity(): Promise<{
   deviceId: string;
-  requestCode: string;
 }> {
-  let deviceId = localStorage.getItem(DEVICE_ID_KEY);
+  let deviceId: string | null = null;
+  try {
+    deviceId = localStorage.getItem(DEVICE_ID_KEY);
+  } catch {
+    deviceId = null;
+  }
   if (!deviceId) {
     deviceId = await readIdbStore(META_STORE_NAME, DEVICE_ID_KEY);
   }
   if (!deviceId) {
     deviceId = createDeviceId();
   }
-  localStorage.setItem(DEVICE_ID_KEY, deviceId);
+  try {
+    localStorage.setItem(DEVICE_ID_KEY, deviceId);
+  } catch {
+    // ignore storage quota errors
+  }
   await writeIdbStore(META_STORE_NAME, DEVICE_ID_KEY, deviceId);
+  return { deviceId };
+}
 
-  let requestCode = localStorage.getItem(REQUEST_CODE_KEY);
-  if (!requestCode) {
-    requestCode = await readIdbStore(META_STORE_NAME, REQUEST_CODE_KEY);
+export function saveLastRequestCode(requestCode: string): void {
+  try {
+    localStorage.setItem(REQUEST_CODE_KEY, requestCode);
+  } catch {
+    // ignore
   }
-  if (!requestCode) {
-    requestCode = generateDeviceRequestCode(deviceId);
-  }
-  localStorage.setItem(REQUEST_CODE_KEY, requestCode);
-  await writeIdbStore(META_STORE_NAME, REQUEST_CODE_KEY, requestCode);
-
-  return { deviceId, requestCode };
+  void writeIdbStore(META_STORE_NAME, REQUEST_CODE_KEY, requestCode);
 }
 
 export function loadSavedActivation(): ActivationRecord | null {
@@ -222,14 +263,47 @@ export function loadSavedActivation(): ActivationRecord | null {
   }
 }
 
+export async function loadSavedActivationAsync(): Promise<ActivationRecord | null> {
+  const local = loadSavedActivation();
+  if (local) {
+    await writeIdbStore(META_STORE_NAME, ACTIVATION_RECORD_KEY, JSON.stringify(local));
+    return local;
+  }
+  try {
+    const rawIdb = await readIdbStore(META_STORE_NAME, ACTIVATION_RECORD_KEY);
+    if (!rawIdb) return null;
+    const parsed = JSON.parse(rawIdb) as ActivationRecord;
+    if (parsed && parsed.activated && parsed.deviceId && parsed.requestCode) {
+      try {
+        localStorage.setItem(ACTIVATION_RECORD_KEY, rawIdb);
+      } catch {
+        // ignore
+      }
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function saveActivationRecord(record: ActivationRecord): void {
   const serialized = JSON.stringify(record);
-  localStorage.setItem(ACTIVATION_RECORD_KEY, serialized);
+  try {
+    localStorage.setItem(ACTIVATION_RECORD_KEY, serialized);
+  } catch {
+    // ignore
+  }
   void writeIdbStore(META_STORE_NAME, ACTIVATION_RECORD_KEY, serialized);
 }
 
 export function clearActivationRecord(): void {
-  localStorage.removeItem(ACTIVATION_RECORD_KEY);
+  try {
+    localStorage.removeItem(ACTIVATION_RECORD_KEY);
+  } catch {
+    // ignore
+  }
+  void deleteIdbStore(META_STORE_NAME, ACTIVATION_RECORD_KEY);
 }
 
 export function getBoundGoogleAccount(): BoundGoogleAccount | null {
@@ -257,7 +331,11 @@ export async function loadBoundGoogleAccount(): Promise<BoundGoogleAccount | nul
     if (!rawIdb) return null;
     const parsed = JSON.parse(rawIdb) as BoundGoogleAccount;
     if (parsed && typeof parsed.email === 'string' && parsed.email.trim()) {
-      localStorage.setItem(BOUND_ACCOUNT_KEY, rawIdb);
+      try {
+        localStorage.setItem(BOUND_ACCOUNT_KEY, rawIdb);
+      } catch {
+        // ignore
+      }
       return parsed;
     }
     return null;
@@ -279,6 +357,15 @@ export async function saveBoundGoogleAccount(account: BoundGoogleAccount): Promi
     // ignore storage quota errors
   }
   await writeIdbStore(META_STORE_NAME, BOUND_ACCOUNT_KEY, serialized);
+}
+
+export async function clearBoundGoogleAccount(): Promise<void> {
+  try {
+    localStorage.removeItem(BOUND_ACCOUNT_KEY);
+  } catch {
+    // ignore
+  }
+  await deleteIdbStore(META_STORE_NAME, BOUND_ACCOUNT_KEY);
 }
 
 export function loadPersonalCache(): CachedWorkspaceRecord | null {

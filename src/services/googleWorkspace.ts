@@ -1,5 +1,6 @@
 import type {
   AtrilRepertoireSnapshot,
+  DriveLicenseConfig,
   GroupAccessConfig,
   RepertoireItem,
   RepertoriosMap,
@@ -11,10 +12,9 @@ import {
   SEED_SONGS,
 } from '../data/seedRepertoire';
 import {
-  ACTIVATION_SPREADSHEET_ID,
-  evaluateSheetActivationRows,
+  DEVICE_ALREADY_BOUND_ERROR,
   parseCsvRows,
-  type SheetActivationEvaluation,
+  validateDriveDeviceBinding,
 } from '../utils/activation';
 import {
   extractSpreadsheetTitleFromHtml,
@@ -24,9 +24,12 @@ import { loadGroupSnapshotFromFirestore } from './firebaseDb';
 import { sortSongsCorrelative } from '../utils/correlativeOrder';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
+const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
 const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
 
 const PERSONAL_SHEET_TITLE = 'Mi Repertorio - Atril';
+const ATRIL_APP_FOLDER_NAME = 'ATRIL';
+const ATRIL_LICENSE_CONFIG_FILENAME = 'atril_config_licencia.json';
 
 export interface DriveSheetSummary {
   id: string;
@@ -40,6 +43,13 @@ export class GoogleWorkspaceError extends Error {
     super(message);
     this.name = 'GoogleWorkspaceError';
     this.status = status;
+  }
+}
+
+export class DeviceConflictError extends Error {
+  constructor(message = DEVICE_ALREADY_BOUND_ERROR) {
+    super(message);
+    this.name = 'DeviceConflictError';
   }
 }
 
@@ -58,33 +68,161 @@ async function googleFetch(
   });
 }
 
-export async function verifyActivationWithGoogleToken(
-  accessToken: string,
-  code: string,
-  deviceId: string
-): Promise<SheetActivationEvaluation | null> {
-  try {
-    const metaRes = await googleFetch(
-      `${SHEETS_API}/${ACTIVATION_SPREADSHEET_ID}?fields=sheets.properties.title`,
-      accessToken
-    );
-    if (!metaRes.ok) return null;
-    const meta = (await metaRes.json()) as {
-      sheets?: Array<{ properties?: { title?: string } }>;
-    };
-    const firstTab = meta.sheets?.[0]?.properties?.title;
-    if (!firstTab) return null;
+async function findOrCreateAtrilAppFolder(accessToken: string): Promise<string> {
+  const query = encodeURIComponent(
+    `name = '${ATRIL_APP_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+  );
+  const searchRes = await googleFetch(
+    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name)&orderBy=modifiedTime desc`,
+    accessToken
+  );
+  if (searchRes.ok) {
+    const data = (await searchRes.json()) as { files?: Array<{ id: string; name: string }> };
+    if (data.files && data.files.length > 0) {
+      return data.files[0].id;
+    }
+  } else if (searchRes.status === 401) {
+    throw new GoogleWorkspaceError('La sesión de Google Drive expiró.', 401);
+  }
 
-    const valRes = await googleFetch(
-      `${SHEETS_API}/${ACTIVATION_SPREADSHEET_ID}/values/${encodeURIComponent(firstTab)}!A1:Z1000`,
-      accessToken
-    );
-    if (!valRes.ok) return null;
-    const data = (await valRes.json()) as { values?: string[][] };
-    return evaluateSheetActivationRows(data.values ?? [], code, deviceId);
+  const createRes = await googleFetch(DRIVE_FILES_API, accessToken, {
+    method: 'POST',
+    body: JSON.stringify({
+      name: ATRIL_APP_FOLDER_NAME,
+      mimeType: 'application/vnd.google-apps.folder',
+    }),
+  });
+  if (!createRes.ok) {
+    const errText = await createRes.text();
+    throw new Error(`No se pudo crear la carpeta de ATRIL en Google Drive: ${errText}`);
+  }
+  const created = (await createRes.json()) as { id: string };
+  return created.id;
+}
+
+export async function readDriveLicenseConfig(
+  accessToken: string
+): Promise<{ fileId: string; config: DriveLicenseConfig } | null> {
+  const query = encodeURIComponent(
+    `name = '${ATRIL_LICENSE_CONFIG_FILENAME}' and trashed = false`
+  );
+  const searchRes = await googleFetch(
+    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc`,
+    accessToken
+  );
+  if (!searchRes.ok) {
+    if (searchRes.status === 401) {
+      throw new GoogleWorkspaceError('La sesión de Google Drive expiró.', 401);
+    }
+    return null;
+  }
+
+  const data = (await searchRes.json()) as { files?: Array<{ id: string }> };
+  const fileId = data.files?.[0]?.id;
+  if (!fileId) return null;
+
+  const mediaRes = await fetch(`${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!mediaRes.ok) {
+    if (mediaRes.status === 401) {
+      throw new GoogleWorkspaceError('La sesión de Google Drive expiró.', 401);
+    }
+    return null;
+  }
+
+  try {
+    const parsed = (await mediaRes.json()) as Partial<DriveLicenseConfig>;
+    if (parsed && typeof parsed.authorizedDeviceId === 'string' && parsed.authorizedDeviceId.trim()) {
+      return {
+        fileId,
+        config: {
+          app: 'ATRIL',
+          version: 2,
+          authorizedDeviceId: parsed.authorizedDeviceId.trim().toUpperCase(),
+          email: String(parsed.email || '').trim().toLowerCase(),
+          deviceCode: String(parsed.deviceCode || '').trim().toUpperCase(),
+          activatedAt: String(parsed.activatedAt || new Date().toISOString()),
+          updatedAt: String(parsed.updatedAt || new Date().toISOString()),
+        },
+      };
+    }
   } catch {
     return null;
   }
+  return null;
+}
+
+/**
+ * Verifies or writes the authorized deviceId inside the user's Google Drive ATRIL folder.
+ * Throws DeviceConflictError('Esta cuenta ya está vinculada a otro dispositivo') if Drive already
+ * contains a different authorizedDeviceId.
+ */
+export async function syncOrVerifyDriveLicenseConfig(
+  accessToken: string,
+  params: {
+    deviceId: string;
+    email: string;
+    deviceCode: string;
+    writeIfMissing: boolean;
+  }
+): Promise<{ status: 'matched' | 'written' | 'unregistered'; config?: DriveLicenseConfig }> {
+  const existing = await readDriveLicenseConfig(accessToken);
+  if (existing) {
+    const check = validateDriveDeviceBinding(existing.config.authorizedDeviceId, params.deviceId);
+    if (!check.allowed) {
+      throw new DeviceConflictError(check.reason);
+    }
+    return { status: 'matched', config: existing.config };
+  }
+
+  if (!params.writeIfMissing) {
+    return { status: 'unregistered' };
+  }
+
+  const folderId = await findOrCreateAtrilAppFolder(accessToken);
+  const now = new Date().toISOString();
+  const payload: DriveLicenseConfig = {
+    app: 'ATRIL',
+    version: 2,
+    authorizedDeviceId: params.deviceId.trim().toUpperCase(),
+    email: params.email.trim().toLowerCase(),
+    deviceCode: params.deviceCode.trim().toUpperCase(),
+    activatedAt: now,
+    updatedAt: now,
+  };
+
+  const createMetaRes = await googleFetch(DRIVE_FILES_API, accessToken, {
+    method: 'POST',
+    body: JSON.stringify({
+      name: ATRIL_LICENSE_CONFIG_FILENAME,
+      parents: [folderId],
+      mimeType: 'application/json',
+    }),
+  });
+  if (!createMetaRes.ok) {
+    const errText = await createMetaRes.text();
+    throw new Error(`No se pudo crear el archivo de licencia en Drive: ${errText}`);
+  }
+  const createdFile = (await createMetaRes.json()) as { id: string };
+
+  const uploadRes = await fetch(
+    `${DRIVE_UPLOAD_API}/${encodeURIComponent(createdFile.id)}?uploadType=media`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload, null, 2),
+    }
+  );
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text();
+    throw new Error(`No se pudo guardar la configuración de licencia en Drive: ${errText}`);
+  }
+
+  return { status: 'written', config: payload };
 }
 
 export async function createRepertoireSpreadsheet(

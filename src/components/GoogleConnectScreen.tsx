@@ -40,15 +40,13 @@ export function GoogleConnectScreen({
         <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
           {lockedEmail
             ? `Este dispositivo está vinculado permanentemente a ${lockedEmail}.`
-            : 'Vincula tu cuenta de Google una única vez para guardar tu repertorio en tu Google Drive y usarlo incluso sin conexión.'}
+            : 'Inicia sesión con tu cuenta de Google para generar tu código de dispositivo, activar tu licencia y sincronizar tus repertorios en tu Google Drive.'}
         </p>
 
-        {!lockedEmail && (
-          <div className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/60 px-3 py-1.5 text-[11px] font-bold text-blue-700 dark:text-blue-300">
-            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-            <span>Cuenta única por dispositivo</span>
-          </div>
-        )}
+        <div className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/60 px-3 py-1.5 text-[11px] font-bold text-blue-700 dark:text-blue-300">
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+          <span>Cuenta única por dispositivo (1 Cuenta = 1 Dispositivo)</span>
+        </div>
 
         {errorMsg && (
           <div
@@ -100,6 +98,17 @@ export function GoogleConnectScreen({
             </div>
           </button>
           <PWAInstallButton />
+        </div>
+
+        <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800/80">
+          <a
+            href="./privacy.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 underline underline-offset-4 transition-colors"
+          >
+            Política de Privacidad
+          </a>
         </div>
       </div>
     </div>

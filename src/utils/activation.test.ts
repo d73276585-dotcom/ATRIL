@@ -9,7 +9,13 @@ import {
   checkGroupMemberAccess,
   formatShortPersonName,
   getGlobalSingerStorageKey,
+  deriveDeviceCode,
+  deriveActivationKey,
+  verifyActivationKeyForAccountAndDevice,
+  validateDriveDeviceBinding,
+  DEVICE_ALREADY_BOUND_ERROR,
 } from './activation';
+import { isPopupFallbackError, WORKSPACE_SCOPES } from '../services/firebaseAuth';
 
 test('device activation code binds strictly to originating device', () => {
   const deviceA = 'DEV-99887766-AAAA';
@@ -135,3 +141,76 @@ test('scopes Modo Ensayo singer storage key independently per workspace', () => 
   assert.notEqual(groupAKey, joinAKey);
 });
 
+test('derives deterministic HMAC-SHA256 device codes and offline activation keys per email + deviceId', async () => {
+  const email = 'D8420421@gmail.com';
+  const deviceA = 'DEV-AAAA1111-BBBB';
+  const deviceB = 'DEV-CCCC2222-DDDD';
+
+  const codeA1 = await deriveDeviceCode(email, deviceA);
+  const codeA2 = await deriveDeviceCode('  d8420421@gmail.com ', 'dev-aaaa1111-bbbb');
+  const codeB = await deriveDeviceCode(email, deviceB);
+
+  assert.match(codeA1, /^ATR-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
+  assert.equal(codeA1, codeA2);
+  assert.notEqual(codeA1, codeB);
+
+  const keyA = await deriveActivationKey(codeA1);
+  assert.match(keyA, /^ACT-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{5}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{5}$/);
+
+  const ok = await verifyActivationKeyForAccountAndDevice({
+    activationKey: keyA.toLowerCase(),
+    email,
+    deviceId: deviceA,
+  });
+  assert.equal(ok.valid, true);
+  assert.equal(ok.normalizedKey, keyA);
+
+  const wrongDevice = await verifyActivationKeyForAccountAndDevice({
+    activationKey: keyA,
+    email,
+    deviceId: deviceB,
+  });
+  assert.equal(wrongDevice.valid, false);
+
+  const wrongEmail = await verifyActivationKeyForAccountAndDevice({
+    activationKey: keyA,
+    email: 'otro@gmail.com',
+    deviceId: deviceA,
+  });
+  assert.equal(wrongEmail.valid, false);
+
+  const deviceCodeAsKey = await verifyActivationKeyForAccountAndDevice({
+    activationKey: codeA1,
+    email,
+    deviceId: deviceA,
+  });
+  assert.equal(deviceCodeAsKey.valid, false);
+
+  const badFormat = await verifyActivationKeyForAccountAndDevice({
+    activationKey: 'INVALID-123',
+    email,
+    deviceId: deviceA,
+  });
+  assert.equal(badFormat.valid, false);
+});
+
+test('enforces strict 1-account = 1-device Google Drive license binding', () => {
+  assert.equal(validateDriveDeviceBinding(null, 'DEV-1111').allowed, true);
+  assert.equal(validateDriveDeviceBinding('DEV-1111', 'dev-1111').allowed, true);
+
+  const conflict = validateDriveDeviceBinding('DEV-1111', 'DEV-2222');
+  assert.equal(conflict.allowed, false);
+  assert.equal(conflict.reason, DEVICE_ALREADY_BOUND_ERROR);
+});
+
+test('configures GoogleAuthProvider strictly with drive.file and detects COOP/popup fallback errors', () => {
+  assert.deepEqual([...WORKSPACE_SCOPES], ['https://www.googleapis.com/auth/drive.file']);
+
+  assert.equal(isPopupFallbackError({ code: 'auth/popup-blocked' }), true);
+  assert.equal(isPopupFallbackError({ code: 'auth/popup-closed-by-user' }), true);
+  assert.equal(
+    isPopupFallbackError(new Error('Cross-Origin-Opener-Policy policy would block the window.closed call.')),
+    true
+  );
+  assert.equal(isPopupFallbackError({ code: 'auth/network-request-failed' }), false);
+});

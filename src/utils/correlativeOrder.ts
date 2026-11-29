@@ -2,9 +2,12 @@ import type { RepertoireItem, RepertoriosMap, Song } from '../types/repertoire';
 
 export const ADMIN_WHATSAPP_NUMBER = '59164117161';
 
-export function buildWhatsAppActivationUrl(deviceCode: string): string {
+export function buildWhatsAppActivationUrl(deviceCode: string, userEmail?: string | null): string {
   const cleanCode = deviceCode.trim();
-  const message = `Hola, solicito activar mi dispositivo en Atril. Mi código es: ${cleanCode}`;
+  const cleanEmail = (userEmail || '').trim().toLowerCase();
+  const message = cleanEmail
+    ? `Hola, solicito activar mi dispositivo en Atril. Correo: ${cleanEmail} | Mi código es: ${cleanCode}`
+    : `Hola, solicito activar mi dispositivo en Atril. Mi código es: ${cleanCode}`;
   return `https://wa.me/${ADMIN_WHATSAPP_NUMBER}?text=${encodeURIComponent(message)}`;
 }
 

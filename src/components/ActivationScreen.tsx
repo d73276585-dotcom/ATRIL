@@ -1,29 +1,55 @@
 import { useState } from 'react';
-import { Check, Copy, KeyRound, MessageCircle, Moon, Music2, Sun } from 'lucide-react';
 import {
+  Check,
+  Copy,
+  KeyRound,
+  LogOut,
+  Mail,
+  MessageCircle,
+  Moon,
+  Music2,
+  Sun,
+} from 'lucide-react';
+import {
+  DEVICE_ALREADY_BOUND_ERROR,
   normalizeActivationCode,
-  validateCodeBelongsToDevice,
+  verifyActivationKeyForAccountAndDevice,
 } from '../utils/activation';
-import { verifyDeviceActivationOnline } from '../services/googleSheetsPublic';
+import {
+  DeviceConflictError,
+  syncOrVerifyDriveLicenseConfig,
+} from '../services/googleWorkspace';
 import { buildWhatsAppActivationUrl } from '../utils/correlativeOrder';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface ActivationScreenProps {
   deviceId: string;
+  userEmail: string;
   generatedCode: string;
+  accessToken: string | null;
   isDark: boolean;
   onToggleTheme: () => void;
-  onActivated: (code: string) => void;
+  onActivated: (payload: {
+    deviceCode: string;
+    activationKey: string;
+    driveSynced: boolean;
+  }) => void;
+  onDeviceConflict: (message: string) => void;
+  onSwitchAccount?: () => void;
 }
 
 export function ActivationScreen({
   deviceId,
+  userEmail,
   generatedCode,
+  accessToken,
   isDark,
   onToggleTheme,
   onActivated,
+  onDeviceConflict,
+  onSwitchAccount,
 }: ActivationScreenProps) {
-  const [inputCode, setInputCode] = useState(generatedCode);
+  const [inputCode, setInputCode] = useState('');
   const [copied, setCopied] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -38,33 +64,61 @@ export function ActivationScreen({
     }
   };
 
-  const whatsappHref = buildWhatsAppActivationUrl(generatedCode);
+  const whatsappHref = buildWhatsAppActivationUrl(generatedCode, userEmail);
 
   const handleVerify = async () => {
     setErrorMsg(null);
-
-    const code = normalizeActivationCode(inputCode);
-    const localDeviceCheck = validateCodeBelongsToDevice(code, deviceId);
-    if (!localDeviceCheck.valid) {
-      setErrorMsg(localDeviceCheck.reason ?? 'Este código no corresponde a este dispositivo.');
-      return;
-    }
+    const cleanedKey = normalizeActivationCode(inputCode);
 
     setIsVerifying(true);
     try {
-      const data = await verifyDeviceActivationOnline(code, deviceId);
+      const check = await verifyActivationKeyForAccountAndDevice({
+        activationKey: cleanedKey,
+        email: userEmail,
+        deviceId,
+      });
 
-      if (data.authorized) {
-        onActivated(code);
+      if (!check.valid) {
+        setErrorMsg(
+          check.reason ??
+            'La clave de activación no es válida para esta cuenta y dispositivo.'
+        );
         return;
       }
 
+      let driveSynced = false;
+      const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (accessToken && isOnlineNow) {
+        try {
+          await syncOrVerifyDriveLicenseConfig(accessToken, {
+            deviceId,
+            email: userEmail,
+            deviceCode: check.deviceCode,
+            writeIfMissing: true,
+          });
+          driveSynced = true;
+        } catch (err) {
+          if (err instanceof DeviceConflictError) {
+            setErrorMsg(DEVICE_ALREADY_BOUND_ERROR);
+            onDeviceConflict(DEVICE_ALREADY_BOUND_ERROR);
+            return;
+          }
+          // Offline / transient Drive hiccup: local offline activation still succeeds and syncs next connection
+          driveSynced = false;
+        }
+      }
+
+      onActivated({
+        deviceCode: check.deviceCode,
+        activationKey: check.normalizedKey,
+        driveSynced,
+      });
+    } catch (err) {
       setErrorMsg(
-        data.reason ??
-          'Tu código aún no está habilitado. Envíalo al administrador y vuelve a intentar.'
+        err instanceof Error
+          ? err.message
+          : 'No se pudo validar la clave de activación.'
       );
-    } catch {
-      setErrorMsg('Error de conexión al verificar. Intenta de nuevo.');
     } finally {
       setIsVerifying(false);
     }
@@ -101,7 +155,29 @@ export function ActivationScreen({
           </div>
         </div>
 
-        <div className="mt-6 space-y-5">
+        <div className="mt-5 flex items-center justify-between gap-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <Mail className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+            <span
+              data-testid="activation-bound-email"
+              className="text-xs font-semibold text-slate-700 dark:text-slate-300 truncate"
+            >
+              {userEmail}
+            </span>
+          </div>
+          {onSwitchAccount && (
+            <button
+              type="button"
+              onClick={onSwitchAccount}
+              className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 shrink-0"
+            >
+              <LogOut className="h-3 w-3" />
+              <span>Cambiar</span>
+            </button>
+          )}
+        </div>
+
+        <div className="mt-4 space-y-5">
           <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
             <p className="text-xs font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400">
               Tu código de dispositivo
@@ -143,8 +219,8 @@ export function ActivationScreen({
               </div>
             </div>
             <p className="mt-3 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-              Copia este código y envíalo al administrador para activar tu licencia en este
-              dispositivo.
+              Envía este código al administrador para recibir tu clave de activación offline
+              vinculada exclusivamente a tu cuenta y este dispositivo.
             </p>
           </div>
 
@@ -153,7 +229,7 @@ export function ActivationScreen({
               htmlFor="activation-code-input"
               className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400"
             >
-              Código de activación
+              Clave de activación
             </label>
             <div className="mt-1.5 flex flex-col sm:flex-row gap-2.5">
               <div className="relative flex-1">
@@ -163,7 +239,7 @@ export function ActivationScreen({
                   type="text"
                   value={inputCode}
                   onChange={(e) => setInputCode(e.target.value)}
-                  placeholder="ATR-XXXXXX-XXXX-XX"
+                  placeholder="ACT-XXXXX-XXXXX"
                   className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 pl-9 pr-3 py-2 text-sm chord-font uppercase tracking-wide text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                 />
               </div>

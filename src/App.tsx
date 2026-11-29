@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  consumeRedirectAuthResult,
   getAccessToken,
   getCurrentAuthUser,
   googleSignIn,
@@ -19,12 +20,10 @@ import {
   syncPersonalSnapshotIncremental,
   unblockGroupDeviceInFirestore,
 } from './services/firebaseDb';
-import {
-  buildGroupInviteUrl,
-  verifyDeviceActivationOnline,
-} from './services/googleSheetsPublic';
+import { buildGroupInviteUrl } from './services/googleSheetsPublic';
 import {
   createGroupSpreadsheet,
+  DeviceConflictError,
   enableGroupLinkSharing,
   findOrCreatePersonalSpreadsheet,
   GoogleWorkspaceError,
@@ -33,10 +32,12 @@ import {
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
   saveSpreadsheetSnapshot,
+  syncOrVerifyDriveLicenseConfig,
   type DriveSheetSummary,
 } from './services/googleWorkspace';
 import {
   clearActivationRecord,
+  clearBoundGoogleAccount,
   getBoundGoogleAccount,
   getOrCreateDeviceIdentity,
   hydrateStorageFromIdb,
@@ -47,20 +48,24 @@ import {
   loadOwnedGroupsCache,
   loadPersonalCache,
   loadSavedActivation,
+  loadSavedActivationAsync,
   removeJoinedGroup,
   saveActivationRecord,
   saveBoundGoogleAccount,
   saveGroupCache,
   saveJoinedGroup,
+  saveLastRequestCode,
   saveMemberDisplayName,
   saveOwnedGroupsCache,
   savePersonalCache,
 } from './utils/deviceStorage';
 import {
   checkGroupMemberAccess,
+  deriveDeviceCode,
+  DEVICE_ALREADY_BOUND_ERROR,
   extractSpreadsheetId,
   formatShortPersonName,
-  validateCodeBelongsToDevice,
+  verifyActivationKeyForAccountAndDevice,
 } from './utils/activation';
 import { reconcileAtrilSnapshots } from './utils/syncReconcile';
 import {
@@ -122,6 +127,7 @@ export default function App() {
   // Device activation state
   const [deviceId, setDeviceId] = useState('');
   const [generatedCode, setGeneratedCode] = useState('');
+  const [pendingEmail, setPendingEmail] = useState('');
   const [isActivated, setIsActivated] = useState<boolean>(() =>
     Boolean(loadSavedActivation()?.activated)
   );
@@ -135,6 +141,7 @@ export default function App() {
   const [isAuthBusy, setIsAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const pendingSharedGroupRef = useRef<string | null>(null);
+  const deviceConflictRef = useRef(false);
 
   // Hub & Workspace state (cached offline-first)
   const [existingGroups, setExistingGroups] = useState<DriveSheetSummary[]>(() =>
@@ -367,27 +374,137 @@ export default function App() {
       }
     );
 
+    const resetOnDeviceConflict = async (message: string) => {
+      deviceConflictRef.current = true;
+      clearActivationRecord();
+      await clearBoundGoogleAccount();
+      await logoutGoogle().catch(() => {});
+      if (!mounted) return;
+      setGoogleUser(null);
+      setAccessToken(null);
+      setBoundAccount(null);
+      setPendingEmail('');
+      setGeneratedCode('');
+      setIsActivated(false);
+      setAuthError(message || DEVICE_ALREADY_BOUND_ERROR);
+      setHubError(message || DEVICE_ALREADY_BOUND_ERROR);
+      setStage('google-connect');
+    };
+
+    const tryOpenPendingSharedGroup = async (
+      sharedGroupParam: string,
+      devId: string,
+      loadedBound: BoundGoogleAccount | null,
+      tok: string | null
+    ): Promise<boolean> => {
+      const groupSheetId = extractSpreadsheetId(sharedGroupParam);
+      if (!groupSheetId) return false;
+      const emailForCheck = loadedBound?.email ?? null;
+      const shortMemberName =
+        formatShortPersonName(
+          loadMemberDisplayName() || loadedBound?.displayName || ''
+        ) || 'Integrante';
+      try {
+        const loaded = await loadPublicGroupSpreadsheet(groupSheetId, tok);
+        if (!mounted) return true;
+        const accessCheck = checkGroupMemberAccess(
+          loaded.snapshot.groupAccess,
+          emailForCheck,
+          devId
+        );
+        const serverJoin = await registerDeviceJoinToGroup(
+          groupSheetId,
+          devId,
+          shortMemberName,
+          emailForCheck ?? undefined
+        );
+        if (!accessCheck.allowed || !serverJoin.allowed) {
+          const existingCache = loadGroupCache(groupSheetId);
+          if (existingCache) {
+            saveGroupCache(groupSheetId, {
+              ...existingCache,
+              lastAccessBlocked: true,
+            });
+          }
+          setHubError(
+            serverJoin.reason ??
+              accessCheck.reason ??
+              'El acceso a este grupo está restringido.'
+          );
+          return false;
+        }
+        const cleanName = cleanGroupTitle(loaded.title);
+        saveGroupCache(groupSheetId, {
+          title: cleanName,
+          spreadsheetId: groupSheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${groupSheetId}/edit`,
+          isPublicReadOnly: true,
+          snapshot: loaded.snapshot,
+          updatedAt: new Date().toISOString(),
+          lastAccessBlocked: false,
+        });
+        const updatedJoined = saveJoinedGroup({
+          spreadsheetId: groupSheetId,
+          name: cleanName,
+          inviteLink: window.location.href,
+          lastOpenedAt: new Date().toISOString(),
+        });
+        setJoinedGroups(updatedJoined);
+        setSongs(loaded.snapshot.songs);
+        setRepertorios(loaded.snapshot.repertorios);
+        setRitmosOrder(loaded.snapshot.ritmosOrder);
+        setGroupAccess(loaded.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS);
+        setSession({
+          mode: 'join-group',
+          isAdmin: false,
+          userName: shortMemberName.toUpperCase(),
+          workspaceName: cleanName,
+          spreadsheetId: groupSheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${groupSheetId}/edit`,
+          shareInviteUrl: window.location.href,
+          isPublicReadOnly: true,
+        });
+        pendingSharedGroupRef.current = null;
+        setStage('workspace');
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     const bootstrap = async () => {
-      const [{ deviceId: devId, requestCode }, loadedBound] = await Promise.all([
+      let redirectOutcome: Awaited<ReturnType<typeof consumeRedirectAuthResult>> = null;
+      let redirectAuthError: string | null = null;
+      try {
+        redirectOutcome = await consumeRedirectAuthResult();
+      } catch (err) {
+        redirectAuthError =
+          err instanceof Error
+            ? err.message
+            : 'No se pudo completar el inicio de sesión con Google.';
+      }
+
+      const [{ deviceId: devId }, loadedBound, savedActivation] = await Promise.all([
         getOrCreateDeviceIdentity(),
         loadBoundGoogleAccount(),
+        loadSavedActivationAsync(),
         hydrateStorageFromIdb(),
       ]);
       if (!mounted) return;
       setDeviceId(devId);
-      setGeneratedCode(requestCode);
       setBoundAccount(loadedBound);
       setExistingGroups(loadOwnedGroupsCache());
       setJoinedGroups(loadJoinedGroups());
-
-      const currentAuthUser = getCurrentAuthUser();
-      if (currentAuthUser && currentAuthUser.emailVerified) {
-        void ensureUserProfile(currentAuthUser, devId);
+      if (redirectAuthError) {
+        setAuthError(redirectAuthError);
       }
 
       const params = new URLSearchParams(window.location.search);
       const isAutostartPreview = params.get('autostart') === '1';
       const sharedGroupParam = params.get('grupo') || params.get('sheetId');
+      if (sharedGroupParam) {
+        pendingSharedGroupRef.current = sharedGroupParam;
+      }
 
       if (isAutostartPreview) {
         setSongs([...SEED_SONGS]);
@@ -408,123 +525,172 @@ export default function App() {
         return;
       }
 
-      const saved = loadSavedActivation();
-      if (!saved || saved.deviceId !== devId) {
-        setStage('activation');
-        return;
+      const currentAuthUser = redirectOutcome?.user ?? getCurrentAuthUser();
+      if (currentAuthUser && currentAuthUser.emailVerified) {
+        void ensureUserProfile(currentAuthUser, devId);
       }
 
-      const localCheck = validateCodeBelongsToDevice(saved.requestCode, devId);
-      if (!localCheck.valid) {
-        clearActivationRecord();
-        setStage('activation');
-        return;
-      }
-
-      // Silently re-verify directly against owner's Google Sheet if online (offline tolerant)
-      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-        try {
-          const data = await verifyDeviceActivationOnline(saved.requestCode, devId);
-          if (data.authorized === false && !data.sheetAccessRestricted) {
-            clearActivationRecord();
-            if (mounted) setStage('activation');
-            return;
-          }
-        } catch {
-          // Offline tolerance if already activated on this device
+      // 1) Returning from signInWithRedirect OAuth flow
+      if (redirectOutcome?.user) {
+        const signedEmail = (redirectOutcome.user.email || '').trim().toLowerCase();
+        if (
+          loadedBound &&
+          signedEmail &&
+          signedEmail !== loadedBound.email.toLowerCase()
+        ) {
+          await logoutGoogle().catch(() => {});
+          if (!mounted) return;
+          setGoogleUser(null);
+          setAccessToken(null);
+          setAuthError(
+            `Este dispositivo está bloqueado y vinculado únicamente a ${loadedBound.email}. No se permite cambiar de cuenta.`
+          );
+          setStage(savedActivation?.activated ? 'hub' : 'google-connect');
+          return;
         }
-      }
 
-      const tok = await getAccessToken();
-      if (sharedGroupParam) {
-        pendingSharedGroupRef.current = sharedGroupParam;
-      }
+        if (signedEmail) {
+          const devCode = await deriveDeviceCode(signedEmail, devId);
+          saveLastRequestCode(devCode);
+          if (!mounted) return;
+          setGeneratedCode(devCode);
+          setPendingEmail(signedEmail);
 
-      // Google account must be bound once after activation; once bound, never return to google-connect
-      if (!loadedBound && !tok) {
-        if (mounted) setStage('google-connect');
-        return;
-      }
+          const hasValidOfflineLicense = Boolean(
+            savedActivation?.activated &&
+              savedActivation.deviceId === devId &&
+              savedActivation.activationKey &&
+              (
+                await verifyActivationKeyForAccountAndDevice({
+                  activationKey: savedActivation.activationKey,
+                  email: signedEmail,
+                  deviceId: devId,
+                })
+              ).valid
+          );
 
-      if (sharedGroupParam) {
-        const groupSheetId = extractSpreadsheetId(sharedGroupParam);
-        if (groupSheetId) {
-          const emailForCheck = loadedBound?.email ?? null;
-          const shortMemberName =
-            formatShortPersonName(
-              loadMemberDisplayName() || loadedBound?.displayName || ''
-            ) || 'Integrante';
-          try {
-            const loaded = await loadPublicGroupSpreadsheet(groupSheetId, tok);
-            if (!mounted) return;
-            const accessCheck = checkGroupMemberAccess(
-              loaded.snapshot.groupAccess,
-              emailForCheck,
-              devId
-            );
-            const serverJoin = await registerDeviceJoinToGroup(
-              groupSheetId,
-              devId,
-              shortMemberName,
-              emailForCheck ?? undefined
-            );
-            if (!accessCheck.allowed || !serverJoin.allowed) {
-              const existingCache = loadGroupCache(groupSheetId);
-              if (existingCache) {
-                saveGroupCache(groupSheetId, {
-                  ...existingCache,
-                  lastAccessBlocked: true,
-                });
+          const tok = redirectOutcome.accessToken;
+          if (tok && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+            try {
+              await syncOrVerifyDriveLicenseConfig(tok, {
+                deviceId: devId,
+                email: signedEmail,
+                deviceCode: devCode,
+                writeIfMissing: hasValidOfflineLicense,
+              });
+            } catch (err) {
+              if (err instanceof DeviceConflictError) {
+                await resetOnDeviceConflict(err.message);
+                return;
               }
-              setHubError(
-                serverJoin.reason ??
-                  accessCheck.reason ??
-                  'El acceso a este grupo está restringido.'
-              );
-            } else {
-              const cleanName = cleanGroupTitle(loaded.title);
-              saveGroupCache(groupSheetId, {
-                title: cleanName,
-                spreadsheetId: groupSheetId,
-                spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${groupSheetId}/edit`,
-                isPublicReadOnly: true,
-                snapshot: loaded.snapshot,
-                updatedAt: new Date().toISOString(),
-                lastAccessBlocked: false,
-              });
-              const updatedJoined = saveJoinedGroup({
-                spreadsheetId: groupSheetId,
-                name: cleanName,
-                inviteLink: window.location.href,
-                lastOpenedAt: new Date().toISOString(),
-              });
-              setJoinedGroups(updatedJoined);
-              setSongs(loaded.snapshot.songs);
-              setRepertorios(loaded.snapshot.repertorios);
-              setRitmosOrder(loaded.snapshot.ritmosOrder);
-              setGroupAccess(loaded.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS);
-              setSession({
-                mode: 'join-group',
-                isAdmin: false,
-                userName: shortMemberName.toUpperCase(),
-                workspaceName: cleanName,
-                spreadsheetId: groupSheetId,
-                spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${groupSheetId}/edit`,
-                shareInviteUrl: window.location.href,
-                isPublicReadOnly: true,
-              });
-              pendingSharedGroupRef.current = null;
-              setStage('workspace');
+            }
+          }
+
+          if (!mounted) return;
+          setGoogleUser(redirectOutcome.user);
+          setAccessToken(tok);
+
+          if (hasValidOfflineLicense) {
+            let activeBound = loadedBound;
+            if (!activeBound) {
+              activeBound = {
+                email: signedEmail,
+                displayName: redirectOutcome.user.displayName || signedEmail,
+                boundAt: new Date().toISOString(),
+              };
+              await saveBoundGoogleAccount(activeBound);
+              if (mounted) setBoundAccount(activeBound);
+            }
+            if (mounted) setIsActivated(true);
+            if (tok && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+              try {
+                const driveGroups = await listUserGroupSpreadsheets(tok);
+                const firestoreGroups = await loadOwnedGroupsFromFirestore(
+                  redirectOutcome.user.uid
+                ).catch(() => []);
+                const groupMap = new Map<string, DriveSheetSummary>();
+                for (const g of firestoreGroups) groupMap.set(g.id, g);
+                for (const g of driveGroups) groupMap.set(g.id, g);
+                const groups = Array.from(groupMap.values());
+                if (mounted) setExistingGroups(groups);
+                saveOwnedGroupsCache(groups);
+              } catch {
+                // Keep cached groups offline
+              }
+            }
+            if (sharedGroupParam && (await tryOpenPendingSharedGroup(sharedGroupParam, devId, activeBound, tok))) {
               return;
             }
-          } catch {
-            // Fall through to hub (or offline cache if user taps from hub)
+            if (mounted) setStage('hub');
+            return;
           }
+
+          setIsActivated(false);
+          setStage('activation');
+          return;
         }
       }
 
+      // 2) Normal boot: check offline-valid license bound to (email + deviceId)
+      if (savedActivation?.activated && savedActivation.deviceId === devId && loadedBound) {
+        const offlineCheck = await verifyActivationKeyForAccountAndDevice({
+          activationKey: savedActivation.activationKey || '',
+          email: loadedBound.email,
+          deviceId: devId,
+        });
+
+        if (offlineCheck.valid) {
+          saveLastRequestCode(offlineCheck.deviceCode);
+          if (!mounted) return;
+          setGeneratedCode(offlineCheck.deviceCode);
+          setPendingEmail(loadedBound.email);
+          setIsActivated(true);
+
+          const tok = await getAccessToken();
+          if (tok && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+            try {
+              await syncOrVerifyDriveLicenseConfig(tok, {
+                deviceId: devId,
+                email: loadedBound.email,
+                deviceCode: offlineCheck.deviceCode,
+                writeIfMissing: true,
+              });
+            } catch (err) {
+              if (err instanceof DeviceConflictError) {
+                await resetOnDeviceConflict(err.message);
+                return;
+              }
+            }
+          }
+
+          if (sharedGroupParam && (await tryOpenPendingSharedGroup(sharedGroupParam, devId, loadedBound, tok))) {
+            return;
+          }
+          if (mounted) setStage('hub');
+          return;
+        }
+
+        // Tampered or legacy incompatible local record: require activation for bound account
+        clearActivationRecord();
+        if (mounted) setIsActivated(false);
+      }
+
+      // 3) Bound Google account exists without active license -> deterministic ActivationScreen
+      if (loadedBound?.email) {
+        const devCode = await deriveDeviceCode(loadedBound.email, devId);
+        saveLastRequestCode(devCode);
+        if (!mounted) return;
+        setGeneratedCode(devCode);
+        setPendingEmail(loadedBound.email);
+        setIsActivated(false);
+        setStage('activation');
+        return;
+      }
+
+      // 4) Fresh device -> start at Google Connect first so email + Drive license lock can be verified
       if (mounted) {
-        setStage('hub');
+        setIsActivated(false);
+        setStage('google-connect');
       }
     };
 
@@ -581,107 +747,193 @@ export default function App() {
     }
   };
 
+  const handleDeviceConflict = useCallback(async (message?: string) => {
+    deviceConflictRef.current = true;
+    clearActivationRecord();
+    await clearBoundGoogleAccount();
+    await logoutGoogle().catch(() => {});
+    setGoogleUser(null);
+    setAccessToken(null);
+    setBoundAccount(null);
+    setPendingEmail('');
+    setGeneratedCode('');
+    setIsActivated(false);
+    setSession(null);
+    const conflictMsg = message || DEVICE_ALREADY_BOUND_ERROR;
+    setAuthError(conflictMsg);
+    setHubError(conflictMsg);
+    setStage('google-connect');
+  }, []);
+
+  const handleSwitchPendingAccount = useCallback(async () => {
+    await logoutGoogle().catch(() => {});
+    setGoogleUser(null);
+    setAccessToken(null);
+    setPendingEmail('');
+    setGeneratedCode('');
+    setAuthError(null);
+    setStage('google-connect');
+  }, []);
+
   const handleGoogleSignIn = async (): Promise<string | null> => {
     setAuthError(null);
     setHubError(null);
+    deviceConflictRef.current = false;
     setIsAuthBusy(true);
     try {
       const existingBound = boundAccount ?? (await loadBoundGoogleAccount());
-      const result = await googleSignIn(existingBound?.email);
-      if (result) {
-        const signedEmail = (result.user.email || '').trim().toLowerCase();
-        if (
-          existingBound &&
-          signedEmail &&
-          signedEmail !== existingBound.email.toLowerCase()
-        ) {
-          await logoutGoogle();
-          setGoogleUser(null);
-          setAccessToken(null);
-          setAuthError(
-            `Este dispositivo está bloqueado y vinculado únicamente a ${existingBound.email}. No se permite cambiar de cuenta.`
-          );
+      const activeDeviceId = deviceId || (await getOrCreateDeviceIdentity()).deviceId;
+      if (!deviceId) setDeviceId(activeDeviceId);
+
+      const outcome = await googleSignIn(existingBound?.email || pendingEmail || undefined);
+      if (!outcome || outcome.status === 'redirecting') {
+        return null;
+      }
+
+      const signedUser = outcome.user;
+      const token = outcome.accessToken;
+      if (!signedUser || !token) {
+        return null;
+      }
+
+      const signedEmail = (signedUser.email || '').trim().toLowerCase();
+      if (!signedEmail) {
+        await logoutGoogle().catch(() => {});
+        setAuthError('No se pudo leer el correo de la cuenta de Google.');
+        return null;
+      }
+
+      if (
+        existingBound &&
+        signedEmail !== existingBound.email.toLowerCase()
+      ) {
+        await logoutGoogle().catch(() => {});
+        setGoogleUser(null);
+        setAccessToken(null);
+        setAuthError(
+          `Este dispositivo está bloqueado y vinculado únicamente a ${existingBound.email}. No se permite cambiar de cuenta.`
+        );
+        return null;
+      }
+
+      const devCode = await deriveDeviceCode(signedEmail, activeDeviceId);
+      saveLastRequestCode(devCode);
+      setGeneratedCode(devCode);
+      setPendingEmail(signedEmail);
+
+      const savedActivation = await loadSavedActivationAsync();
+      const hasValidOfflineLicense = Boolean(
+        savedActivation?.activated &&
+          savedActivation.deviceId === activeDeviceId &&
+          savedActivation.activationKey &&
+          (
+            await verifyActivationKeyForAccountAndDevice({
+              activationKey: savedActivation.activationKey,
+              email: signedEmail,
+              deviceId: activeDeviceId,
+            })
+          ).valid
+      );
+
+      // Strict 1-account = 1-device anti-sharing check in user's Google Drive (ATRIL/atril_config_licencia.json)
+      try {
+        await syncOrVerifyDriveLicenseConfig(token, {
+          deviceId: activeDeviceId,
+          email: signedEmail,
+          deviceCode: devCode,
+          writeIfMissing: hasValidOfflineLicense,
+        });
+      } catch (err) {
+        if (err instanceof DeviceConflictError) {
+          await handleDeviceConflict(err.message);
           return null;
         }
-
-        if (!existingBound && signedEmail) {
-          const newBound: BoundGoogleAccount = {
-            email: signedEmail,
-            displayName: result.user.displayName || signedEmail,
-            boundAt: new Date().toISOString(),
-          };
-          await saveBoundGoogleAccount(newBound);
-          setBoundAccount(newBound);
-        }
-
-        setGoogleUser(result.user);
-        setAccessToken(result.accessToken);
-        await ensureUserProfile(result.user, deviceId || 'DEV-LOCAL');
-
-        // Equalize any cached personal snapshot (two-way merge between offline edits, Sheets & Firestore)
-        const personalCached = loadPersonalCache();
-        if (personalCached?.spreadsheetId) {
-          try {
-            const loaded = await loadSpreadsheetSnapshot(
-              result.accessToken,
-              personalCached.spreadsheetId
-            );
-            const { merged, needsCloudPush } = reconcileAtrilSnapshots({
-              base: personalCached.syncedSnapshot,
-              local: personalCached.snapshot,
-              cloud: loaded.snapshot,
-              hasLocalPendingChanges: Boolean(personalCached.pendingSync),
-            });
-            if (needsCloudPush) {
-              await saveSpreadsheetSnapshot(
-                result.accessToken,
-                personalCached.spreadsheetId,
-                merged
-              );
-            }
-            await syncPersonalSnapshotIncremental({
-              uid: result.user.uid,
-              deviceId: deviceId || 'DEV-LOCAL',
-              title: 'Mi Repertorio',
-              spreadsheetId: personalCached.spreadsheetId,
-              spreadsheetUrl: personalCached.spreadsheetUrl,
-              prevSnapshot: lastFirestoreBaselineRef.current[`personal:${result.user.uid}`] ?? null,
-              nextSnapshot: merged,
-            });
-            lastFirestoreBaselineRef.current[`personal:${result.user.uid}`] = merged;
-            savePersonalCache({
-              ...personalCached,
-              snapshot: merged,
-              syncedSnapshot: merged,
-              updatedAt: new Date().toISOString(),
-              pendingSync: false,
-            });
-          } catch {
-            // Keep offline cache safely if transient network failure occurs
-          }
-        }
-
-        const driveGroups = await listUserGroupSpreadsheets(result.accessToken);
-        const firestoreGroups = await loadOwnedGroupsFromFirestore(result.user.uid).catch(() => []);
-        const groupMap = new Map<string, DriveSheetSummary>();
-        for (const g of firestoreGroups) groupMap.set(g.id, g);
-        for (const g of driveGroups) groupMap.set(g.id, g);
-        const groups = Array.from(groupMap.values());
-        setExistingGroups(groups);
-        saveOwnedGroupsCache(groups);
-
-        if (stage === 'google-connect') {
-          if (pendingSharedGroupRef.current) {
-            const pendingParam = pendingSharedGroupRef.current;
-            pendingSharedGroupRef.current = null;
-            void handleJoinGroup(pendingParam);
-          } else {
-            setStage('hub');
-          }
-        }
-        return result.accessToken;
+        // Transient network hiccup when already licensed locally: continue cleanly
       }
-      return null;
+
+      setGoogleUser(signedUser);
+      setAccessToken(token);
+      await ensureUserProfile(signedUser, activeDeviceId || 'DEV-LOCAL');
+
+      if (!hasValidOfflineLicense) {
+        setIsActivated(false);
+        setStage('activation');
+        return token;
+      }
+
+      if (!existingBound) {
+        const newBound: BoundGoogleAccount = {
+          email: signedEmail,
+          displayName: signedUser.displayName || signedEmail,
+          boundAt: new Date().toISOString(),
+        };
+        await saveBoundGoogleAccount(newBound);
+        setBoundAccount(newBound);
+      }
+      setIsActivated(true);
+
+      // Equalize any cached personal snapshot (two-way merge between offline edits, Sheets & Firestore)
+      const personalCached = loadPersonalCache();
+      if (personalCached?.spreadsheetId) {
+        try {
+          const loaded = await loadSpreadsheetSnapshot(
+            token,
+            personalCached.spreadsheetId
+          );
+          const { merged, needsCloudPush } = reconcileAtrilSnapshots({
+            base: personalCached.syncedSnapshot,
+            local: personalCached.snapshot,
+            cloud: loaded.snapshot,
+            hasLocalPendingChanges: Boolean(personalCached.pendingSync),
+          });
+          if (needsCloudPush) {
+            await saveSpreadsheetSnapshot(
+              token,
+              personalCached.spreadsheetId,
+              merged
+            );
+          }
+          await syncPersonalSnapshotIncremental({
+            uid: signedUser.uid,
+            deviceId: activeDeviceId || 'DEV-LOCAL',
+            title: 'Mi Repertorio',
+            spreadsheetId: personalCached.spreadsheetId,
+            spreadsheetUrl: personalCached.spreadsheetUrl,
+            prevSnapshot: lastFirestoreBaselineRef.current[`personal:${signedUser.uid}`] ?? null,
+            nextSnapshot: merged,
+          });
+          lastFirestoreBaselineRef.current[`personal:${signedUser.uid}`] = merged;
+          savePersonalCache({
+            ...personalCached,
+            snapshot: merged,
+            syncedSnapshot: merged,
+            updatedAt: new Date().toISOString(),
+            pendingSync: false,
+          });
+        } catch {
+          // Keep offline cache safely if transient network failure occurs
+        }
+      }
+
+      const driveGroups = await listUserGroupSpreadsheets(token);
+      const firestoreGroups = await loadOwnedGroupsFromFirestore(signedUser.uid).catch(() => []);
+      const groupMap = new Map<string, DriveSheetSummary>();
+      for (const g of firestoreGroups) groupMap.set(g.id, g);
+      for (const g of driveGroups) groupMap.set(g.id, g);
+      const groups = Array.from(groupMap.values());
+      setExistingGroups(groups);
+      saveOwnedGroupsCache(groups);
+
+      if (stage === 'google-connect') {
+        if (pendingSharedGroupRef.current) {
+          const pendingParam = pendingSharedGroupRef.current;
+          pendingSharedGroupRef.current = null;
+          void handleJoinGroup(pendingParam);
+        } else {
+          setStage('hub');
+        }
+      }
+      return token;
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'No se pudo conectar la cuenta de Google.';
@@ -692,15 +944,55 @@ export default function App() {
     }
   };
 
-  const handleActivated = (code: string) => {
+  const handleActivated = async ({
+    deviceCode,
+    activationKey,
+    driveSynced,
+  }: {
+    deviceCode: string;
+    activationKey: string;
+    driveSynced: boolean;
+  }) => {
+    const activeEmail = (
+      pendingEmail ||
+      boundAccount?.email ||
+      googleUser?.email ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+
     saveActivationRecord({
       deviceId,
-      requestCode: code,
+      requestCode: deviceCode,
+      email: activeEmail || undefined,
+      activationKey,
+      driveSynced,
       activated: true,
       activatedAt: new Date().toISOString(),
     });
+    saveLastRequestCode(deviceCode);
+    setGeneratedCode(deviceCode);
+
+    if (activeEmail && (!boundAccount || boundAccount.email.toLowerCase() !== activeEmail)) {
+      const lockedAccount: BoundGoogleAccount = {
+        email: activeEmail,
+        displayName: googleUser?.displayName || boundAccount?.displayName || activeEmail,
+        boundAt: boundAccount?.boundAt || new Date().toISOString(),
+      };
+      await saveBoundGoogleAccount(lockedAccount);
+      setBoundAccount(lockedAccount);
+    }
+
     setIsActivated(true);
-    setStage(boundAccount || accessToken ? 'hub' : 'google-connect');
+
+    if (pendingSharedGroupRef.current) {
+      const pendingParam = pendingSharedGroupRef.current;
+      pendingSharedGroupRef.current = null;
+      void handleJoinGroup(pendingParam);
+      return;
+    }
+    setStage('hub');
   };
 
   const handleOpenPersonal = async () => {
@@ -804,6 +1096,9 @@ export default function App() {
     // Online-first sync: obtain or reuse Google Drive token immediately; fallback to offline cache only if cancelled/blocked
     if (!token) {
       token = await handleGoogleSignIn();
+      if (deviceConflictRef.current) {
+        return;
+      }
       if (!token) {
         if (openFromOfflinePersonalCache()) {
           return;
@@ -949,6 +1244,7 @@ export default function App() {
     let token = accessToken;
     if (!token) {
       token = await handleGoogleSignIn();
+      if (deviceConflictRef.current) return;
       if (!token) {
         setHubError('Conecta tu cuenta de Google para crear un grupo en tu Drive.');
         return;
@@ -1131,6 +1427,7 @@ export default function App() {
 
     if (!token) {
       token = await handleGoogleSignIn();
+      if (deviceConflictRef.current) return;
       if (!token) {
         if (openFromGroupCache()) return;
         return;
@@ -1607,6 +1904,7 @@ export default function App() {
         if (!token) {
           token = await handleGoogleSignIn();
         }
+        if (deviceConflictRef.current) return;
         if (token) {
           const cached =
             session.mode === 'personal'
@@ -1653,7 +1951,7 @@ export default function App() {
       if (!token) {
         token = await handleGoogleSignIn();
       }
-      if (!token) return;
+      if (deviceConflictRef.current || !token) return;
 
       const personalCached = loadPersonalCache();
       if (personalCached?.spreadsheetId) {
@@ -2081,10 +2379,24 @@ export default function App() {
       {stage === 'activation' && (
         <ActivationScreen
           deviceId={deviceId}
+          userEmail={pendingEmail || boundAccount?.email || googleUser?.email || ''}
           generatedCode={generatedCode}
+          accessToken={accessToken}
           isDark={isDark}
           onToggleTheme={() => setIsDark((d) => !d)}
-          onActivated={handleActivated}
+          onActivated={(payload) => {
+            void handleActivated(payload);
+          }}
+          onDeviceConflict={(msg) => {
+            void handleDeviceConflict(msg);
+          }}
+          onSwitchAccount={
+            !boundAccount
+              ? () => {
+                  void handleSwitchPendingAccount();
+                }
+              : undefined
+          }
         />
       )}
 

@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="es" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Política de Privacidad — ATRIL</title>
+    <meta
+      name="description"
+      content="Política de privacidad de ATRIL: uso exclusivo del permiso mínimo Google Drive (drive.file) para guardar los repertorios y canciones creados por el usuario."
+    />
+    <meta name="theme-color" content="#020617" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
+        background-color: #020617;
+        color: #e2e8f0;
+        line-height: 1.65;
+        padding: 24px 16px 48px;
+      }
+      .container {
+        max-width: 760px;
+        margin: 0 auto;
+        background-color: #0f172a;
+        border: 1px solid #1e293b;
+        border-radius: 20px;
+        padding: 28px 24px;
+        box-shadow: 0 20px 45px rgba(2, 6, 23, 0.55);
+      }
+      @media (min-width: 640px) {
+        .container {
+          padding: 40px;
+        }
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+        border-bottom: 1px solid #1e293b;
+        padding-bottom: 18px;
+        margin-bottom: 24px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .badge {
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+        background-color: #2563eb;
+        color: #ffffff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 800;
+        font-size: 18px;
+        flex-shrink: 0;
+      }
+      h1 {
+        margin: 0;
+        font-size: 1.35rem;
+        color: #f8fafc;
+      }
+      .subtitle {
+        margin: 2px 0 0;
+        font-size: 0.85rem;
+        color: #94a3b8;
+      }
+      .back-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 14px;
+        border-radius: 10px;
+        background-color: #1e293b;
+        border: 1px solid #334155;
+        color: #e2e8f0;
+        text-decoration: none;
+        font-size: 0.85rem;
+        font-weight: 600;
+      }
+      .back-link:hover {
+        background-color: #334155;
+      }
+      h2 {
+        margin: 24px 0 8px;
+        font-size: 1.05rem;
+        color: #60a5fa;
+      }
+      p,
+      li {
+        font-size: 0.94rem;
+        color: #cbd5e1;
+      }
+      ul {
+        padding-left: 20px;
+        margin: 8px 0 14px;
+      }
+      li {
+        margin-bottom: 6px;
+      }
+      .scope-box {
+        background-color: #020617;
+        border: 1px solid #1e3a8a;
+        border-radius: 12px;
+        padding: 14px 16px;
+        margin: 14px 0;
+      }
+      .scope-box code {
+        color: #93c5fd;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.86rem;
+        word-break: break-all;
+      }
+      .footer {
+        margin-top: 28px;
+        padding-top: 16px;
+        border-top: 1px solid #1e293b;
+        font-size: 0.82rem;
+        color: #94a3b8;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="container">
+      <div class="header">
+        <div class="brand">
+          <div class="badge" aria-hidden="true">♪</div>
+          <div>
+            <h1>Política de Privacidad — ATRIL</h1>
+            <p class="subtitle">Última actualización: noviembre de 2026</p>
+          </div>
+        </div>
+        <a class="back-link" href="./">Volver a ATRIL</a>
+      </div>
+
+      <p>
+        En <strong>ATRIL</strong> respetamos tu privacidad y aplicamos el principio de mínimo
+        privilegio en el acceso a tu cuenta de Google. La aplicación funciona de manera estática en
+        tu navegador y no vende, alquila ni comparte tu información con terceros.
+      </p>
+
+      <h2>1. Uso exclusivo del permiso mínimo de Google Drive (<code>drive.file</code>)</h2>
+      <div class="scope-box">
+        <strong>Permiso solicitado:</strong><br />
+        <code>https://www.googleapis.com/auth/drive.file</code>
+      </div>
+      <p>
+        ATRIL solicita únicamente el alcance mínimo <strong>drive.file</strong> para acceder de forma
+        exclusiva a los archivos y carpetas creados o abiertos por la propia aplicación dentro de tu
+        Google Drive. Específicamente, se utiliza para:
+      </p>
+      <ul>
+        <li>
+          Guardar y leer las canciones, letras, acordes y repertorios personales o grupales creados
+          por ti en tu propio Google Drive.
+        </li>
+        <li>
+          Guardar y verificar el archivo de configuración de licencia de tu dispositivo dentro de la
+          carpeta de ATRIL en tu Google Drive (<code>atril_config_licencia.json</code>), con el fin de
+          proteger la vinculación de 1 cuenta = 1 dispositivo.
+        </li>
+      </ul>
+      <p>
+        <strong>ATRIL nunca lee, explora, modifica ni elimina</strong> otros archivos, fotos o
+        documentos existentes en tu Google Drive que no hayan sido creados por la aplicación.
+      </p>
+
+      <h2>2. Información de cuenta y dispositivo</h2>
+      <ul>
+        <li>
+          <strong>Correo y nombre de Google:</strong> se utilizan únicamente para identificar tu
+          sesión dentro de ATRIL, vincular tu dispositivo autorizado y mostrar el nombre de
+          usuario o integrante en tus repertorios.
+        </li>
+        <li>
+          <strong>Identificador de dispositivo (<code>deviceId</code>):</strong> se genera y
+          almacena localmente en tu navegador (<code>localStorage</code> e <code>IndexedDB</code>)
+          para permitir el funcionamiento sin conexión y validar la licencia del dispositivo.
+        </li>
+        <li>
+          <strong>Tokens de acceso:</strong> el token de sesión de Google se mantiene únicamente en
+          memoria temporal mientras usas la aplicación y nunca se transmite a servidores propios ni
+          a terceros publicitarios.
+        </li>
+      </ul>
+
+      <h2>3. Sin recopilación ni compartición con terceros</h2>
+      <p>
+        ATRIL no recopila datos con fines publicitarios, de perfilado ni de análisis comercial, y no
+        comparte información de tu cuenta ni el contenido de tu Google Drive con terceros. El uso que
+        ATRIL hace de la información recibida de las APIs de Google cumple con la
+        <em>Política de Datos de Usuario de los Servicios API de Google</em>, incluidos los
+        requisitos de Uso Limitado (Limited Use).
+      </p>
+
+      <h2>4. Almacenamiento offline y control del usuario</h2>
+      <p>
+        Tus canciones y repertorios se almacenan en caché local en tu navegador para funcionar sin
+        conexión y se sincronizan directamente con los archivos de ATRIL en tu Google Drive. Puedes
+        revocar el acceso de ATRIL en cualquier momento desde la configuración de seguridad de tu
+        cuenta de Google y eliminar los archivos creados por la aplicación directamente en tu Google
+        Drive.
+      </p>
+
+      <h2>5. Contacto y soporte</h2>
+      <p>
+        Si tienes preguntas sobre esta Política de Privacidad o sobre el uso de tus datos en ATRIL,
+        puedes escribirnos por WhatsApp al <strong>+591 64117161</strong> o a través del correo de
+        soporte del administrador de tu licencia.
+      </p>
+
+      <div class="footer">
+        ATRIL — Cancionero y gestión de repertorios musicales. Acceso público sin requerimiento de
+        inicio de sesión.
+      </div>
+    </main>
+  </body>
+</html>

@@ -16,6 +16,7 @@ export default defineConfig(() => {
         manifest: false,
         includeAssets: [
           'manifest.json',
+          'privacy.html',
           'icon.svg',
           'icon-maskable.svg',
           'apple-touch-icon.png',
@@ -28,6 +29,7 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           navigateFallback: 'index.html',
+          navigateFallbackDenylist: [/privacy\.html/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
