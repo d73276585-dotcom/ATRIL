@@ -6,6 +6,9 @@ import {
   parseCsvRows,
   evaluateSheetActivationRows,
   extractSpreadsheetId,
+  extractShareGroupPayload,
+  encodeGroupShareToken,
+  decodeGroupShareToken,
   checkGroupMemberAccess,
   formatShortPersonName,
   getGlobalSingerStorageKey,
@@ -341,5 +344,37 @@ test('dedupeGroupSummaries removes duplicates by ID or normalized name and prefe
   const matchById = findMatchingGroupByNameOrId(deduped, 'grp_1732800099_cd34');
   assert.equal(matchById?.id, 'grp_1732800099_cd34');
 });
+
+test('encodeGroupShareToken obfuscates group ID and name while extractShareGroupPayload keeps backward compatibility', () => {
+  const sheetId = '1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE';
+  const token = encodeGroupShareToken({
+    spreadsheetId: sheetId,
+    groupName: 'BANDA NORTE',
+  });
+
+  assert.ok(token.startsWith('at1_'));
+  assert.equal(token.includes(sheetId), false);
+  assert.equal(token.includes('BANDA'), false);
+
+  const decoded = decodeGroupShareToken(token);
+  assert.deepEqual(decoded, {
+    spreadsheetId: sheetId,
+    groupName: 'BANDA NORTE',
+  });
+
+  const githubPagesUrl = `https://usuario.github.io/atril/?g=${token}`;
+  assert.equal(extractSpreadsheetId(githubPagesUrl), sheetId);
+  assert.deepEqual(extractShareGroupPayload(githubPagesUrl), {
+    spreadsheetId: sheetId,
+    groupName: 'BANDA NORTE',
+  });
+
+  // Backward compatibility with legacy ?grupo= links
+  const legacyUrl = `https://usuario.github.io/atril/?grupo=${sheetId}`;
+  assert.equal(extractSpreadsheetId(legacyUrl), sheetId);
+  assert.equal(extractSpreadsheetId(token), sheetId);
+  assert.equal(decodeGroupShareToken('invalid-token'), null);
+});
+
 
 

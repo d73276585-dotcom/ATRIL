@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildGroupInviteUrl,
   buildPublicSheetCsvUrl,
   extractSpreadsheetTitleFromHtml,
   isInvalidSheetCsvResponse,
 } from './googleSheetsPublic';
+import { extractShareGroupPayload } from '../utils/activation';
 
 test('buildPublicSheetCsvUrl formats gviz CSV URLs with and without tab names', () => {
   assert.equal(
@@ -39,3 +41,19 @@ test('extractSpreadsheetTitleFromHtml cleans Google Sheets suffix and ignores si
   );
   assert.equal(extractSpreadsheetTitleFromHtml('<title>Google Sheets - Sign in</title>'), null);
 });
+
+test('buildGroupInviteUrl generates obfuscated ?g= link without plaintext ID or group name', () => {
+  const sheetId = '1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE';
+  const inviteUrl = buildGroupInviteUrl(sheetId, 'Grupo: Banda Norte - Atril');
+
+  assert.ok(inviteUrl.startsWith('./?g=at1_'));
+  assert.equal(inviteUrl.includes('grupo='), false);
+  assert.equal(inviteUrl.includes(sheetId), false);
+  assert.equal(inviteUrl.toUpperCase().includes('BANDA'), false);
+
+  assert.deepEqual(extractShareGroupPayload(inviteUrl), {
+    spreadsheetId: sheetId,
+    groupName: 'BANDA NORTE',
+  });
+});
+

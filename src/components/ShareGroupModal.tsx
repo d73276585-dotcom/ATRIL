@@ -32,7 +32,7 @@ interface ShareGroupModalProps {
   hasLiveToken?: boolean;
   joinedDevices: GroupDeviceEntry[];
   blockedDevices: GroupDeviceEntry[];
-  onRefreshAccessLists: () => Promise<void>;
+  onRefreshAccessLists: (forceRefresh?: boolean) => Promise<void>;
   onEnablePublicSharing: () => Promise<void>;
   onSyncNow?: () => Promise<void>;
   onBlockDevice: (device: GroupDeviceEntry) => void;
@@ -81,7 +81,7 @@ export function ShareGroupModal({
   useEffect(() => {
     if (!isOpen) return;
     setIsRefreshing(true);
-    onRefreshAccessLists()
+    onRefreshAccessLists(false)
       .catch(() => {})
       .finally(() => setIsRefreshing(false));
   }, [isOpen, onRefreshAccessLists]);
@@ -90,7 +90,7 @@ export function ShareGroupModal({
 
   const isPendingDrive = isLocalPendingGroupId(spreadsheetId);
   const cleanName = formatGroupDisplayName(groupName) || 'GRUPO';
-  const inviteUrl = buildGroupInviteUrl(spreadsheetId);
+  const inviteUrl = buildGroupInviteUrl(spreadsheetId, cleanName);
   const sheetLink =
     spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit?usp=sharing`;
 
@@ -111,7 +111,7 @@ export function ShareGroupModal({
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
     try {
-      await onRefreshAccessLists();
+      await onRefreshAccessLists(true);
     } finally {
       setIsRefreshing(false);
     }

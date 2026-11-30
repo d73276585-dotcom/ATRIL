@@ -428,16 +428,141 @@ export function evaluateSheetActivationRows(
   };
 }
 
-export function extractSpreadsheetId(input: string): string | null {
+const SHARE_TOKEN_PREFIX = 'at1_';
+const SHARE_MASK_KEY = [
+  0x41, 0x74, 0x72, 0x69, 0x6c, 0x2d, 0x47, 0x72,
+  0x75, 0x70, 0x6f, 0x2d, 0x32, 0x30, 0x32, 0x36,
+];
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const base64 =
+    typeof btoa === 'function'
+      ? btoa(binary)
+      : Buffer.from(bytes).toString('base64');
+  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(input: string): Uint8Array | null {
+  try {
+    let base64 = input.replace(/-/g, '+').replace(/_/g, '/');
+    while (base64.length % 4 !== 0) {
+      base64 += '=';
+    }
+    if (typeof atob === 'function') {
+      const binary = atob(base64);
+      const out = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        out[i] = binary.charCodeAt(i);
+      }
+      return out;
+    }
+    return new Uint8Array(Buffer.from(base64, 'base64'));
+  } catch {
+    return null;
+  }
+}
+
+function isValidSheetIdCandidate(value: string): boolean {
+  return (
+    /^[a-zA-Z0-9_-]{20,80}$/.test(value) ||
+    value.startsWith('demo-group-sheet')
+  );
+}
+
+export interface GroupSharePayload {
+  spreadsheetId: string;
+  groupName?: string;
+}
+
+export function encodeGroupShareToken(payload: GroupSharePayload): string {
+  const cleanId = payload.spreadsheetId.trim();
+  const cleanName = payload.groupName?.trim();
+  const compact: { i: string; n?: string } = cleanName
+    ? { i: cleanId, n: cleanName.slice(0, 80) }
+    : { i: cleanId };
+  const rawBytes = new TextEncoder().encode(JSON.stringify(compact));
+  const masked = new Uint8Array(rawBytes.length);
+  for (let i = 0; i < rawBytes.length; i++) {
+    masked[i] =
+      (rawBytes[i] ^ SHARE_MASK_KEY[i % SHARE_MASK_KEY.length] ^ ((i * 31) & 0xff)) & 0xff;
+  }
+  return `${SHARE_TOKEN_PREFIX}${bytesToBase64Url(masked)}`;
+}
+
+export function decodeGroupShareToken(token: string): GroupSharePayload | null {
+  const trimmed = token.trim();
+  if (!trimmed.startsWith(SHARE_TOKEN_PREFIX)) {
+    return null;
+  }
+  const encodedBody = trimmed.slice(SHARE_TOKEN_PREFIX.length);
+  if (!encodedBody) return null;
+  const masked = base64UrlToBytes(encodedBody);
+  if (!masked || masked.length === 0) return null;
+
+  const rawBytes = new Uint8Array(masked.length);
+  for (let i = 0; i < masked.length; i++) {
+    rawBytes[i] =
+      (masked[i] ^ SHARE_MASK_KEY[i % SHARE_MASK_KEY.length] ^ ((i * 31) & 0xff)) & 0xff;
+  }
+  try {
+    const json = new TextDecoder().decode(rawBytes);
+    const parsed = JSON.parse(json) as { i?: unknown; n?: unknown };
+    if (!parsed || typeof parsed.i !== 'string') return null;
+    const spreadsheetId = parsed.i.trim();
+    if (!isValidSheetIdCandidate(spreadsheetId)) return null;
+    const groupName =
+      typeof parsed.n === 'string' && parsed.n.trim() ? parsed.n.trim() : undefined;
+    return { spreadsheetId, groupName };
+  } catch {
+    return null;
+  }
+}
+
+export function extractShareGroupPayload(input: string): GroupSharePayload | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
+  // 1) Raw obfuscated token (at1_...)
+  if (trimmed.startsWith(SHARE_TOKEN_PREFIX)) {
+    return decodeGroupShareToken(trimmed);
+  }
+
+  // 2) Full or relative URL (?g=at1_... or legacy ?grupo=... / ?sheetId=...)
   try {
-    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-      const url = new URL(trimmed);
-      const grupoParam = url.searchParams.get('grupo') || url.searchParams.get('sheetId');
-      if (grupoParam && /^[a-zA-Z0-9_-]{20,80}$/.test(grupoParam)) {
-        return grupoParam;
+    const url =
+      trimmed.startsWith('http://') || trimmed.startsWith('https://')
+        ? new URL(trimmed)
+        : trimmed.includes('?')
+          ? new URL(
+              trimmed.startsWith('?') ? `https://atril.local/${trimmed}` : `https://atril.local/${trimmed.replace(/^\.?\//, '')}`
+            )
+          : null;
+
+    if (url) {
+      const encodedParam =
+        url.searchParams.get('g') ||
+        url.searchParams.get('d') ||
+        url.searchParams.get('token');
+      if (encodedParam) {
+        const decoded = decodeGroupShareToken(encodedParam);
+        if (decoded) return decoded;
+        if (isValidSheetIdCandidate(encodedParam.trim())) {
+          return { spreadsheetId: encodedParam.trim() };
+        }
+      }
+
+      const legacyParam =
+        url.searchParams.get('grupo') || url.searchParams.get('sheetId');
+      if (legacyParam) {
+        const decodedLegacy = decodeGroupShareToken(legacyParam);
+        if (decodedLegacy) return decodedLegacy;
+        if (isValidSheetIdCandidate(legacyParam.trim())) {
+          return { spreadsheetId: legacyParam.trim() };
+        }
       }
     }
   } catch {
@@ -446,14 +571,18 @@ export function extractSpreadsheetId(input: string): string | null {
 
   const sheetsMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]{20,80})/);
   if (sheetsMatch) {
-    return sheetsMatch[1];
+    return { spreadsheetId: sheetsMatch[1] };
   }
 
-  if (/^[a-zA-Z0-9_-]{28,80}$/.test(trimmed)) {
-    return trimmed;
+  if (/^[a-zA-Z0-9_-]{28,80}$/.test(trimmed) || trimmed.startsWith('demo-group-sheet')) {
+    return { spreadsheetId: trimmed };
   }
 
   return null;
+}
+
+export function extractSpreadsheetId(input: string): string | null {
+  return extractShareGroupPayload(input)?.spreadsheetId ?? null;
 }
 
 export function checkGroupMemberAccess(

@@ -21,6 +21,10 @@ const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
 
 const PERSONAL_SHEET_TITLE = 'Mi Repertorio - Atril';
+const DEFAULT_SNAPSHOT_CACHE_TTL_MS = 25_000;
+const SHEETS_MIN_SPACING_MS = 140;
+const BASE_429_BACKOFF_MS = 4_000;
+const MAX_429_BACKOFF_MS = 60_000;
 
 export interface DriveSheetSummary {
   id: string;
@@ -30,11 +34,98 @@ export interface DriveSheetSummary {
 
 export class GoogleWorkspaceError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  retryAfterMs?: number;
+  constructor(message: string, status: number, retryAfterMs?: number) {
     super(message);
     this.name = 'GoogleWorkspaceError';
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+export function compute429BackoffMs(
+  consecutiveFailures: number,
+  retryAfterHeader?: string | null
+): number {
+  const parsedSeconds = retryAfterHeader ? Number(retryAfterHeader.trim()) : NaN;
+  if (Number.isFinite(parsedSeconds) && parsedSeconds > 0) {
+    return Math.min(120_000, Math.max(2_000, Math.round(parsedSeconds * 1000)));
+  }
+  const exp = Math.max(0, consecutiveFailures - 1);
+  return Math.min(MAX_429_BACKOFF_MS, BASE_429_BACKOFF_MS * Math.pow(2, exp));
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let sheetsRequestQueue: Promise<void> = Promise.resolve();
+let lastSheetsRequestAt = 0;
+let sheetsCooldownUntilMs = 0;
+let consecutive429Count = 0;
+
+interface CachedSnapshotEntry {
+  title: string;
+  snapshot: AtrilRepertoireSnapshot;
+  fetchedAt: number;
+}
+
+const snapshotMemoryCache = new Map<string, CachedSnapshotEntry>();
+const inFlightSnapshotReads = new Map<
+  string,
+  Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }>
+>();
+
+export function getSheetsRateLimitState(): {
+  isCoolingDown: boolean;
+  remainingMs: number;
+  consecutive429Count: number;
+} {
+  const remainingMs = Math.max(0, sheetsCooldownUntilMs - Date.now());
+  return {
+    isCoolingDown: remainingMs > 0,
+    remainingMs,
+    consecutive429Count,
+  };
+}
+
+export function resetSheetsRateLimitState(): void {
+  sheetsCooldownUntilMs = 0;
+  consecutive429Count = 0;
+}
+
+export function invalidateSpreadsheetCache(spreadsheetId?: string): void {
+  if (!spreadsheetId) {
+    snapshotMemoryCache.clear();
+    return;
+  }
+  snapshotMemoryCache.delete(spreadsheetId.trim());
+}
+
+function enqueueSheetsRequest<T>(task: () => Promise<T>): Promise<T> {
+  const run = sheetsRequestQueue.then(async () => {
+    const remainingCooldown = sheetsCooldownUntilMs - Date.now();
+    if (remainingCooldown > 0) {
+      const secs = Math.max(1, Math.ceil(remainingCooldown / 1000));
+      throw new GoogleWorkspaceError(
+        `Límite temporal de consultas de Google Sheets (429). Pausando sincronización ${secs}s.`,
+        429,
+        remainingCooldown
+      );
+    }
+    const elapsed = Date.now() - lastSheetsRequestAt;
+    if (lastSheetsRequestAt > 0 && elapsed < SHEETS_MIN_SPACING_MS) {
+      await sleepMs(SHEETS_MIN_SPACING_MS - elapsed);
+    }
+    lastSheetsRequestAt = Date.now();
+    return task();
+  });
+  sheetsRequestQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
 }
 
 async function googleFetch(
@@ -42,14 +133,54 @@ async function googleFetch(
   accessToken: string,
   init?: RequestInit
 ): Promise<Response> {
-  return fetch(url, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-  });
+  const isSheetsCall = url.startsWith(SHEETS_API);
+  const execute = async (): Promise<Response> => {
+    const remainingCooldown = sheetsCooldownUntilMs - Date.now();
+    if (isSheetsCall && remainingCooldown > 0) {
+      const secs = Math.max(1, Math.ceil(remainingCooldown / 1000));
+      throw new GoogleWorkspaceError(
+        `Límite temporal de consultas de Google Sheets (429). Pausando sincronización ${secs}s.`,
+        429,
+        remainingCooldown
+      );
+    }
+
+    const res = await fetch(url, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+    });
+
+    if (res.status === 429) {
+      consecutive429Count += 1;
+      const backoffMs = compute429BackoffMs(
+        consecutive429Count,
+        res.headers.get('Retry-After')
+      );
+      sheetsCooldownUntilMs = Date.now() + backoffMs;
+      const secs = Math.max(1, Math.ceil(backoffMs / 1000));
+      throw new GoogleWorkspaceError(
+        `Google Sheets limitó las consultas temporalmente (429). Reintento automático pausado ${secs}s.`,
+        429,
+        backoffMs
+      );
+    }
+
+    if (res.ok && isSheetsCall) {
+      consecutive429Count = 0;
+      sheetsCooldownUntilMs = 0;
+    }
+
+    return res;
+  };
+
+  if (isSheetsCall) {
+    return enqueueSheetsRequest(execute);
+  }
+  return execute();
 }
 export async function createRepertoireSpreadsheet(
   accessToken: string,
@@ -506,71 +637,147 @@ export function parseAtrilSnapshotFromRows(params: {
 
 export async function loadSpreadsheetSnapshot(
   accessToken: string,
-  spreadsheetId: string
+  spreadsheetId: string,
+  options?: { forceRefresh?: boolean; maxAgeMs?: number }
 ): Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }> {
-  const metaRes = await googleFetch(
-    `${SHEETS_API}/${spreadsheetId}?fields=properties.title,sheets.properties.title`,
-    accessToken
-  );
-  if (!metaRes.ok) {
-    if (metaRes.status === 401) {
-      throw new GoogleWorkspaceError(
-        'La sesión de Google Drive expiró. Reconecta tu cuenta para sincronizar.',
-        401
-      );
+  const cleanId = spreadsheetId.trim();
+  const maxAgeMs = options?.maxAgeMs ?? DEFAULT_SNAPSHOT_CACHE_TTL_MS;
+
+  if (!options?.forceRefresh) {
+    const cached = snapshotMemoryCache.get(cleanId);
+    if (cached && Date.now() - cached.fetchedAt <= maxAgeMs) {
+      return {
+        title: cached.title,
+        snapshot: cached.snapshot,
+      };
     }
-    throw new GoogleWorkspaceError(
-      'No se pudo leer la hoja de cálculo. Verifica los permisos del enlace.',
-      metaRes.status
-    );
+    const inFlight = inFlightSnapshotReads.get(cleanId);
+    if (inFlight) {
+      return inFlight;
+    }
   }
 
-  const meta = (await metaRes.json()) as {
-    properties?: { title?: string };
-    sheets?: Array<{ properties?: { title?: string } }>;
-  };
-
-  const tabTitles = (meta.sheets ?? [])
-    .map((s) => s.properties?.title)
-    .filter((t): t is string => Boolean(t));
-
-  const findTab = (name: string) =>
-    tabTitles.find((t) => t.trim().toUpperCase() === name.toUpperCase());
-
-  const readTab = async (tab: string | undefined, rangeSuffix: string): Promise<string[][]> => {
-    if (!tab) return [];
-    const r = await googleFetch(
-      `${SHEETS_API}/${spreadsheetId}/values/${encodeURIComponent(tab)}!${rangeSuffix}`,
+  const fetchTask = (async (): Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }> => {
+    const metaRes = await googleFetch(
+      `${SHEETS_API}/${encodeURIComponent(cleanId)}?fields=properties.title,sheets.properties.title`,
       accessToken
     );
-    if (!r.ok) return [];
-    const j = (await r.json()) as { values?: string[][] };
-    return j.values ?? [];
-  };
+    if (!metaRes.ok) {
+      if (metaRes.status === 401) {
+        throw new GoogleWorkspaceError(
+          'La sesión de Google Drive expiró. Reconecta tu cuenta para sincronizar.',
+          401
+        );
+      }
+      throw new GoogleWorkspaceError(
+        'No se pudo leer la hoja de cálculo. Verifica los permisos del enlace.',
+        metaRes.status
+      );
+    }
 
-  const [cancioneroRows, repertorioRows, tonosRows, configRows, legacyListRows, legacySongRows] =
-    await Promise.all([
-      readTab(findTab('CANCIONERO'), 'A1:H3000'),
-      readTab(findTab('REPERTORIOS'), 'A1:F200'),
-      readTab(findTab('TONOS CANTANTES'), 'A1:C3000'),
-      readTab(findTab('CONFIG'), 'A1:B100'),
-      readTab(findTab('Listas'), 'A1:D200'),
-      readTab(findTab('Canciones'), 'A1:H2000'),
-    ]);
+    const meta = (await metaRes.json()) as {
+      properties?: { title?: string };
+      sheets?: Array<{ properties?: { title?: string } }>;
+    };
 
-  const snapshot = parseAtrilSnapshotFromRows({
-    cancioneroRows,
-    repertorioRows,
-    tonosRows,
-    configRows,
-    legacyListRows,
-    legacySongRows,
-  });
+    const tabTitles = (meta.sheets ?? [])
+      .map((s) => s.properties?.title)
+      .filter((t): t is string => Boolean(t));
 
-  return {
-    title: meta.properties?.title ?? 'Atril Repertorio',
-    snapshot,
-  };
+    const findTab = (name: string) =>
+      tabTitles.find((t) => t.trim().toUpperCase() === name.toUpperCase());
+
+    const tabSpecs: Array<{
+      key: 'cancionero' | 'repertorios' | 'tonos' | 'config' | 'legacyList' | 'legacySong';
+      tab: string | undefined;
+      rangeSuffix: string;
+    }> = [
+      { key: 'cancionero', tab: findTab('CANCIONERO'), rangeSuffix: 'A1:H3000' },
+      { key: 'repertorios', tab: findTab('REPERTORIOS'), rangeSuffix: 'A1:F200' },
+      { key: 'tonos', tab: findTab('TONOS CANTANTES'), rangeSuffix: 'A1:C3000' },
+      { key: 'config', tab: findTab('CONFIG'), rangeSuffix: 'A1:B100' },
+      { key: 'legacyList', tab: findTab('Listas'), rangeSuffix: 'A1:D200' },
+      { key: 'legacySong', tab: findTab('Canciones'), rangeSuffix: 'A1:H2000' },
+    ];
+
+    const activeSpecs = tabSpecs.filter((spec): spec is typeof spec & { tab: string } =>
+      Boolean(spec.tab)
+    );
+
+    const rowsByKey: Record<typeof tabSpecs[number]['key'], string[][]> = {
+      cancionero: [],
+      repertorios: [],
+      tonos: [],
+      config: [],
+      legacyList: [],
+      legacySong: [],
+    };
+
+    if (activeSpecs.length > 0) {
+      const rangeParams = activeSpecs
+        .map((spec) => {
+          const safeTab = `'${spec.tab.replace(/'/g, "''")}'`;
+          return `ranges=${encodeURIComponent(`${safeTab}!${spec.rangeSuffix}`)}`;
+        })
+        .join('&');
+
+      const batchRes = await googleFetch(
+        `${SHEETS_API}/${encodeURIComponent(cleanId)}/values:batchGet?${rangeParams}`,
+        accessToken
+      );
+
+      if (!batchRes.ok) {
+        if (batchRes.status === 401) {
+          throw new GoogleWorkspaceError(
+            'La sesión de Google Drive expiró. Reconecta tu cuenta para sincronizar.',
+            401
+          );
+        }
+        throw new GoogleWorkspaceError(
+          'No se pudieron leer las pestañas de la hoja de cálculo.',
+          batchRes.status
+        );
+      }
+
+      const batchData = (await batchRes.json()) as {
+        valueRanges?: Array<{ values?: string[][] }>;
+      };
+
+      activeSpecs.forEach((spec, idx) => {
+        rowsByKey[spec.key] = batchData.valueRanges?.[idx]?.values ?? [];
+      });
+    }
+
+    const snapshot = parseAtrilSnapshotFromRows({
+      cancioneroRows: rowsByKey.cancionero,
+      repertorioRows: rowsByKey.repertorios,
+      tonosRows: rowsByKey.tonos,
+      configRows: rowsByKey.config,
+      legacyListRows: rowsByKey.legacyList,
+      legacySongRows: rowsByKey.legacySong,
+    });
+
+    const result = {
+      title: meta.properties?.title ?? 'Atril Repertorio',
+      snapshot,
+    };
+
+    snapshotMemoryCache.set(cleanId, {
+      ...result,
+      fetchedAt: Date.now(),
+    });
+
+    return result;
+  })();
+
+  inFlightSnapshotReads.set(cleanId, fetchTask);
+  try {
+    return await fetchTask;
+  } finally {
+    if (inFlightSnapshotReads.get(cleanId) === fetchTask) {
+      inFlightSnapshotReads.delete(cleanId);
+    }
+  }
 }
 
 export async function saveSpreadsheetSnapshot(
@@ -668,25 +875,30 @@ export async function saveSpreadsheetSnapshot(
       : []),
   ];
 
-  await Promise.all([
-    googleFetch(`${SHEETS_API}/${spreadsheetId}/values/CANCIONERO!A1:H3000:clear`, accessToken, {
+  const batchClearRes = await googleFetch(
+    `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
+    accessToken,
+    {
       method: 'POST',
-    }),
-    googleFetch(`${SHEETS_API}/${spreadsheetId}/values/REPERTORIOS!A1:F200:clear`, accessToken, {
-      method: 'POST',
-    }),
-    googleFetch(
-      `${SHEETS_API}/${spreadsheetId}/values/'TONOS CANTANTES'!A1:C3000:clear`,
-      accessToken,
-      { method: 'POST' }
-    ),
-    googleFetch(`${SHEETS_API}/${spreadsheetId}/values/CONFIG!A1:B100:clear`, accessToken, {
-      method: 'POST',
-    }),
-  ]);
+      body: JSON.stringify({
+        ranges: [
+          'CANCIONERO!A1:H3000',
+          'REPERTORIOS!A1:F200',
+          "'TONOS CANTANTES'!A1:C3000",
+          'CONFIG!A1:B100',
+        ],
+      }),
+    }
+  );
+  if (!batchClearRes.ok && batchClearRes.status === 401) {
+    throw new GoogleWorkspaceError(
+      'La sesión de Google Drive expiró. Reconecta tu cuenta para guardar.',
+      401
+    );
+  }
 
   const batchRes = await googleFetch(
-    `${SHEETS_API}/${spreadsheetId}/values:batchUpdate`,
+    `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
     accessToken,
     {
       method: 'POST',
@@ -704,8 +916,18 @@ export async function saveSpreadsheetSnapshot(
 
   if (!batchRes.ok) {
     const err = await batchRes.text();
-    throw new Error(`Error al guardar en Google Sheets: ${err}`);
+    throw new GoogleWorkspaceError(
+      `Error al guardar en Google Sheets: ${err}`,
+      batchRes.status
+    );
   }
+
+  const prevCached = snapshotMemoryCache.get(spreadsheetId.trim());
+  snapshotMemoryCache.set(spreadsheetId.trim(), {
+    title: prevCached?.title ?? 'Atril Repertorio',
+    snapshot,
+    fetchedAt: Date.now(),
+  });
 
   if (deletedSongBackup) {
     const existingTrashRes = await googleFetch(

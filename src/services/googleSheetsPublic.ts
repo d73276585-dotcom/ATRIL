@@ -1,6 +1,8 @@
 import {
   ACTIVATION_SPREADSHEET_ID,
+  encodeGroupShareToken,
   evaluateAppsScriptActivationResponse,
+  formatGroupDisplayName,
   GAS_WEB_APP_URL,
   normalizeActivationCode,
   type AppsScriptActivationResult,
@@ -115,13 +117,19 @@ export async function activateDeviceViaAppsScript(params: {
   }
 }
 
-export function buildGroupInviteUrl(spreadsheetId: string): string {
+export function buildGroupInviteUrl(spreadsheetId: string, groupName?: string): string {
+  const cleanGroupName = groupName ? formatGroupDisplayName(groupName) || undefined : undefined;
+  const encodedToken = encodeGroupShareToken({
+    spreadsheetId,
+    groupName: cleanGroupName,
+  });
+
   if (typeof window === 'undefined') {
-    return `./?grupo=${encodeURIComponent(spreadsheetId)}`;
+    return `./?g=${encodeURIComponent(encodedToken)}`;
   }
   const url = new URL(window.location.href);
   url.search = '';
   url.hash = '';
-  url.searchParams.set('grupo', spreadsheetId);
+  url.searchParams.set('g', encodedToken);
   return url.toString();
 }

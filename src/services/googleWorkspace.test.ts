@@ -1,0 +1,111 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  compute429BackoffMs,
+  getSheetsRateLimitState,
+  GoogleWorkspaceError,
+  invalidateSpreadsheetCache,
+  loadSpreadsheetSnapshot,
+  resetSheetsRateLimitState,
+} from './googleWorkspace';
+
+test('compute429BackoffMs increases progressively and honors Retry-After headers', () => {
+  assert.equal(compute429BackoffMs(1), 4_000);
+  assert.equal(compute429BackoffMs(2), 8_000);
+  assert.equal(compute429BackoffMs(3), 16_000);
+  assert.equal(compute429BackoffMs(4), 32_000);
+  assert.equal(compute429BackoffMs(5), 60_000);
+  assert.equal(compute429BackoffMs(1, '12'), 12_000);
+});
+
+test('loadSpreadsheetSnapshot uses batchGet, caches by spreadsheetId, and pauses without retrying immediately on 429', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  let inFlightNow = 0;
+  let maxConcurrentFetches = 0;
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    fetchCount += 1;
+    inFlightNow += 1;
+    maxConcurrentFetches = Math.max(maxConcurrentFetches, inFlightNow);
+
+    const url = String(input);
+    try {
+      if (url.includes('sheet-rate-limited')) {
+        return new Response('Rate limit exceeded', {
+          status: 429,
+          headers: { 'Retry-After': '10' },
+        });
+      }
+      if (url.includes('/values:batchGet')) {
+        return new Response(
+          JSON.stringify({
+            valueRanges: [
+              {
+                values: [
+                  ['ID', 'ORDEN', 'TITULO', 'TONO_ORIGINAL', 'MODALIDAD', 'GENERO', 'RITMO', 'ESTRUCTURA'],
+                  ['1', '1', 'CANCION UNO', 'C', 'MAYOR', 'BALADA', 'BALADA', '[C]Hola'],
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          properties: { title: 'Grupo: Banda Norte' },
+          sheets: [{ properties: { title: 'CANCIONERO' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    } finally {
+      inFlightNow -= 1;
+    }
+  }) as typeof fetch;
+
+  try {
+    // 1) First load uses 2 sequential calls (metadata + batchGet), never parallel burst
+    const first = await loadSpreadsheetSnapshot('tok-1', 'sheet-cache-test');
+    assert.equal(first.title, 'Grupo: Banda Norte');
+    assert.equal(first.snapshot.songs.length, 1);
+    assert.equal(fetchCount, 2);
+    assert.equal(maxConcurrentFetches, 1);
+
+    // 2) Second load within TTL reuses per-spreadsheetId cache (0 additional fetch calls)
+    const second = await loadSpreadsheetSnapshot('tok-1', 'sheet-cache-test');
+    assert.equal(second.snapshot.songs[0].titulo, 'CANCION UNO');
+    assert.equal(fetchCount, 2);
+
+    // 3) Parallel requests for different sheets execute sequentially through the queue
+    await Promise.all([
+      loadSpreadsheetSnapshot('tok-1', 'sheet-seq-a'),
+      loadSpreadsheetSnapshot('tok-1', 'sheet-seq-b'),
+    ]);
+    assert.equal(maxConcurrentFetches, 1);
+    assert.equal(fetchCount, 6);
+
+    // 4) 429 pauses immediately instead of looping retries, and blocks subsequent calls locally during cooldown
+    await assert.rejects(
+      () => loadSpreadsheetSnapshot('tok-1', 'sheet-rate-limited'),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 429
+    );
+    const after429FetchCount = fetchCount;
+    assert.equal(getSheetsRateLimitState().isCoolingDown, true);
+    assert.ok(getSheetsRateLimitState().remainingMs > 1_000);
+
+    await assert.rejects(
+      () => loadSpreadsheetSnapshot('tok-1', 'sheet-another-id'),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 429
+    );
+    // Zero network requests fired during active 429 cooldown
+    assert.equal(fetchCount, after429FetchCount);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
