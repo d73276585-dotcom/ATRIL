@@ -28,6 +28,7 @@ interface SongVisorViewProps {
   showChords: boolean;
   useSpanishNomenclature: boolean;
   isAdminActive: boolean;
+  isContentProtected?: boolean;
   isDark: boolean;
   isFullscreen: boolean;
   prevSong: Song | null;
@@ -52,6 +53,7 @@ export function SongVisorView({
   showChords,
   useSpanishNomenclature,
   isAdminActive,
+  isContentProtected = false,
   isDark,
   isFullscreen,
   prevSong,
@@ -250,7 +252,11 @@ export function SongVisorView({
   const fontStep = isMobileViewport ? 0.5 : 2;
 
   return (
-    <div className="h-full flex flex-col bg-white dark:bg-slate-950 relative flex-1 w-full mx-auto rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 shadow-2xl">
+    <div
+      className={`h-full flex flex-col bg-white dark:bg-slate-950 relative flex-1 w-full mx-auto rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 shadow-2xl ${
+        isContentProtected ? 'protected-print-hide select-none' : ''
+      }`}
+    >
       {/* Top Action Bar (PC includes song title & key badge directly for balanced desktop ergonomics) */}
       <div className="flex items-center justify-between bg-slate-50/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-1.5 py-1.5 sm:px-3 sm:py-2 flex-shrink-0 z-10 w-full gap-1 sm:gap-2">
         <div className="flex items-center gap-2 min-w-0">
@@ -449,12 +455,21 @@ export function SongVisorView({
       {/* Lyrics & Chords Viewport (strict horizontal border protection for pinch-to-zoom) */}
       <div
         ref={scrollContainerRef}
-        className="flex-1 overflow-y-auto overflow-x-hidden px-2.5 sm:px-8 pt-2 pb-6 sm:pt-3 bg-white dark:bg-slate-950 select-text w-full"
+        onContextMenu={isContentProtected ? (e) => e.preventDefault() : undefined}
+        onCopy={isContentProtected ? (e) => e.preventDefault() : undefined}
+        onCut={isContentProtected ? (e) => e.preventDefault() : undefined}
+        onDragStart={isContentProtected ? (e) => e.preventDefault() : undefined}
+        className={`flex-1 overflow-y-auto overflow-x-hidden px-2.5 sm:px-8 pt-2 pb-6 sm:pt-3 bg-white dark:bg-slate-950 w-full ${
+          isContentProtected ? 'select-none protected-lyrics-surface' : 'select-text'
+        }`}
         style={{ touchAction: 'pan-y' }}
       >
         <pre
           ref={preRef}
-          className="chord-font text-slate-900 dark:text-white font-medium m-0 whitespace-pre"
+          draggable={isContentProtected ? false : undefined}
+          className={`chord-font text-slate-900 dark:text-white font-medium m-0 whitespace-pre ${
+            isContentProtected ? 'select-none protected-lyrics-surface' : ''
+          }`}
           style={{
             fontSize: `${effectiveFontSize}px`,
             lineHeight: showChords ? 1.32 : 1.24,

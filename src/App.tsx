@@ -194,12 +194,21 @@ export default function App() {
   const isActivatedRef = useRef<boolean>(isActivated);
   const existingGroupsRef = useRef<DriveSheetSummary[]>(existingGroups);
   const isAutoSyncRunningRef = useRef(false);
+  const isJoinedSyncInFlightRef = useRef(false);
+  const lastJoinedSyncAtRef = useRef(0);
+  const joinedSyncCooldownUntilRef = useRef(0);
   const promotedGroupIdMapRef = useRef<Record<string, string>>({});
   const inFlightGroupPromotionsRef = useRef<Map<string, Promise<DriveSheetSummary>>>(new Map());
   const inFlightCreateGroupNamesRef = useRef<Map<string, Promise<void>>>(new Map());
   const hasRefreshedHubFromDriveRef = useRef(false);
   const rateLimitBackoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deletedGroupIdsRef = useRef<Set<string>>(new Set());
+  const currentSnapshotRef = useRef<AtrilRepertoireSnapshot>({
+    songs,
+    repertorios,
+    ritmosOrder,
+    groupAccess,
+  });
 
   accessTokenRef.current = accessToken;
   sessionRef.current = session;
@@ -208,6 +217,7 @@ export default function App() {
   boundAccountRef.current = boundAccount;
   isActivatedRef.current = isActivated;
   existingGroupsRef.current = existingGroups;
+  currentSnapshotRef.current = { songs, repertorios, ritmosOrder, groupAccess };
 
   // Modals
   const [shareModalOpen, setShareModalOpen] = useState(false);
@@ -828,7 +838,9 @@ export default function App() {
           loadMemberDisplayName() || loadedBound?.displayName || ''
         ) || 'Integrante';
       try {
-        const loaded = await loadPublicGroupSpreadsheet(groupSheetId, tok);
+        const loaded = await loadPublicGroupSpreadsheet(groupSheetId, tok, {
+          forceRefresh: true,
+        });
         if (!mounted) return true;
         const accessCheck = checkGroupMemberAccess(
           loaded.snapshot.groupAccess,
@@ -2586,7 +2598,10 @@ export default function App() {
     const verifyAndApplyJoin = async (showSpinner: boolean) => {
       if (showSpinner) setIsLoadingWorkspace(true);
       try {
-        const loaded = await loadPublicGroupSpreadsheet(sheetId, accessToken);
+        const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
+          forceRefresh: true,
+          skipTitleProbe: Boolean(cached?.title),
+        });
         const accessCheck = checkGroupMemberAccess(
           loaded.snapshot.groupAccess,
           activeUserEmail,
@@ -2893,11 +2908,12 @@ export default function App() {
     const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
     const authUser = getCurrentAuthUser();
     const liveToken = accessTokenRef.current || accessToken;
+    const hasBoundEmail = Boolean(authUser?.email || boundAccountRef.current?.email);
     const hasCloudRoute =
       activeSession.mode === 'personal'
-        ? Boolean(authUser?.emailVerified) || Boolean(liveToken)
+        ? Boolean(authUser?.emailVerified) || Boolean(liveToken) || hasBoundEmail
         : activeSession.mode === 'create-group'
-          ? Boolean(liveToken)
+          ? Boolean(liveToken) || hasBoundEmail
           : false;
 
     persistSnapshotToCache(activeSession, nextSnapshot, isOfflineNow || !hasCloudRoute);
@@ -2915,10 +2931,11 @@ export default function App() {
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
     }
+    const coalesceDelayMs = activeSession.mode === 'create-group' ? 120 : 300;
     debounceTimerRef.current = setTimeout(() => {
       debounceTimerRef.current = null;
       flushCoalescedCloudSync();
-    }, 350);
+    }, coalesceDelayMs);
   };
 
   const runAutoBackgroundSync = useCallback(
@@ -3037,6 +3054,175 @@ export default function App() {
     hasRefreshedHubFromDriveRef.current = true;
     void runAutoBackgroundSync(shouldForceHub);
   }, [isOnline, accessToken, stage, runAutoBackgroundSync]);
+
+  const syncJoinedGroupInBackground = useCallback(
+    async (reason: 'open' | 'focus' | 'online' | 'poll') => {
+      const currentSess = sessionRef.current;
+      if (
+        stageRef.current !== 'workspace' ||
+        !currentSess ||
+        currentSess.mode !== 'join-group' ||
+        currentSess.isDemo ||
+        !currentSess.spreadsheetId
+      ) {
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (isJoinedSyncInFlightRef.current) return;
+
+      const now = Date.now();
+      if (now < joinedSyncCooldownUntilRef.current) return;
+      const rateState = getSheetsRateLimitState();
+      if (rateState.isCoolingDown) {
+        joinedSyncCooldownUntilRef.current = now + rateState.remainingMs;
+        return;
+      }
+
+      if (reason !== 'online' && reason !== 'open' && now - lastJoinedSyncAtRef.current < 4_000) {
+        return;
+      }
+
+      const sheetId = currentSess.spreadsheetId;
+      const minIntervalMs =
+        reason === 'online' ? 2_000 : reason === 'open' ? 0 : reason === 'poll' ? 14_000 : 4_000;
+
+      isJoinedSyncInFlightRef.current = true;
+      lastJoinedSyncAtRef.current = now;
+      try {
+        const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
+          forceRefresh: true,
+          skipTitleProbe: true,
+          minIntervalMs,
+        });
+
+        const activeAfterFetch = sessionRef.current;
+        if (
+          stageRef.current !== 'workspace' ||
+          !activeAfterFetch ||
+          activeAfterFetch.mode !== 'join-group' ||
+          activeAfterFetch.spreadsheetId !== sheetId
+        ) {
+          return;
+        }
+
+        const accessCheck = checkGroupMemberAccess(
+          loaded.snapshot.groupAccess,
+          boundAccountRef.current?.email ?? getCurrentAuthUser()?.email ?? null,
+          deviceIdRef.current
+        );
+        if (!accessCheck.allowed) {
+          const existingCache = loadGroupCache(sheetId);
+          if (existingCache) {
+            saveGroupCache(sheetId, { ...existingCache, lastAccessBlocked: true });
+          }
+          setHubError(
+            accessCheck.reason ??
+              'El administrador retiró la autorización de este dispositivo.'
+          );
+          activeWorkspaceKeyRef.current = '';
+          setSession(null);
+          setStage('hub');
+          return;
+        }
+
+        if (!areSnapshotsEqual(currentSnapshotRef.current, loaded.snapshot)) {
+          const existingCache = loadGroupCache(sheetId);
+          const resolvedTitle =
+            cleanGroupTitle(loaded.title) && loaded.title !== 'Grupo Compartido - Atril'
+              ? cleanGroupTitle(loaded.title)
+              : existingCache?.title || activeAfterFetch.workspaceName;
+          saveGroupCache(sheetId, {
+            title: resolvedTitle,
+            spreadsheetId: sheetId,
+            spreadsheetUrl:
+              existingCache?.spreadsheetUrl ??
+              `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+            isPublicReadOnly: true,
+            snapshot: loaded.snapshot,
+            updatedAt: new Date().toISOString(),
+            lastAccessBlocked: false,
+          });
+          applySnapshot(loaded.snapshot);
+          if (resolvedTitle && resolvedTitle !== activeAfterFetch.workspaceName) {
+            setSession((prev) =>
+              prev &&
+              prev.mode === 'join-group' &&
+              prev.spreadsheetId === sheetId &&
+              prev.workspaceName !== resolvedTitle
+                ? { ...prev, workspaceName: resolvedTitle }
+                : prev
+            );
+          }
+        }
+      } catch (err) {
+        if (err instanceof GoogleWorkspaceError && err.status === 429) {
+          const waitMs = Math.max(10_000, err.retryAfterMs ?? getSheetsRateLimitState().remainingMs);
+          joinedSyncCooldownUntilRef.current = Date.now() + waitMs;
+        }
+      } finally {
+        isJoinedSyncInFlightRef.current = false;
+      }
+    },
+    []
+  );
+
+  const prevJoinedIsOnlineRef = useRef(isOnline);
+
+  // Automatic member sync when regaining focus, visibility, connectivity, or periodic 18s poll
+  useEffect(() => {
+    const wasOffline = !prevJoinedIsOnlineRef.current;
+    prevJoinedIsOnlineRef.current = isOnline;
+
+    if (
+      stage !== 'workspace' ||
+      !session ||
+      session.mode !== 'join-group' ||
+      session.isDemo ||
+      !session.spreadsheetId
+    ) {
+      return;
+    }
+
+    if (wasOffline && isOnline) {
+      void syncJoinedGroupInBackground('online');
+    }
+
+    const handleWindowFocus = () => {
+      void syncJoinedGroupInBackground('focus');
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void syncJoinedGroupInBackground('focus');
+      }
+    };
+    const handleOnlineReconnect = () => {
+      void syncJoinedGroupInBackground('online');
+    };
+
+    window.addEventListener('focus', handleWindowFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnlineReconnect);
+
+    const pollInterval = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void syncJoinedGroupInBackground('poll');
+    }, 18_000);
+
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnlineReconnect);
+      window.clearInterval(pollInterval);
+    };
+  }, [
+    stage,
+    session?.mode,
+    session?.isDemo,
+    session?.spreadsheetId,
+    isOnline,
+    syncJoinedGroupInBackground,
+  ]);
 
   useEffect(() => {
     if (!shareModalOpen || !isOnline || !accessToken) return;

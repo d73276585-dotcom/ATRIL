@@ -39,7 +39,10 @@ export async function fetchPublicSheetTabCsv(
 ): Promise<string | null> {
   try {
     const url = buildPublicSheetCsvUrl(spreadsheetId, tabName);
-    const res = await fetch(url, { redirect: 'follow' });
+    const res = await fetch(url, { redirect: 'follow', cache: 'no-store' });
+    if (res.status === 429) {
+      throw new Error('RATE_LIMIT_429');
+    }
     if (!res.ok) return null;
     const ct = res.headers.get('content-type') || '';
     const text = await res.text();
@@ -47,7 +50,10 @@ export async function fetchPublicSheetTabCsv(
       return null;
     }
     return text;
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.message === 'RATE_LIMIT_429') {
+      throw err;
+    }
     return null;
   }
 }

@@ -5,6 +5,7 @@ import {
   getSheetsRateLimitState,
   GoogleWorkspaceError,
   invalidateSpreadsheetCache,
+  loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
   resetSheetsRateLimitState,
 } from './googleWorkspace';
@@ -103,6 +104,93 @@ test('loadSpreadsheetSnapshot uses batchGet, caches by spreadsheetId, and pauses
     );
     // Zero network requests fired during active 429 cooldown
     assert.equal(fetchCount, after429FetchCount);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
+test('loadPublicGroupSpreadsheet deduplicates concurrent polls, respects minIntervalMs/skipTitleProbe, and backs off on 429', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  let htmlTitleFetchCount = 0;
+  let currentSongTitle = 'CANCION INICIAL';
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    fetchCount += 1;
+    const url = String(input);
+
+    if (url.includes('pub-429')) {
+      return new Response('Too Many Requests', { status: 429 });
+    }
+    if (url.includes('/htmlview')) {
+      htmlTitleFetchCount += 1;
+      return new Response('<html><head><title>Grupo: Orquesta Live - Google Drive</title></head></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+    if (url.includes('sheet=CANCIONERO')) {
+      return new Response(
+        `ID,ORDEN,TITULO,TONO_ORIGINAL,MODALIDAD,GENERO,RITMO,ESTRUCTURA\n1,1,${currentSongTitle},C,MAYOR,CUMBIA,CUMBIA,[C]Letra`,
+        { status: 200, headers: { 'Content-Type': 'text/csv' } }
+      );
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // Concurrent initial calls share a single set of 4 CSV + 1 htmlview fetch (5 total)
+    const [a, b] = await Promise.all([
+      loadPublicGroupSpreadsheet('pub-1', null),
+      loadPublicGroupSpreadsheet('pub-1', null),
+    ]);
+    assert.equal(a.title, 'Grupo: Orquesta Live');
+    assert.equal(b.snapshot.songs[0].titulo, 'CANCION INICIAL');
+    assert.equal(fetchCount, 5);
+    assert.equal(htmlTitleFetchCount, 1);
+
+    // Non-forced call hits cache (0 fetches)
+    const cached = await loadPublicGroupSpreadsheet('pub-1', null);
+    assert.equal(cached.snapshot.songs[0].titulo, 'CANCION INICIAL');
+    assert.equal(fetchCount, 5);
+
+    // Forced call gated by minIntervalMs reuses cache
+    await loadPublicGroupSpreadsheet('pub-1', null, {
+      forceRefresh: true,
+      skipTitleProbe: true,
+      minIntervalMs: 60_000,
+    });
+    assert.equal(fetchCount, 5);
+
+    // Forced background poll with skipTitleProbe fetches new CSV without hitting /htmlview
+    currentSongTitle = 'CANCION EDITADA ADMIN';
+    const updated = await loadPublicGroupSpreadsheet('pub-1', null, {
+      forceRefresh: true,
+      skipTitleProbe: true,
+    });
+    assert.equal(updated.title, 'Grupo: Orquesta Live');
+    assert.equal(updated.snapshot.songs[0].titulo, 'CANCION EDITADA ADMIN');
+    assert.equal(htmlTitleFetchCount, 1);
+    assert.equal(fetchCount, 9);
+
+    // 429 enters cooldown and prevents subsequent fetch calls
+    await assert.rejects(
+      () => loadPublicGroupSpreadsheet('pub-429', null, { forceRefresh: true }),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 429
+    );
+    const fetchesAfter429 = fetchCount;
+    assert.equal(getSheetsRateLimitState().isCoolingDown, true);
+
+    await assert.rejects(
+      () => loadPublicGroupSpreadsheet('pub-other', null, { forceRefresh: true }),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 429
+    );
+    assert.equal(fetchCount, fetchesAfter429);
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();

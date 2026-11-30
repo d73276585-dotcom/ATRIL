@@ -71,8 +71,16 @@ interface CachedSnapshotEntry {
   fetchedAt: number;
 }
 
+let public429CooldownUntilMs = 0;
+let publicConsecutive429Count = 0;
+
 const snapshotMemoryCache = new Map<string, CachedSnapshotEntry>();
 const inFlightSnapshotReads = new Map<
+  string,
+  Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }>
+>();
+const publicGroupMemoryCache = new Map<string, CachedSnapshotEntry>();
+const inFlightPublicGroupReads = new Map<
   string,
   Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }>
 >();
@@ -82,25 +90,34 @@ export function getSheetsRateLimitState(): {
   remainingMs: number;
   consecutive429Count: number;
 } {
-  const remainingMs = Math.max(0, sheetsCooldownUntilMs - Date.now());
+  const remainingMs = Math.max(
+    0,
+    sheetsCooldownUntilMs - Date.now(),
+    public429CooldownUntilMs - Date.now()
+  );
   return {
     isCoolingDown: remainingMs > 0,
     remainingMs,
-    consecutive429Count,
+    consecutive429Count: Math.max(consecutive429Count, publicConsecutive429Count),
   };
 }
 
 export function resetSheetsRateLimitState(): void {
   sheetsCooldownUntilMs = 0;
   consecutive429Count = 0;
+  public429CooldownUntilMs = 0;
+  publicConsecutive429Count = 0;
 }
 
 export function invalidateSpreadsheetCache(spreadsheetId?: string): void {
   if (!spreadsheetId) {
     snapshotMemoryCache.clear();
+    publicGroupMemoryCache.clear();
     return;
   }
-  snapshotMemoryCache.delete(spreadsheetId.trim());
+  const cleanId = spreadsheetId.trim();
+  snapshotMemoryCache.delete(cleanId);
+  publicGroupMemoryCache.delete(cleanId);
 }
 
 function enqueueSheetsRequest<T>(task: () => Promise<T>): Promise<T> {
@@ -989,72 +1006,162 @@ export async function saveSpreadsheetSnapshot(
 
 export async function loadPublicGroupSpreadsheet(
   spreadsheetId: string,
-  accessToken?: string | null
+  accessToken?: string | null,
+  options?: {
+    forceRefresh?: boolean;
+    skipTitleProbe?: boolean;
+    minIntervalMs?: number;
+  }
 ): Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }> {
-  if (accessToken) {
-    try {
-      return await loadSpreadsheetSnapshot(accessToken, spreadsheetId);
-    } catch {
-      // Fall back to public CSV reader or Firestore
+  const cleanId = spreadsheetId.trim();
+  const cached = publicGroupMemoryCache.get(cleanId);
+  const ageMs = cached ? Date.now() - cached.fetchedAt : Infinity;
+
+  if (cached) {
+    if (!options?.forceRefresh && ageMs <= DEFAULT_SNAPSHOT_CACHE_TTL_MS) {
+      return { title: cached.title, snapshot: cached.snapshot };
+    }
+    if (options?.minIntervalMs && options.minIntervalMs > 0 && ageMs < options.minIntervalMs) {
+      return { title: cached.title, snapshot: cached.snapshot };
     }
   }
 
-  const [cancioneroCsv, repertoriosCsv, tonosCsv, configCsv] = await Promise.all([
-    fetchPublicSheetTabCsv(spreadsheetId, 'CANCIONERO'),
-    fetchPublicSheetTabCsv(spreadsheetId, 'REPERTORIOS'),
-    fetchPublicSheetTabCsv(spreadsheetId, 'TONOS CANTANTES'),
-    fetchPublicSheetTabCsv(spreadsheetId, 'CONFIG'),
-  ]);
-
-  let legacyListasCsv: string | null = null;
-  let legacyCancionesCsv: string | null = null;
-  if (!cancioneroCsv) {
-    [legacyListasCsv, legacyCancionesCsv] = await Promise.all([
-      fetchPublicSheetTabCsv(spreadsheetId, 'Listas'),
-      fetchPublicSheetTabCsv(spreadsheetId, 'Canciones'),
-    ]);
+  const existingInFlight = inFlightPublicGroupReads.get(cleanId);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  let fallbackCsv: string | null = null;
-  if (!cancioneroCsv && !legacyCancionesCsv) {
-    fallbackCsv = await fetchPublicSheetTabCsv(spreadsheetId);
-  }
-
-  if (cancioneroCsv || legacyCancionesCsv || fallbackCsv) {
-    let resolvedTitle = 'Grupo Compartido - Atril';
-    try {
-      const htmlRes = await fetch(
-        `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/htmlview`,
-        { redirect: 'follow' }
-      );
-      if (htmlRes.ok) {
-        const html = await htmlRes.text();
-        const extracted = extractSpreadsheetTitleFromHtml(html);
-        if (extracted) resolvedTitle = extracted;
+  const fetchTask = (async (): Promise<{
+    title: string;
+    snapshot: AtrilRepertoireSnapshot;
+  }> => {
+    if (accessToken) {
+      try {
+        const result = await loadSpreadsheetSnapshot(accessToken, cleanId, {
+          forceRefresh: options?.forceRefresh,
+        });
+        publicGroupMemoryCache.set(cleanId, {
+          ...result,
+          fetchedAt: Date.now(),
+        });
+        return result;
+      } catch (err) {
+        if (err instanceof GoogleWorkspaceError && err.status === 429) {
+          throw err;
+        }
+        // Fall back to public CSV reader when private token lacks access or fails non-429
       }
-    } catch {
-      // Optional title probe fallback
     }
 
-    const snapshot = parseAtrilSnapshotFromRows({
-      cancioneroRows: cancioneroCsv ? parseCsvRows(cancioneroCsv) : [],
-      repertorioRows: repertoriosCsv ? parseCsvRows(repertoriosCsv) : [],
-      tonosRows: tonosCsv ? parseCsvRows(tonosCsv) : [],
-      configRows: configCsv ? parseCsvRows(configCsv) : [],
-      legacyListRows: legacyListasCsv ? parseCsvRows(legacyListasCsv) : [],
-      legacySongRows:
-        legacyCancionesCsv || fallbackCsv
-          ? parseCsvRows(legacyCancionesCsv ?? fallbackCsv ?? '')
-          : [],
-    });
+    const remainingPublicCooldown = public429CooldownUntilMs - Date.now();
+    if (remainingPublicCooldown > 0) {
+      const secs = Math.max(1, Math.ceil(remainingPublicCooldown / 1000));
+      throw new GoogleWorkspaceError(
+        `Límite temporal de consultas públicas de Google Sheets (429). Reintentando en ${secs}s.`,
+        429,
+        remainingPublicCooldown
+      );
+    }
 
-    return {
-      title: resolvedTitle,
-      snapshot,
-    };
+    let cancioneroCsv: string | null = null;
+    let repertoriosCsv: string | null = null;
+    let tonosCsv: string | null = null;
+    let configCsv: string | null = null;
+    let legacyListasCsv: string | null = null;
+    let legacyCancionesCsv: string | null = null;
+    let fallbackCsv: string | null = null;
+
+    try {
+      [cancioneroCsv, repertoriosCsv, tonosCsv, configCsv] = await Promise.all([
+        fetchPublicSheetTabCsv(cleanId, 'CANCIONERO'),
+        fetchPublicSheetTabCsv(cleanId, 'REPERTORIOS'),
+        fetchPublicSheetTabCsv(cleanId, 'TONOS CANTANTES'),
+        fetchPublicSheetTabCsv(cleanId, 'CONFIG'),
+      ]);
+
+      if (!cancioneroCsv) {
+        [legacyListasCsv, legacyCancionesCsv] = await Promise.all([
+          fetchPublicSheetTabCsv(cleanId, 'Listas'),
+          fetchPublicSheetTabCsv(cleanId, 'Canciones'),
+        ]);
+      }
+
+      if (!cancioneroCsv && !legacyCancionesCsv) {
+        fallbackCsv = await fetchPublicSheetTabCsv(cleanId);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'RATE_LIMIT_429') {
+        publicConsecutive429Count += 1;
+        const backoffMs = compute429BackoffMs(publicConsecutive429Count);
+        public429CooldownUntilMs = Date.now() + backoffMs;
+        const secs = Math.max(1, Math.ceil(backoffMs / 1000));
+        throw new GoogleWorkspaceError(
+          `Google Sheets limitó temporalmente las consultas públicas (429). Pausando ${secs}s.`,
+          429,
+          backoffMs
+        );
+      }
+      throw err;
+    }
+
+    if (cancioneroCsv || legacyCancionesCsv || fallbackCsv) {
+      publicConsecutive429Count = 0;
+      public429CooldownUntilMs = 0;
+
+      const cachedTitle = publicGroupMemoryCache.get(cleanId)?.title;
+      let resolvedTitle = cachedTitle || 'Grupo Compartido - Atril';
+
+      if (!options?.skipTitleProbe || !cachedTitle) {
+        try {
+          const htmlRes = await fetch(
+            `https://docs.google.com/spreadsheets/d/${encodeURIComponent(cleanId)}/htmlview`,
+            { redirect: 'follow' }
+          );
+          if (htmlRes.ok) {
+            const html = await htmlRes.text();
+            const extracted = extractSpreadsheetTitleFromHtml(html);
+            if (extracted) resolvedTitle = extracted;
+          }
+        } catch {
+          // Optional title probe fallback
+        }
+      }
+
+      const snapshot = parseAtrilSnapshotFromRows({
+        cancioneroRows: cancioneroCsv ? parseCsvRows(cancioneroCsv) : [],
+        repertorioRows: repertoriosCsv ? parseCsvRows(repertoriosCsv) : [],
+        tonosRows: tonosCsv ? parseCsvRows(tonosCsv) : [],
+        configRows: configCsv ? parseCsvRows(configCsv) : [],
+        legacyListRows: legacyListasCsv ? parseCsvRows(legacyListasCsv) : [],
+        legacySongRows:
+          legacyCancionesCsv || fallbackCsv
+            ? parseCsvRows(legacyCancionesCsv ?? fallbackCsv ?? '')
+            : [],
+      });
+
+      const result = {
+        title: resolvedTitle,
+        snapshot,
+      };
+      publicGroupMemoryCache.set(cleanId, {
+        ...result,
+        fetchedAt: Date.now(),
+      });
+
+      return result;
+    }
+
+    throw new Error(
+      'La hoja compartida requiere permiso de visualización ("Cualquier persona con el enlace puede ver") o iniciar sesión con Google.'
+    );
+  })();
+
+  inFlightPublicGroupReads.set(cleanId, fetchTask);
+  try {
+    return await fetchTask;
+  } finally {
+    if (inFlightPublicGroupReads.get(cleanId) === fetchTask) {
+      inFlightPublicGroupReads.delete(cleanId);
+    }
   }
-
-  throw new Error(
-    'La hoja compartida requiere permiso de visualización ("Cualquier persona con el enlace puede ver") o iniciar sesión con Google.'
-  );
 }

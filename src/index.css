@@ -168,3 +168,22 @@
   cursor: not-allowed;
   opacity: 0.6;
 }
+
+.protected-lyrics-surface,
+.protected-lyrics-surface * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  -moz-user-select: none !important;
+  -webkit-touch-callout: none !important;
+  -webkit-user-drag: none !important;
+}
+
+@media print {
+  body.atril-print-protected,
+  body.atril-print-protected *,
+  .protected-print-hide,
+  .protected-print-hide * {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}

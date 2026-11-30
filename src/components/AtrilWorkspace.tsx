@@ -14,6 +14,10 @@ import {
 } from '../utils/chords';
 import { getGlobalSingerStorageKey } from '../utils/activation';
 import {
+  isEditableEventTarget,
+  shouldBlockProtectedContentShortcut,
+} from '../utils/contentProtection';
+import {
   getNextRepertoireMeta,
   mergeCorrelativeSingersOrder,
   sortSongsCorrelative,
@@ -96,6 +100,7 @@ export function AtrilWorkspace({
   const [musicianViewMode, setMusicianViewMode] = useState(false);
   const canAdmin = session.isAdmin;
   const isAdminActive = canAdmin && !musicianViewMode;
+  const isContentProtected = !session.isAdmin;
 
   const [searchTerm, setSearchTerm] = useState('');
   const [showHeaderInRep, setShowHeaderInRep] = useState(true);
@@ -159,6 +164,82 @@ export function AtrilWorkspace({
     () => orderedSongs.find((s) => String(s.id) === String(activeSongId)) || null,
     [orderedSongs, activeSongId]
   );
+
+  // If an admin deletes the active song during a live background refresh, return to genres list cleanly
+  useEffect(() => {
+    if (currentView === 'visor' && activeSongId && !activeSong) {
+      setActiveSongId('');
+      setCurrentView('generos');
+    }
+  }, [currentView, activeSongId, activeSong]);
+
+  // Strict read-only content protection for members (join-group / !session.isAdmin)
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (!isContentProtected) {
+      document.body.classList.remove('atril-print-protected');
+      return;
+    }
+
+    document.body.classList.add('atril-print-protected');
+
+    const blockCopyOrCut = (e: ClipboardEvent) => {
+      if (isEditableEventTarget(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        e.clipboardData?.setData('text/plain', '');
+      } catch {
+        // ignore clipboard write restriction
+      }
+    };
+
+    const blockPointerOrSelection = (e: Event) => {
+      if (isEditableEventTarget(e.target)) return;
+      e.preventDefault();
+    };
+
+    const blockShortcuts = (e: KeyboardEvent) => {
+      if (
+        shouldBlockProtectedContentShortcut({
+          key: e.key,
+          code: e.code,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          isEditableTarget: isEditableEventTarget(e.target),
+        })
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    const blockPrint = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+
+    document.addEventListener('copy', blockCopyOrCut, { capture: true });
+    document.addEventListener('cut', blockCopyOrCut, { capture: true });
+    document.addEventListener('contextmenu', blockPointerOrSelection, { capture: true });
+    document.addEventListener('selectstart', blockPointerOrSelection, { capture: true });
+    document.addEventListener('dragstart', blockPointerOrSelection, { capture: true });
+    window.addEventListener('keydown', blockShortcuts, { capture: true });
+    window.addEventListener('beforeprint', blockPrint, { capture: true });
+
+    return () => {
+      document.body.classList.remove('atril-print-protected');
+      document.removeEventListener('copy', blockCopyOrCut, { capture: true });
+      document.removeEventListener('cut', blockCopyOrCut, { capture: true });
+      document.removeEventListener('contextmenu', blockPointerOrSelection, { capture: true });
+      document.removeEventListener('selectstart', blockPointerOrSelection, { capture: true });
+      document.removeEventListener('dragstart', blockPointerOrSelection, { capture: true });
+      window.removeEventListener('keydown', blockShortcuts, { capture: true });
+      window.removeEventListener('beforeprint', blockPrint, { capture: true });
+    };
+  }, [isContentProtected]);
 
   const singersOrderStorageKey = `${singerStorageKey}__singers_order`;
   const [singersOrder, setSingersOrder] = useState<string[]>(() => {
@@ -455,7 +536,39 @@ export function AtrilWorkspace({
     (currentView === 'repertorio_detalle' && !showHeaderInRep);
 
   return (
-    <div className="h-screen w-full bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden transition-colors">
+    <div
+      onContextMenu={
+        isContentProtected
+          ? (e) => {
+              if (!isEditableEventTarget(e.target)) e.preventDefault();
+            }
+          : undefined
+      }
+      onCopy={
+        isContentProtected
+          ? (e) => {
+              if (!isEditableEventTarget(e.target)) e.preventDefault();
+            }
+          : undefined
+      }
+      onCut={
+        isContentProtected
+          ? (e) => {
+              if (!isEditableEventTarget(e.target)) e.preventDefault();
+            }
+          : undefined
+      }
+      onDragStart={
+        isContentProtected
+          ? (e) => {
+              if (!isEditableEventTarget(e.target)) e.preventDefault();
+            }
+          : undefined
+      }
+      className={`h-screen w-full bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden transition-colors ${
+        isContentProtected ? 'protected-print-hide select-none' : ''
+      }`}
+    >
       <div
         className={`flex-1 flex flex-col h-full mx-auto w-full overflow-hidden ${
           isFullscreen ? 'max-w-none p-1 sm:p-2' : 'max-w-5xl p-2 sm:p-4'
@@ -509,6 +622,7 @@ export function AtrilWorkspace({
               showChords={showChords}
               useSpanishNomenclature={useSpanishNomenclature}
               isAdminActive={isAdminActive}
+              isContentProtected={isContentProtected}
               isDark={isDark}
               isFullscreen={isFullscreen}
               prevSong={prevSong}
