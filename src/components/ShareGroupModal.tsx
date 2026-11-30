@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -74,18 +74,22 @@ export function ShareGroupModal({
 }: ShareGroupModalProps) {
   const [copiedType, setCopiedType] = useState<'invite' | 'sheet' | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const onRefreshAccessListsRef = useRef(onRefreshAccessLists);
+  onRefreshAccessListsRef.current = onRefreshAccessLists;
 
   useEffect(() => {
     if (!isOpen) return;
     setIsRefreshing(true);
-    onRefreshAccessLists(false)
+    onRefreshAccessListsRef
+      .current(Boolean(isOnline))
       .catch(() => {})
       .finally(() => setIsRefreshing(false));
-  }, [isOpen, onRefreshAccessLists]);
+  }, [isOpen, isOnline]);
 
   if (!isOpen || !spreadsheetId) return null;
 
-  const isPendingDrive = isLocalPendingGroupId(spreadsheetId);
+  const isDemoGroup = spreadsheetId.startsWith('demo-group-sheet');
+  const isPendingDrive = isLocalPendingGroupId(spreadsheetId) && !isDemoGroup;
   const cleanName = formatGroupDisplayName(groupName) || 'GRUPO';
   const inviteUrl = buildGroupInviteUrl(spreadsheetId, cleanName);
   const sheetLink =
@@ -248,15 +252,17 @@ export function ShareGroupModal({
                   Enviar enlace por WhatsApp
                 </a>
 
-                <a
-                  href={sheetLink}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline"
-                >
-                  Ver hoja en Sheets
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
+                {!isDemoGroup && (
+                  <a
+                    href={sheetLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    Ver hoja en Sheets
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
               </div>
             </>
           )}

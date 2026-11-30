@@ -1,3 +1,5 @@
+import type { GroupAccessConfig, GroupDeviceEntry } from '../types/repertoire';
+
 export const ACTIVATION_SPREADSHEET_ID = '1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE';
 export const ACTIVATION_SPREADSHEET_URL = `https://docs.google.com/spreadsheets/d/${ACTIVATION_SPREADSHEET_ID}/edit?usp=drivesdk`;
 
@@ -871,3 +873,111 @@ export function excludeOwnedFromJoinedGroups<T extends { spreadsheetId: string }
   }
   return joinedGroups.filter((j) => !ownedIds.has(j.spreadsheetId));
 }
+
+export function mergeJoinedDeviceLists(
+  lists: ReadonlyArray<ReadonlyArray<GroupDeviceEntry> | undefined>,
+  blockedDevices?: ReadonlyArray<Pick<GroupDeviceEntry, 'deviceId'> & Partial<GroupDeviceEntry>>,
+  blockedEmails?: ReadonlyArray<string>
+): GroupDeviceEntry[] {
+  const blockedDevSet = new Set(
+    (blockedDevices || [])
+      .map((d) => (d.deviceId || '').trim().toUpperCase())
+      .filter(Boolean)
+  );
+  const blockedEmailSet = new Set(
+    (blockedEmails || []).map((e) => (e || '').trim().toLowerCase()).filter(Boolean)
+  );
+
+  const byDeviceId = new Map<string, GroupDeviceEntry>();
+
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      if (!raw || typeof raw.deviceId !== 'string') continue;
+      const normId = raw.deviceId.trim().toUpperCase();
+      if (!normId || blockedDevSet.has(normId)) continue;
+      const normEmail = typeof raw.email === 'string' ? raw.email.trim().toLowerCase() : '';
+      if (normEmail && blockedEmailSet.has(normEmail)) continue;
+
+      const cleanName = (raw.name || '').trim() || 'Integrante';
+      const joinedAt = (raw.joinedAt || '').trim() || new Date().toISOString();
+      const lastSeenAt = (raw.lastSeenAt || '').trim() || joinedAt;
+
+      const existing = byDeviceId.get(normId);
+      if (!existing) {
+        byDeviceId.set(normId, {
+          deviceId: normId,
+          name: cleanName,
+          ...(normEmail ? { email: normEmail } : {}),
+          joinedAt,
+          lastSeenAt,
+        });
+      } else {
+        const earliestJoined =
+          existing.joinedAt && joinedAt && existing.joinedAt < joinedAt
+            ? existing.joinedAt
+            : joinedAt || existing.joinedAt;
+        const latestSeen =
+          existing.lastSeenAt && lastSeenAt && existing.lastSeenAt > lastSeenAt
+            ? existing.lastSeenAt
+            : lastSeenAt || existing.lastSeenAt;
+        const chosenName =
+          latestSeen === lastSeenAt && cleanName && cleanName !== 'Integrante'
+            ? cleanName
+            : existing.name !== 'Integrante'
+              ? existing.name
+              : cleanName;
+        byDeviceId.set(normId, {
+          deviceId: normId,
+          name: chosenName,
+          ...(normEmail || existing.email ? { email: normEmail || existing.email } : {}),
+          joinedAt: earliestJoined,
+          lastSeenAt: latestSeen,
+        });
+      }
+    }
+  }
+
+  return Array.from(byDeviceId.values()).sort((a, b) =>
+    b.lastSeenAt.localeCompare(a.lastSeenAt)
+  );
+}
+
+export function upsertJoinedDeviceEntry(
+  groupAccess: GroupAccessConfig | undefined,
+  entry: GroupDeviceEntry
+): GroupAccessConfig {
+  const base: GroupAccessConfig = groupAccess ?? {
+    restrictedToMembers: false,
+    members: [],
+    blockedEmails: [],
+    joinedDevices: [],
+    blockedDevices: [],
+  };
+
+  const mergedJoined = mergeJoinedDeviceLists(
+    [base.joinedDevices, [entry]],
+    base.blockedDevices,
+    base.blockedEmails
+  );
+
+  return {
+    ...base,
+    joinedDevices: mergedJoined,
+  };
+}
+
+export function buildCleanSameTabUrl(currentHref: string): string {
+  try {
+    const url = new URL(currentHref);
+    url.searchParams.delete('g');
+    url.searchParams.delete('grupo');
+    url.searchParams.delete('sheetId');
+    url.searchParams.delete('d');
+    url.searchParams.delete('token');
+    return url.toString();
+  } catch {
+    return currentHref;
+  }
+}
+

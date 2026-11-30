@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -528,3 +529,149 @@ export async function unblockGroupDeviceInFirestore(_params: {
 }): Promise<void> {
   // Handled in group Google Drive CONFIG (group_access) + local cache.
 }
+
+function firestoreTimestampToIso(value: unknown): string | undefined {
+  if (!value) return undefined;
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object' && value !== null && 'toDate' in value) {
+    const fn = (value as { toDate?: () => Date }).toDate;
+    if (typeof fn === 'function') {
+      try {
+        return fn.call(value).toISOString();
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function buildGroupJoinDocId(groupId: string, deviceId: string): string {
+  return sanitizeFirestoreId(`${groupId}__${deviceId}`, BLUEPRINT_LIMITS.ID_MAX_LEN);
+}
+
+export async function registerGroupJoinInFirestore(params: {
+  groupId: string;
+  deviceId: string;
+  groupOwnerUid?: string;
+  name?: string;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return;
+  const cleanGroupId = (params.groupId || '').trim();
+  const cleanOwnerUid = (params.groupOwnerUid || '').trim();
+  if (
+    !cleanGroupId ||
+    !cleanOwnerUid ||
+    !BLUEPRINT_LIMITS.ID_PATTERN.test(cleanGroupId) ||
+    !BLUEPRINT_LIMITS.ID_PATTERN.test(cleanOwnerUid)
+  ) {
+    return;
+  }
+
+  const safeDeviceId = sanitizeFirestoreId(
+    params.deviceId || 'DEV-LOCAL',
+    BLUEPRINT_LIMITS.SHORT_ID_MAX_LEN
+  );
+  const joinId = buildGroupJoinDocId(cleanGroupId, safeDeviceId);
+  const safeName = clampStr(
+    (params.name || 'Integrante').trim(),
+    BLUEPRINT_LIMITS.DISPLAY_NAME_MAX_LEN,
+    'Integrante'
+  );
+
+  try {
+    const ref = doc(db, 'group_joins', joinId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        joinId,
+        groupId: cleanGroupId,
+        deviceId: safeDeviceId,
+        groupOwnerUid: cleanOwnerUid,
+        memberUid: user.uid,
+        name: safeName,
+        joinedAt: serverTimestamp(),
+        lastSeenAt: serverTimestamp(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const existing = snap.data() as Record<string, unknown>;
+      if (existing.memberUid === user.uid && existing.groupOwnerUid === cleanOwnerUid) {
+        await updateDoc(ref, {
+          name: safeName,
+          lastSeenAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch {
+    // Silent fallback: Drive CONFIG & local cache remain primary without blocking UI
+  }
+}
+
+export async function listGroupJoinsFromFirestore(
+  groupId: string,
+  expectedOwnerUid?: string
+): Promise<GroupDeviceEntry[]> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return [];
+  const cleanGroupId = (groupId || '').trim();
+  if (!cleanGroupId || !BLUEPRINT_LIMITS.ID_PATTERN.test(cleanGroupId)) return [];
+  if (expectedOwnerUid && expectedOwnerUid !== user.uid) return [];
+
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'group_joins'),
+        where('groupId', '==', cleanGroupId),
+        where('groupOwnerUid', '==', user.uid)
+      )
+    );
+    const fallbackIso = new Date().toISOString();
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        const joinedAt =
+          firestoreTimestampToIso(data.joinedAt) ||
+          firestoreTimestampToIso(data.createdAt) ||
+          fallbackIso;
+        const lastSeenAt =
+          firestoreTimestampToIso(data.lastSeenAt) ||
+          firestoreTimestampToIso(data.updatedAt) ||
+          joinedAt;
+        return {
+          deviceId: String(data.deviceId || '').trim(),
+          name: String(data.name || 'Integrante').trim() || 'Integrante',
+          joinedAt,
+          lastSeenAt,
+        } satisfies GroupDeviceEntry;
+      })
+      .filter((entry) => Boolean(entry.deviceId));
+  } catch {
+    return [];
+  }
+}
+
+export async function removeGroupJoinInFirestore(
+  groupId: string,
+  deviceId: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return;
+  const cleanGroupId = (groupId || '').trim();
+  if (!cleanGroupId || !BLUEPRINT_LIMITS.ID_PATTERN.test(cleanGroupId)) return;
+  const safeDeviceId = sanitizeFirestoreId(
+    deviceId || '',
+    BLUEPRINT_LIMITS.SHORT_ID_MAX_LEN
+  );
+  if (!safeDeviceId) return;
+  const joinId = buildGroupJoinDocId(cleanGroupId, safeDeviceId);
+  try {
+    await deleteDoc(doc(db, 'group_joins', joinId));
+  } catch {
+    // Ignore if already absent or offline
+  }
+}
+

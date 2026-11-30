@@ -206,10 +206,9 @@ function mergeGroupAccess(
     }
   }
 
-  const joinedMap = new Map<string, GroupDeviceEntry>();
-  for (const d of [...(cloudAccess?.joinedDevices || []), ...(localAccess?.joinedDevices || [])]) {
-    joinedMap.set(d.deviceId.toUpperCase(), d);
-  }
+  const blockedDevSet = new Set(
+    blockedDevices.map((d) => d.deviceId.trim().toUpperCase()).filter(Boolean)
+  );
 
   const blockedEmailsSet = new Set(
     [...(cloudAccess?.blockedEmails || []), ...(localAccess?.blockedEmails || [])]
@@ -229,7 +228,45 @@ function mergeGroupAccess(
     }
   }
 
+  const joinedMap = new Map<string, GroupDeviceEntry>();
+  for (const d of [...(cloudAccess?.joinedDevices || []), ...(localAccess?.joinedDevices || [])]) {
+    if (!d?.deviceId) continue;
+    const normId = d.deviceId.trim().toUpperCase();
+    if (!normId || blockedDevSet.has(normId)) continue;
+    const cleanEmail = (d.email || '').trim().toLowerCase();
+    if (cleanEmail && blockedEmailsSet.has(cleanEmail)) continue;
+    const existing = joinedMap.get(normId);
+    if (!existing) {
+      joinedMap.set(normId, { ...d, deviceId: normId });
+    } else {
+      const earliestJoined =
+        existing.joinedAt && d.joinedAt && existing.joinedAt < d.joinedAt
+          ? existing.joinedAt
+          : d.joinedAt || existing.joinedAt;
+      const latestSeen =
+        existing.lastSeenAt && d.lastSeenAt && existing.lastSeenAt > d.lastSeenAt
+          ? existing.lastSeenAt
+          : d.lastSeenAt || existing.lastSeenAt;
+      joinedMap.set(normId, {
+        ...existing,
+        ...d,
+        deviceId: normId,
+        name:
+          latestSeen === d.lastSeenAt && d.name && d.name !== 'Integrante'
+            ? d.name
+            : existing.name !== 'Integrante'
+              ? existing.name
+              : d.name,
+        joinedAt: earliestJoined,
+        lastSeenAt: latestSeen,
+      });
+    }
+  }
+
+  const resolvedOwnerUid = localAccess?.ownerUid || cloudAccess?.ownerUid;
+
   return {
+    ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
     restrictedToMembers: Boolean(
       localAccess?.restrictedToMembers ?? cloudAccess?.restrictedToMembers
     ),
@@ -285,11 +322,19 @@ export function reconcileAtrilSnapshots(params: {
 } {
   const { base, local, cloud, hasLocalPendingChanges } = params;
 
-  // No unpushed app changes: Google Sheet edits always win cleanly
+  // No unpushed app changes: Google Sheet edits win cleanly, while preserving any locally discovered joinedDevices or ownerUid
   if (!hasLocalPendingChanges) {
+    const preservedGroupAccess = mergeGroupAccess(
+      base?.groupAccess,
+      local.groupAccess,
+      cloud.groupAccess
+    );
+    const mergedClean: AtrilRepertoireSnapshot = preservedGroupAccess
+      ? { ...cloud, groupAccess: preservedGroupAccess }
+      : cloud;
     return {
-      merged: cloud,
-      needsCloudPush: false,
+      merged: mergedClean,
+      needsCloudPush: !areSnapshotsEqual(mergedClean, cloud),
     };
   }
 

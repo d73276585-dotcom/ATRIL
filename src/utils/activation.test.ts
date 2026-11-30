@@ -25,6 +25,9 @@ import {
   verifyDeviceCodeForAccountAndDevice,
   evaluateAppsScriptActivationResponse,
   getLockedAccountMessage,
+  mergeJoinedDeviceLists,
+  upsertJoinedDeviceEntry,
+  buildCleanSameTabUrl,
   GAS_WEB_APP_URL,
 } from './activation';
 import {
@@ -434,5 +437,60 @@ test('findOwnedGroupForSharedLink and excludeOwnedFromJoinedGroups prevent dupli
   assert.equal(filteredJoined[0].spreadsheetId, otherSheetId);
 });
 
+test('upsertJoinedDeviceEntry and mergeJoinedDeviceLists deduplicate members, keep earliest join, and exclude blocked devices', () => {
+  const first = upsertJoinedDeviceEntry(undefined, {
+    deviceId: 'dev-1',
+    name: 'Carlos',
+    email: 'carlos@banda.com',
+    joinedAt: '2026-11-30T10:00:00.000Z',
+    lastSeenAt: '2026-11-30T10:00:00.000Z',
+  });
+  assert.equal(first.joinedDevices?.length, 1);
+  assert.equal(first.joinedDevices?.[0].deviceId, 'DEV-1');
 
+  const merged = mergeJoinedDeviceLists(
+    [
+      first.joinedDevices,
+      [
+        {
+          deviceId: 'DEV-1',
+          name: 'Carlos Lopez',
+          joinedAt: '2026-11-30T10:30:00.000Z',
+          lastSeenAt: '2026-11-30T11:00:00.000Z',
+        },
+        {
+          deviceId: 'DEV-2',
+          name: 'Blocked User',
+          joinedAt: '2026-11-30T09:00:00.000Z',
+          lastSeenAt: '2026-11-30T09:00:00.000Z',
+        },
+        {
+          deviceId: 'DEV-3',
+          name: 'Lucia',
+          email: 'blocked@banda.com',
+          joinedAt: '2026-11-30T09:30:00.000Z',
+          lastSeenAt: '2026-11-30T09:30:00.000Z',
+        },
+      ],
+    ],
+    [{ deviceId: 'DEV-2', name: 'Blocked User', joinedAt: '2026-11-30T09:00:00.000Z', lastSeenAt: '2026-11-30T09:00:00.000Z' }],
+    ['blocked@banda.com']
+  );
 
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].deviceId, 'DEV-1');
+  assert.equal(merged[0].name, 'Carlos Lopez');
+  assert.equal(merged[0].joinedAt, '2026-11-30T10:00:00.000Z');
+  assert.equal(merged[0].lastSeenAt, '2026-11-30T11:00:00.000Z');
+});
+
+test('buildCleanSameTabUrl strips group share params while keeping base path and unrelated params', () => {
+  assert.equal(
+    buildCleanSameTabUrl('https://usuario.github.io/atril/?autostart=1&g=at1_abc123&grupo=xyz'),
+    'https://usuario.github.io/atril/?autostart=1'
+  );
+  assert.equal(
+    buildCleanSameTabUrl('https://usuario.github.io/atril/?sheetId=12345&d=abc&token=def'),
+    'https://usuario.github.io/atril/'
+  );
+});

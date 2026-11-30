@@ -257,7 +257,13 @@ export function buildFirestoreSnapshotDiff(params: {
 }
 
 export function validatePayloadAgainstBlueprint(
-  entity: 'UserProfile' | 'SongDoc' | 'RepertoireDoc' | 'GroupWorkspace' | 'GroupDeviceDoc',
+  entity:
+    | 'UserProfile'
+    | 'SongDoc'
+    | 'RepertoireDoc'
+    | 'GroupWorkspace'
+    | 'GroupDeviceDoc'
+    | 'GroupJoinPresenceDoc',
   payload: Record<string, unknown>,
   authContext: { uid: string; emailVerified: boolean; targetId?: string; isBlocked?: boolean }
 ): { allowed: boolean; reason?: string } {
@@ -343,6 +349,42 @@ export function validatePayloadAgainstBlueprint(
       (payload.status !== 'active' && payload.status !== 'blocked')
     ) {
       return { allowed: false, reason: 'PERMISSION_DENIED: invalid GroupDeviceDoc values' };
+    }
+    return { allowed: true };
+  }
+
+  if (entity === 'GroupJoinPresenceDoc') {
+    const allowed = [
+      'joinId',
+      'groupId',
+      'deviceId',
+      'groupOwnerUid',
+      'memberUid',
+      'name',
+      'joinedAt',
+      'lastSeenAt',
+      'createdAt',
+      'updatedAt',
+    ];
+    const keys = Object.keys(payload);
+    if (!allowed.every((k) => keys.includes(k)) || keys.some((k) => !allowed.includes(k))) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: invalid GroupJoinPresenceDoc keys' };
+    }
+    if (
+      payload.memberUid !== authContext.uid ||
+      typeof payload.joinId !== 'string' ||
+      !BLUEPRINT_LIMITS.ID_PATTERN.test(payload.joinId) ||
+      typeof payload.groupId !== 'string' ||
+      !BLUEPRINT_LIMITS.ID_PATTERN.test(payload.groupId) ||
+      typeof payload.deviceId !== 'string' ||
+      !BLUEPRINT_LIMITS.ID_PATTERN.test(payload.deviceId) ||
+      typeof payload.groupOwnerUid !== 'string' ||
+      !BLUEPRINT_LIMITS.ID_PATTERN.test(payload.groupOwnerUid) ||
+      typeof payload.name !== 'string' ||
+      payload.name.length < 1 ||
+      payload.name.length > BLUEPRINT_LIMITS.DISPLAY_NAME_MAX_LEN
+    ) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: invalid GroupJoinPresenceDoc values' };
     }
     return { allowed: true };
   }

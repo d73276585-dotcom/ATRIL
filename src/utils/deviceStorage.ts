@@ -596,15 +596,49 @@ export function removePendingTrashGroupId(spreadsheetId: string): void {
   scheduleCoalescedIdbWrite(PENDING_TRASH_GROUPS_KEY, JSON.stringify(next));
 }
 
+export function getPendingSyncGroupIds(): string[] {
+  const trashSet = new Set(loadPendingTrashGroupIds());
+  const pendingIds = new Set<string>();
+
+  for (const g of loadOwnedGroupsCache()) {
+    if (!g?.id || trashSet.has(g.id) || g.id.startsWith('demo-group')) continue;
+    if (g.id.startsWith('grp_') || loadGroupCache(g.id)?.pendingSync) {
+      pendingIds.add(g.id);
+    }
+  }
+
+  const checkGroupKey = (key: string) => {
+    if (!key.startsWith(GROUP_CACHE_PREFIX)) return;
+    const id = key.slice(GROUP_CACHE_PREFIX.length);
+    if (!id || trashSet.has(id) || id.startsWith('demo-group')) return;
+    const cached = loadGroupCache(id);
+    if (cached && (cached.pendingSync || id.startsWith('grp_'))) {
+      pendingIds.add(id);
+    }
+  };
+
+  for (const key of memoryWorkspaceCache.keys()) {
+    checkGroupKey(key);
+  }
+
+  if (typeof localStorage !== 'undefined') {
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key) checkGroupKey(key);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  return Array.from(pendingIds);
+}
+
 export function hasPendingCloudSync(): boolean {
   if (loadPersonalCache()?.pendingSync) return true;
   if (loadPendingTrashGroupIds().length > 0) return true;
-  const owned = loadOwnedGroupsCache();
-  for (const g of owned) {
-    if (g.id.startsWith('grp_') || g.id.startsWith('demo-group')) return true;
-    if (loadGroupCache(g.id)?.pendingSync) return true;
-  }
-  return false;
+  return getPendingSyncGroupIds().length > 0;
 }
 
 interface StoredDriveTokenPayload {

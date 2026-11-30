@@ -633,13 +633,26 @@ export function parseAtrilSnapshotFromRows(params: {
       const raw = String(row[1] ?? '').trim();
       const parsed = safeJsonParse<Partial<GroupAccessConfig>>(raw, {});
       groupAccess = {
+        ...(typeof parsed.ownerUid === 'string' && parsed.ownerUid.trim()
+          ? { ownerUid: parsed.ownerUid.trim() }
+          : {}),
         restrictedToMembers: Boolean(parsed.restrictedToMembers),
         members: Array.isArray(parsed.members) ? parsed.members : [],
         blockedEmails: Array.isArray(parsed.blockedEmails)
           ? parsed.blockedEmails.map((e) => String(e).trim().toLowerCase()).filter(Boolean)
           : [],
-        joinedDevices: Array.isArray(parsed.joinedDevices) ? parsed.joinedDevices : [],
-        blockedDevices: Array.isArray(parsed.blockedDevices) ? parsed.blockedDevices : [],
+        joinedDevices: Array.isArray(parsed.joinedDevices)
+          ? parsed.joinedDevices.filter(
+              (d): d is NonNullable<GroupAccessConfig['joinedDevices']>[number] =>
+                Boolean(d && typeof d.deviceId === 'string' && d.deviceId.trim())
+            )
+          : [],
+        blockedDevices: Array.isArray(parsed.blockedDevices)
+          ? parsed.blockedDevices.filter(
+              (d): d is NonNullable<GroupAccessConfig['blockedDevices']>[number] =>
+                Boolean(d && typeof d.deviceId === 'string' && d.deviceId.trim())
+            )
+          : [],
       };
     }
   }

@@ -248,3 +248,64 @@ test('Sanitizers clamp outgoing payloads within blueprint boundaries and compute
   assert.deepEqual(diff.deleteSongIds, ['2']);
   assert.equal(diff.ritmosChanged, false);
 });
+
+test('Production firestore.rules and blueprint validate GroupJoinPresenceDoc securely', () => {
+  const rulesText = fs.readFileSync('firestore.rules', 'utf8');
+  assert.match(rulesText, /match \/group_joins\/\{joinId\}/);
+  assert.match(rulesText, /isValidGroupJoinPresenceDoc/);
+
+  const validJoin = validatePayloadAgainstBlueprint(
+    'GroupJoinPresenceDoc',
+    {
+      joinId: 'sheet123__DEV-1',
+      groupId: 'sheet123',
+      deviceId: 'DEV-1',
+      groupOwnerUid: 'owner-uid',
+      memberUid: 'member-uid',
+      name: 'Carlos',
+      joinedAt: 't',
+      lastSeenAt: 't',
+      createdAt: 't',
+      updatedAt: 't',
+    },
+    { uid: 'member-uid', emailVerified: true, targetId: 'sheet123__DEV-1' }
+  );
+  assert.equal(validJoin.allowed, true);
+
+  const spoofedMember = validatePayloadAgainstBlueprint(
+    'GroupJoinPresenceDoc',
+    {
+      joinId: 'sheet123__DEV-1',
+      groupId: 'sheet123',
+      deviceId: 'DEV-1',
+      groupOwnerUid: 'owner-uid',
+      memberUid: 'victim-uid',
+      name: 'Attacker',
+      joinedAt: 't',
+      lastSeenAt: 't',
+      createdAt: 't',
+      updatedAt: 't',
+    },
+    { uid: 'attacker-uid', emailVerified: true, targetId: 'sheet123__DEV-1' }
+  );
+  assert.equal(spoofedMember.allowed, false);
+
+  const shadowField = validatePayloadAgainstBlueprint(
+    'GroupJoinPresenceDoc',
+    {
+      joinId: 'sheet123__DEV-1',
+      groupId: 'sheet123',
+      deviceId: 'DEV-1',
+      groupOwnerUid: 'owner-uid',
+      memberUid: 'member-uid',
+      name: 'Carlos',
+      email: 'carlos@example.com',
+      joinedAt: 't',
+      lastSeenAt: 't',
+      createdAt: 't',
+      updatedAt: 't',
+    },
+    { uid: 'member-uid', emailVerified: true, targetId: 'sheet123__DEV-1' }
+  );
+  assert.equal(shadowField.allowed, false);
+});

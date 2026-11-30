@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   addPendingTrashGroupId,
   clearCachedDriveToken,
+  getPendingSyncGroupIds,
   hasPendingCloudSync,
   loadCachedDriveToken,
   loadOwnedGroupsCache,
@@ -141,3 +142,35 @@ test('syncWorkspaceCacheFromStorageKey invalidates stale memory cache across bro
   assert.equal(loadOwnedGroupsCache().length, 0);
   assert.equal(syncWorkspaceCacheFromStorageKey('unrelated_key', 'abc'), false);
 });
+
+test('getPendingSyncGroupIds detects dirty cached group IDs even outside ownedGroupsCache while ignoring demo and trash IDs', () => {
+  saveOwnedGroupsCache([]);
+  saveGroupCache('grp_offline_created_1', {
+    title: 'ORQUESTA OFFLINE',
+    spreadsheetId: 'grp_offline_created_1',
+    spreadsheetUrl: null,
+    snapshot: emptySnap,
+    updatedAt: '2026-11-30T08:00:00.000Z',
+    pendingSync: true,
+  });
+  saveGroupCache('demo-group-sheet-999', {
+    title: 'DEMO',
+    spreadsheetId: 'demo-group-sheet-999',
+    spreadsheetUrl: null,
+    snapshot: emptySnap,
+    updatedAt: '2026-11-30T08:00:00.000Z',
+    pendingSync: true,
+  });
+
+  assert.deepEqual(getPendingSyncGroupIds(), ['grp_offline_created_1']);
+  assert.equal(hasPendingCloudSync(), true);
+
+  addPendingTrashGroupId('grp_offline_created_1');
+  assert.deepEqual(getPendingSyncGroupIds(), []);
+
+  removePendingTrashGroupId('grp_offline_created_1');
+  removeGroupCache('grp_offline_created_1');
+  removeGroupCache('demo-group-sheet-999');
+  assert.equal(hasPendingCloudSync(), false);
+});
+

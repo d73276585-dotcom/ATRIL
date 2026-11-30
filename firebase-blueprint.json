@@ -446,6 +446,70 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "GroupJoinPresenceDoc": {
+      "title": "GroupJoinPresenceDoc",
+      "description": "Zero-PII member join presence record for Google Drive groups.",
+      "type": "object",
+      "properties": {
+        "joinId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "groupId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "groupOwnerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "joinId",
+        "groupId",
+        "deviceId",
+        "groupOwnerUid",
+        "memberUid",
+        "name",
+        "joinedAt",
+        "lastSeenAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -492,6 +556,10 @@
     "/groups/{groupId}/members/{memberUid}": {
       "schema": { "$ref": "#/entities/GroupMemberPiiDoc" },
       "description": "Isolated PII record for group members."
+    },
+    "/group_joins/{joinId}": {
+      "schema": { "$ref": "#/entities/GroupJoinPresenceDoc" },
+      "description": "Zero-PII member join presence entries for Drive-backed groups."
     }
   }
 }

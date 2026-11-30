@@ -112,3 +112,55 @@ test('3-way sync honors deletions made in either Google Sheets or App relative t
     ['1']
   );
 });
+
+test('reconcileAtrilSnapshots preserves locally merged joinedDevices and ownerUid when pulling cloud updates', () => {
+  const local: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1', { titulo: 'OLD' })]),
+    groupAccess: {
+      ownerUid: 'admin-uid-1',
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: [],
+      joinedDevices: [
+        {
+          deviceId: 'DEV-MEMBER-1',
+          name: 'Ana',
+          joinedAt: '2026-11-30T08:00:00.000Z',
+          lastSeenAt: '2026-11-30T09:00:00.000Z',
+        },
+      ],
+      blockedDevices: [],
+    },
+  };
+  const cloud: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1', { titulo: 'NEW FROM CLOUD' })]),
+    groupAccess: {
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: [],
+      joinedDevices: [
+        {
+          deviceId: 'DEV-MEMBER-2',
+          name: 'Luis',
+          joinedAt: '2026-11-30T08:15:00.000Z',
+          lastSeenAt: '2026-11-30T08:15:00.000Z',
+        },
+      ],
+      blockedDevices: [],
+    },
+  };
+
+  const res = reconcileAtrilSnapshots({
+    base: makeSnapshot([makeSong('1', { titulo: 'OLD' })]),
+    local,
+    cloud,
+    hasLocalPendingChanges: false,
+  });
+
+  assert.equal(res.merged.songs[0].titulo, 'NEW FROM CLOUD');
+  assert.equal(res.merged.groupAccess?.ownerUid, 'admin-uid-1');
+  assert.deepEqual(
+    (res.merged.groupAccess?.joinedDevices || []).map((d) => d.deviceId).sort(),
+    ['DEV-MEMBER-1', 'DEV-MEMBER-2']
+  );
+});

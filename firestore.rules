@@ -248,6 +248,27 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidGroupJoinPresenceDoc(data, joinId) {
+      return data.keys().hasAll([
+          'joinId', 'groupId', 'deviceId', 'groupOwnerUid',
+          'memberUid', 'name', 'joinedAt', 'lastSeenAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'joinId', 'groupId', 'deviceId', 'groupOwnerUid',
+          'memberUid', 'name', 'joinedAt', 'lastSeenAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.joinId) && data.joinId == joinId
+        && isValidId(data.groupId)
+        && isValidShortId(data.deviceId)
+        && isValidId(data.groupOwnerUid)
+        && isValidId(data.memberUid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.joinedAt is timestamp
+        && data.lastSeenAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
     // =========================================================================
     // 1. User Profiles & Personal Workspaces (PII strictly isolated to owner)
     // =========================================================================
@@ -536,6 +557,44 @@ service cloud.firestore {
           );
         allow delete: if isValidId(groupId) && isValidId(memberUid) && isGroupOwner(groupId);
       }
+    }
+
+    // =========================================================================
+    // 3. Drive-Backed Group Join Presence (Zero PII, owner/member scoped)
+    // =========================================================================
+    match /group_joins/{joinId} {
+      allow get: if isValidId(joinId)
+        && isVerifiedUser()
+        && (
+          resource == null
+          || existing().groupOwnerUid == request.auth.uid
+          || existing().memberUid == request.auth.uid
+        );
+      allow list: if isVerifiedUser()
+        && (resource.data.groupOwnerUid == request.auth.uid || resource.data.memberUid == request.auth.uid);
+      allow create: if isValidId(joinId)
+        && isVerifiedUser()
+        && isValidGroupJoinPresenceDoc(incoming(), joinId)
+        && incoming().memberUid == request.auth.uid
+        && incoming().joinedAt == request.time
+        && incoming().lastSeenAt == request.time
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(joinId)
+        && isVerifiedUser()
+        && isValidGroupJoinPresenceDoc(incoming(), joinId)
+        && existing().memberUid == request.auth.uid
+        && incoming().joinId == existing().joinId
+        && incoming().groupId == existing().groupId
+        && incoming().deviceId == existing().deviceId
+        && incoming().groupOwnerUid == existing().groupOwnerUid
+        && incoming().memberUid == existing().memberUid
+        && incoming().joinedAt == existing().joinedAt
+        && incoming().createdAt == existing().createdAt
+        && incoming().lastSeenAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'lastSeenAt', 'updatedAt']);
+      allow delete: if isValidId(joinId)
+        && isVerifiedUser()
+        && (existing().groupOwnerUid == request.auth.uid || existing().memberUid == request.auth.uid);
     }
   }
 }
