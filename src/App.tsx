@@ -23,6 +23,7 @@ import {
   findOrCreatePersonalSpreadsheet,
   getSheetsRateLimitState,
   GoogleWorkspaceError,
+  invalidateSpreadsheetCache,
   listSpreadsheetPermissions,
   listUserGroupSpreadsheets,
   loadPublicGroupSpreadsheet,
@@ -187,6 +188,7 @@ export default function App() {
   const inFlightCreateGroupNamesRef = useRef<Map<string, Promise<void>>>(new Map());
   const hasRefreshedHubFromDriveRef = useRef(false);
   const rateLimitBackoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const deletedGroupIdsRef = useRef<Set<string>>(new Set());
 
   accessTokenRef.current = accessToken;
   sessionRef.current = session;
@@ -872,6 +874,18 @@ export default function App() {
           }
         }
 
+        if (
+          (localId && deletedGroupIdsRef.current.has(localId)) ||
+          deletedGroupIdsRef.current.has(sheet.id)
+        ) {
+          deletedGroupIdsRef.current.add(sheet.id);
+          addPendingTrashGroupId(sheet.id);
+          void trashDriveSpreadsheet(params.token, sheet.id)
+            .then(() => removePendingTrashGroupId(sheet.id))
+            .catch(() => {});
+          return sheet;
+        }
+
         saveGroupCache(sheet.id, {
           title: cleanName,
           spreadsheetId: sheet.id,
@@ -886,7 +900,7 @@ export default function App() {
         const updatedOwned = dedupeGroupSummaries([
           sheet,
           ...loadOwnedGroupsCache().filter(
-            (g) => g.id !== localId && g.id !== sheet.id
+            (g) => g.id !== localId && g.id !== sheet.id && !deletedGroupIdsRef.current.has(g.id)
           ),
         ]);
         setExistingGroups(updatedOwned);
@@ -940,7 +954,7 @@ export default function App() {
 
       // 0) Flush any offline-queued Drive group deletions first
       const pendingTrashIds = loadPendingTrashGroupIds();
-      const remainingTrashIds = new Set<string>();
+      const remainingTrashIds = new Set<string>(deletedGroupIdsRef.current);
       for (const trashId of pendingTrashIds) {
         if (isLocalPendingGroupId(trashId)) {
           removePendingTrashGroupId(trashId);
@@ -949,6 +963,7 @@ export default function App() {
         try {
           await trashDriveSpreadsheet(token, trashId);
           removePendingTrashGroupId(trashId);
+          remainingTrashIds.add(trashId);
         } catch (err) {
           remainingTrashIds.add(trashId);
           if (err instanceof GoogleWorkspaceError && err.status === 429) {
@@ -2338,6 +2353,12 @@ export default function App() {
         const rawId = targetSession.spreadsheetId;
         const mappedId = rawId ? promotedGroupIdMapRef.current[rawId] : undefined;
         const effectiveId = mappedId || rawId;
+        if (
+          (rawId && deletedGroupIdsRef.current.has(rawId)) ||
+          (effectiveId && deletedGroupIdsRef.current.has(effectiveId))
+        ) {
+          return;
+        }
 
         if (!effectiveId || isLocalPendingGroupId(effectiveId)) {
           const { sheet, resolvedSnapshot, isPublicReadOnly } =
@@ -2354,7 +2375,7 @@ export default function App() {
             ...targetSession,
             spreadsheetId: sheet.id,
             spreadsheetUrl: sheetUrl,
-            shareInviteUrl: buildGroupInviteUrl(sheet.id),
+            shareInviteUrl: buildGroupInviteUrl(sheet.id, targetSession.workspaceName),
             isPublicReadOnly,
           };
           persistSnapshotToCache(resolvedSession, resolvedSnapshot, false, resolvedSnapshot);
@@ -3163,8 +3184,11 @@ export default function App() {
     if (!activeSession || activeSession.mode !== 'create-group' || !activeSession.isAdmin) {
       return;
     }
-    const targetId = activeSession.spreadsheetId;
-    if (!targetId) return;
+    const rawTargetId = activeSession.spreadsheetId;
+    if (!rawTargetId) return;
+    const mappedDriveId = promotedGroupIdMapRef.current[rawTargetId];
+    const targetId =
+      mappedDriveId && !isLocalPendingGroupId(mappedDriveId) ? mappedDriveId : rawTargetId;
     const cleanName = cleanGroupTitle(activeSession.workspaceName) || 'GRUPO';
     const isDriveGroup = !activeSession.isDemo && !isLocalPendingGroupId(targetId);
 
@@ -3172,64 +3196,92 @@ export default function App() {
       isOpen: true,
       title: `Eliminar grupo "${cleanName}"`,
       message: isDriveGroup
-        ? `¿Estás seguro que deseas eliminar el grupo "${cleanName}"? Se moverá a la papelera de Google Drive y dejará de aparecer en Tus grupos creados.`
+        ? `¿Estás seguro que deseas eliminar el grupo "${cleanName}"? Desaparecerá al instante y se enviará a la papelera de Google Drive en segundo plano.`
         : `¿Estás seguro que deseas eliminar el grupo "${cleanName}"? Se borrará de este dispositivo y de Tus grupos creados.`,
       confirmLabel: 'Sí, Eliminar grupo',
       tone: 'danger',
-      onConfirm: async () => {
-        setIsConfirmBusy(true);
-        try {
-          if (debounceTimerRef.current) {
-            clearTimeout(debounceTimerRef.current);
-            debounceTimerRef.current = null;
+      onConfirm: () => {
+        if (debounceTimerRef.current) {
+          clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        const pendingId = latestPendingSnapshotRef.current?.session.spreadsheetId;
+        if (pendingId === rawTargetId || pendingId === targetId) {
+          latestPendingSnapshotRef.current = null;
+        }
+
+        deletedGroupIdsRef.current.add(rawTargetId);
+        deletedGroupIdsRef.current.add(targetId);
+        for (const [k, v] of Object.entries(promotedGroupIdMapRef.current)) {
+          if (k === rawTargetId || k === targetId || v === rawTargetId || v === targetId) {
+            deletedGroupIdsRef.current.add(k);
+            deletedGroupIdsRef.current.add(v);
+            delete promotedGroupIdMapRef.current[k];
           }
-          if (latestPendingSnapshotRef.current?.session.spreadsheetId === targetId) {
-            latestPendingSnapshotRef.current = null;
+        }
+
+        // Instant UI + local cache cleanup (0ms wait)
+        if (activeSession.isDemo && !accessTokenRef.current) {
+          delete demoSnapshotsRef.current[`group:${rawTargetId}`];
+          delete demoSnapshotsRef.current[`group:${targetId}`];
+          setExistingGroups((prev) =>
+            prev.filter((g) => g.id !== rawTargetId && g.id !== targetId)
+          );
+        } else {
+          if (isDriveGroup) {
+            addPendingTrashGroupId(targetId);
           }
-
-          if (activeSession.isDemo && !accessTokenRef.current) {
-            delete demoSnapshotsRef.current[`group:${targetId}`];
-            setExistingGroups((prev) => prev.filter((g) => g.id !== targetId));
-          } else {
-            const liveToken = accessTokenRef.current || accessToken;
-            const isOfflineNow =
-              typeof navigator !== 'undefined' && navigator.onLine === false;
-
-            if (isDriveGroup) {
-              if (liveToken && !isOfflineNow) {
-                try {
-                  await trashDriveSpreadsheet(liveToken, targetId);
-                  removePendingTrashGroupId(targetId);
-                } catch (err) {
-                  if (err instanceof GoogleWorkspaceError && err.status === 401) {
-                    invalidateAccessToken();
-                    setAccessToken(null);
-                  }
-                  addPendingTrashGroupId(targetId);
-                }
-              } else {
-                addPendingTrashGroupId(targetId);
-              }
-            }
-
-            const nextOwned = loadOwnedGroupsCache().filter((g) => g.id !== targetId);
-            setExistingGroups(nextOwned);
-            saveOwnedGroupsCache(nextOwned);
-            removeGroupCache(targetId);
-            setJoinedGroups(removeJoinedGroup(targetId));
+          const nextOwned = loadOwnedGroupsCache().filter(
+            (g) => g.id !== rawTargetId && g.id !== targetId
+          );
+          setExistingGroups(nextOwned);
+          saveOwnedGroupsCache(nextOwned);
+          removeGroupCache(rawTargetId);
+          removeGroupCache(targetId);
+          invalidateSpreadsheetCache(rawTargetId);
+          invalidateSpreadsheetCache(targetId);
+          removeJoinedGroup(rawTargetId);
+          setJoinedGroups(removeJoinedGroup(targetId));
+          clearWorkspaceSingersLocalStorage({
+            mode: 'create-group',
+            spreadsheetId: rawTargetId,
+          });
+          if (targetId !== rawTargetId) {
             clearWorkspaceSingersLocalStorage({
               mode: 'create-group',
               spreadsheetId: targetId,
             });
           }
+        }
 
-          activeWorkspaceKeyRef.current = '';
-          setShareModalOpen(false);
-          setSession(null);
-          setStage('hub');
-          setConfirmDialog((d) => ({ ...d, isOpen: false }));
-        } finally {
-          setIsConfirmBusy(false);
+        activeWorkspaceKeyRef.current = '';
+        setShareModalOpen(false);
+        setSession(null);
+        setStage('hub');
+        setConfirmDialog((d) => ({ ...d, isOpen: false }));
+
+        // Background Drive trash strictly without popups / COOP calls
+        if (isDriveGroup) {
+          void (async () => {
+            const isOfflineNow =
+              typeof navigator !== 'undefined' && navigator.onLine === false;
+            if (isOfflineNow) return;
+            const silentToken =
+              accessTokenRef.current ||
+              accessToken ||
+              (await getAccessToken(activeUserEmail));
+            if (!silentToken) return;
+            try {
+              await trashDriveSpreadsheet(silentToken, targetId);
+              removePendingTrashGroupId(targetId);
+            } catch (err) {
+              if (err instanceof GoogleWorkspaceError && err.status === 401) {
+                invalidateAccessToken();
+                setAccessToken(null);
+              }
+              addPendingTrashGroupId(targetId);
+            }
+          })();
         }
       },
     });
@@ -3405,11 +3457,6 @@ export default function App() {
         onSyncNow={handleReloadFromCloud}
         onBlockDevice={handleBlockGroupDevice}
         onUnblockDevice={handleUnblockGroupDevice}
-        onDeleteGroup={
-          session?.mode === 'create-group' && session?.isAdmin
-            ? handleDeleteCurrentGroup
-            : undefined
-        }
         onClose={() => setShareModalOpen(false)}
       />
 

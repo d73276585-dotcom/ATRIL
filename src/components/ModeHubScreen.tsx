@@ -361,6 +361,7 @@ export function ModeHubScreen({
 
                   <form
                     className="mt-4 space-y-4"
+                    autoComplete="off"
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (groupName.trim()) {
@@ -371,16 +372,26 @@ export function ModeHubScreen({
                   >
                     <div>
                       <label
-                        htmlFor="new-group-name"
+                        htmlFor="atril-grp-fld-9x4"
                         className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
                       >
                         Nombre del grupo
                       </label>
                       <input
-                        id="new-group-name"
+                        id="atril-grp-fld-9x4"
+                        name="atril_grp_title_nohist_9x4"
                         type="text"
                         required
                         autoFocus
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        aria-autocomplete="none"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-bwignore="true"
+                        data-form-type="other"
                         value={groupName}
                         onChange={(e) => setGroupName(e.target.value)}
                         placeholder="Ej. Banda Principal, Ensayo Domingo..."
