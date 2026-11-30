@@ -18,7 +18,19 @@ const GROUP_CACHE_PREFIX = 'atril_group_cache_v1_';
 const PENDING_TRASH_GROUPS_KEY = 'atril_pending_trash_groups_v1';
 const MEMBER_NAME_KEY = 'atril_member_name_v1';
 const DRIVE_TOKEN_KEY = 'atril_drive_session_token_v1';
+const SESSION_PULSE_KEY = 'atril_session_pulse_v1';
 const DEFAULT_DRIVE_TOKEN_TTL_MS = 50 * 60 * 1000;
+
+export const WORKSPACE_STORAGE_KEYS = {
+  ACTIVATION_RECORD_KEY,
+  BOUND_ACCOUNT_KEY,
+  PERSONAL_CACHE_KEY,
+  OWNED_GROUPS_CACHE_KEY,
+  JOINED_GROUPS_KEY,
+  GROUP_CACHE_PREFIX,
+  PENDING_TRASH_GROUPS_KEY,
+  SESSION_PULSE_KEY,
+} as const;
 
 const DB_NAME = 'acordecloud_device_db';
 const DB_VERSION = 2;
@@ -215,6 +227,88 @@ function scheduleCoalescedIdbWrite(key: string, serialized: string): void {
     void writeIdbStore(WORKSPACE_STORE_NAME, key, serialized);
   }, 120);
   pendingIdbTimers.set(key, timer);
+}
+
+function isWorkspaceCacheKey(key: string): boolean {
+  return (
+    key === PERSONAL_CACHE_KEY ||
+    key === OWNED_GROUPS_CACHE_KEY ||
+    key === JOINED_GROUPS_KEY ||
+    key === PENDING_TRASH_GROUPS_KEY ||
+    key.startsWith(GROUP_CACHE_PREFIX)
+  );
+}
+
+export function syncWorkspaceCacheFromStorageKey(
+  key: string | null,
+  newValue?: string | null
+): boolean {
+  if (key === null) {
+    for (const timer of pendingIdbTimers.values()) {
+      clearTimeout(timer);
+    }
+    pendingIdbTimers.clear();
+    memoryWorkspaceCache.clear();
+    return true;
+  }
+  if (!isWorkspaceCacheKey(key)) {
+    return false;
+  }
+
+  const prevTimer = pendingIdbTimers.get(key);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    pendingIdbTimers.delete(key);
+  }
+
+  let resolvedValue = newValue;
+  if (resolvedValue === undefined && typeof localStorage !== 'undefined') {
+    try {
+      resolvedValue = localStorage.getItem(key);
+    } catch {
+      resolvedValue = null;
+    }
+  }
+
+  if (typeof resolvedValue === 'string' && resolvedValue.length > 0) {
+    memoryWorkspaceCache.set(key, resolvedValue);
+  } else {
+    memoryWorkspaceCache.delete(key);
+  }
+  return true;
+}
+
+export function refreshWorkspaceCacheFromLocalStorage(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const keysToCheck = new Set<string>([
+      PERSONAL_CACHE_KEY,
+      OWNED_GROUPS_CACHE_KEY,
+      JOINED_GROUPS_KEY,
+      PENDING_TRASH_GROUPS_KEY,
+    ]);
+    for (const existingKey of memoryWorkspaceCache.keys()) {
+      if (isWorkspaceCacheKey(existingKey)) {
+        keysToCheck.add(existingKey);
+      }
+    }
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && isWorkspaceCacheKey(k)) {
+        keysToCheck.add(k);
+      }
+    }
+    for (const key of keysToCheck) {
+      const val = localStorage.getItem(key);
+      if (typeof val === 'string' && val.length > 0) {
+        memoryWorkspaceCache.set(key, val);
+      } else {
+        memoryWorkspaceCache.delete(key);
+      }
+    }
+  } catch {
+    // ignore storage access errors
+  }
 }
 
 function createDeviceId(): string {
@@ -552,6 +646,18 @@ function parseStoredDriveToken(
 
 let memoryDriveTokenSerialized: string | null = null;
 
+function emitCrossTabSessionPulse(action: 'signed-in' | 'signed-out'): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(
+      SESSION_PULSE_KEY,
+      JSON.stringify({ action, at: Date.now() })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function saveCachedDriveToken(
   token: string,
   email?: string | null,
@@ -574,6 +680,7 @@ export function saveCachedDriveToken(
     // ignore storage quota errors
   }
   void writeIdbStore(META_STORE_NAME, DRIVE_TOKEN_KEY, serialized);
+  emitCrossTabSessionPulse('signed-in');
 }
 
 export function loadCachedDriveToken(expectedEmail?: string | null): string | null {
@@ -593,16 +700,22 @@ export function loadCachedDriveToken(expectedEmail?: string | null): string | nu
 }
 
 export async function loadCachedDriveTokenAsync(
-  expectedEmail?: string | null
+  expectedEmail?: string | null,
+  options?: { preferIdb?: boolean }
 ): Promise<string | null> {
-  const fromSession = loadCachedDriveToken(expectedEmail);
-  if (fromSession) return fromSession;
+  if (!options?.preferIdb) {
+    const fromSession = loadCachedDriveToken(expectedEmail);
+    if (fromSession) return fromSession;
+  }
   try {
     const rawIdb = await readIdbStore(META_STORE_NAME, DRIVE_TOKEN_KEY);
     const parsed = parseStoredDriveToken(rawIdb, expectedEmail);
     if (!parsed) {
       if (rawIdb) {
         await deleteIdbStore(META_STORE_NAME, DRIVE_TOKEN_KEY);
+      }
+      if (options?.preferIdb) {
+        clearLocalTabDriveTokenCache();
       }
       return null;
     }
@@ -617,11 +730,11 @@ export async function loadCachedDriveTokenAsync(
     }
     return parsed.token;
   } catch {
-    return null;
+    return options?.preferIdb ? null : loadCachedDriveToken(expectedEmail);
   }
 }
 
-export function clearCachedDriveToken(): void {
+export function clearLocalTabDriveTokenCache(): void {
   memoryDriveTokenSerialized = null;
   try {
     if (typeof sessionStorage !== 'undefined') {
@@ -630,6 +743,11 @@ export function clearCachedDriveToken(): void {
   } catch {
     // ignore
   }
+}
+
+export function clearCachedDriveToken(): void {
+  clearLocalTabDriveTokenCache();
   void deleteIdbStore(META_STORE_NAME, DRIVE_TOKEN_KEY);
+  emitCrossTabSessionPulse('signed-out');
 }
 

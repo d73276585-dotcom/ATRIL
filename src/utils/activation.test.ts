@@ -18,7 +18,9 @@ import {
   formatGroupDisplayName,
   isLocalPendingGroupId,
   dedupeGroupSummaries,
+  excludeOwnedFromJoinedGroups,
   findMatchingGroupByNameOrId,
+  findOwnedGroupForSharedLink,
   deriveDeviceCode,
   verifyDeviceCodeForAccountAndDevice,
   evaluateAppsScriptActivationResponse,
@@ -374,6 +376,62 @@ test('encodeGroupShareToken obfuscates group ID and name while extractShareGroup
   assert.equal(extractSpreadsheetId(legacyUrl), sheetId);
   assert.equal(extractSpreadsheetId(token), sheetId);
   assert.equal(decodeGroupShareToken('invalid-token'), null);
+});
+
+test('findOwnedGroupForSharedLink and excludeOwnedFromJoinedGroups prevent duplicating own groups', () => {
+  const ownedSheetId = '1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE';
+  const otherSheetId = '1AnotherBandSpreadsheetId1234567890ABCD';
+  const ownedGroups = [
+    { id: ownedSheetId, name: 'Grupo: BANDA NORTE' },
+    { id: 'grp_1732800000_ab12', name: 'Grupo: BANDA SUR' },
+  ];
+  const promotedMap = {
+    grp_1732800000_ab12: '1PromotedSouthBandSheet1234567890ABCDE',
+  };
+
+  const token = encodeGroupShareToken({
+    spreadsheetId: ownedSheetId,
+    groupName: 'BANDA NORTE',
+  });
+  const shareUrl = `https://usuario.github.io/atril/?g=${token}`;
+
+  const directMatch = findOwnedGroupForSharedLink(ownedGroups, shareUrl, promotedMap);
+  assert.equal(directMatch?.id, ownedSheetId);
+
+  const promotedShareToken = encodeGroupShareToken({
+    spreadsheetId: '1PromotedSouthBandSheet1234567890ABCDE',
+    groupName: 'BANDA SUR',
+  });
+  const promotedMatch = findOwnedGroupForSharedLink(
+    ownedGroups,
+    `https://usuario.github.io/atril/?g=${promotedShareToken}`,
+    promotedMap
+  );
+  assert.equal(promotedMatch?.id, 'grp_1732800000_ab12');
+
+  const thirdPartyMatch = findOwnedGroupForSharedLink(
+    ownedGroups,
+    `https://usuario.github.io/atril/?grupo=${otherSheetId}`,
+    promotedMap
+  );
+  assert.equal(thirdPartyMatch, undefined);
+
+  const filteredJoined = excludeOwnedFromJoinedGroups(
+    [
+      { spreadsheetId: ownedSheetId, name: 'BANDA NORTE', inviteLink: shareUrl, lastOpenedAt: '' },
+      {
+        spreadsheetId: '1PromotedSouthBandSheet1234567890ABCDE',
+        name: 'BANDA SUR',
+        inviteLink: '',
+        lastOpenedAt: '',
+      },
+      { spreadsheetId: otherSheetId, name: 'OTRA BANDA', inviteLink: '', lastOpenedAt: '' },
+    ],
+    ownedGroups,
+    promotedMap
+  );
+  assert.equal(filteredJoined.length, 1);
+  assert.equal(filteredJoined[0].spreadsheetId, otherSheetId);
 });
 
 

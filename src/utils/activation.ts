@@ -825,3 +825,49 @@ export function dedupeGroupSummaries<T extends { id: string; name: string }>(
     .map((key) => byName.get(key))
     .filter((item): item is T => Boolean(item));
 }
+
+export function findOwnedGroupForSharedLink<T extends { id: string; name: string }>(
+  ownedGroups: T[],
+  shareInput: string,
+  promotedIdMap?: Record<string, string>
+): T | undefined {
+  const payload = extractShareGroupPayload(shareInput);
+  const sheetId = payload?.spreadsheetId?.trim();
+  if (!sheetId) return undefined;
+
+  const directMatch = ownedGroups.find((g) => g.id === sheetId);
+  if (directMatch) return directMatch;
+
+  if (promotedIdMap) {
+    for (const [localId, driveId] of Object.entries(promotedIdMap)) {
+      if (driveId === sheetId || localId === sheetId) {
+        const mappedMatch = ownedGroups.find(
+          (g) => g.id === localId || g.id === driveId
+        );
+        if (mappedMatch) return mappedMatch;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+export function excludeOwnedFromJoinedGroups<T extends { spreadsheetId: string }>(
+  joinedGroups: T[],
+  ownedGroups: ReadonlyArray<{ id: string }>,
+  promotedIdMap?: Record<string, string>
+): T[] {
+  const ownedIds = new Set<string>();
+  for (const g of ownedGroups) {
+    if (g?.id) ownedIds.add(g.id);
+  }
+  if (promotedIdMap) {
+    for (const [localId, driveId] of Object.entries(promotedIdMap)) {
+      if (ownedIds.has(localId) || ownedIds.has(driveId)) {
+        ownedIds.add(localId);
+        ownedIds.add(driveId);
+      }
+    }
+  }
+  return joinedGroups.filter((j) => !ownedIds.has(j.spreadsheetId));
+}

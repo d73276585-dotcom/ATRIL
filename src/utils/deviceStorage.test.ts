@@ -13,6 +13,8 @@ import {
   saveGroupCache,
   saveOwnedGroupsCache,
   savePersonalCache,
+  syncWorkspaceCacheFromStorageKey,
+  WORKSPACE_STORAGE_KEYS,
 } from './deviceStorage';
 import type { AtrilRepertoireSnapshot } from '../types/repertoire';
 
@@ -114,4 +116,28 @@ test('caches Drive OAuth token scoped by account email with expiration enforceme
 
   saveCachedDriveToken('ya29.expired', 'usuario@gmail.com', -1000);
   assert.equal(loadCachedDriveToken('usuario@gmail.com'), null);
+});
+
+test('syncWorkspaceCacheFromStorageKey invalidates stale memory cache across browser tabs', () => {
+  saveOwnedGroupsCache([{ id: '1DriveSheetA1234567890123456', name: 'Grupo: UNO' }]);
+  assert.equal(loadOwnedGroupsCache().length, 1);
+
+  // Simulate another tab updating or deleting owned groups in localStorage
+  const nextJson = JSON.stringify([
+    { id: '1DriveSheetA1234567890123456', name: 'Grupo: UNO' },
+    { id: '1DriveSheetB1234567890123456', name: 'Grupo: DOS' },
+  ]);
+  assert.equal(
+    syncWorkspaceCacheFromStorageKey(WORKSPACE_STORAGE_KEYS.OWNED_GROUPS_CACHE_KEY, nextJson),
+    true
+  );
+  assert.equal(loadOwnedGroupsCache().length, 2);
+
+  // Simulate deletion in another tab (newValue === null)
+  assert.equal(
+    syncWorkspaceCacheFromStorageKey(WORKSPACE_STORAGE_KEYS.OWNED_GROUPS_CACHE_KEY, null),
+    true
+  );
+  assert.equal(loadOwnedGroupsCache().length, 0);
+  assert.equal(syncWorkspaceCacheFromStorageKey('unrelated_key', 'abc'), false);
 });

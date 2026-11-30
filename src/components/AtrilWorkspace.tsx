@@ -112,7 +112,29 @@ export function AtrilWorkspace({
   });
 
   useEffect(() => {
-    setGlobalActiveSinger(localStorage.getItem(singerStorageKey) || '');
+    const syncSingerFromStorage = () => {
+      setGlobalActiveSinger(localStorage.getItem(singerStorageKey) || '');
+    };
+    syncSingerFromStorage();
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === singerStorageKey) {
+        syncSingerFromStorage();
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncSingerFromStorage();
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    window.addEventListener('focus', syncSingerFromStorage);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('focus', syncSingerFromStorage);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [singerStorageKey]);
 
   const [showChords, setShowChords] = useState<boolean>(() => {

@@ -107,6 +107,7 @@ export interface WorkspaceSession {
   shareInviteUrl: string | null;
   isPublicReadOnly: boolean;
   isDemo?: boolean;
+  clientKey?: string;
 }
 
 export interface ConfirmDialogState {
