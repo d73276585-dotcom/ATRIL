@@ -1,13 +1,3 @@
-import { getApp, getApps, initializeApp } from 'firebase/app';
-import {
-  getAuth,
-  getRedirectResult,
-  GoogleAuthProvider,
-  onAuthStateChanged,
-  signInWithPopup,
-  signInWithRedirect,
-  type User,
-} from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   clearCachedDriveToken,
@@ -25,31 +15,110 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
 ] as const;
 
-export const firebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-export const auth = getAuth(firebaseApp);
-
-const REDIRECT_ATTEMPT_KEY = 'atril_oauth_redirect_ts';
-const REDIRECT_COOLDOWN_MS = 15_000;
-
-function buildGoogleProvider(loginHint?: string): GoogleAuthProvider {
-  const provider = new GoogleAuthProvider();
-  for (const scope of WORKSPACE_SCOPES) {
-    provider.addScope(scope);
-  }
-  const params: Record<string, string> = {
-    include_granted_scopes: 'true',
-  };
-  if (loginHint?.trim()) {
-    params.login_hint = loginHint.trim();
-  }
-  provider.setCustomParameters(params);
-  return provider;
+export interface AtrilGoogleUser {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
 }
 
-let isSigningIn = false;
+export type User = AtrilGoogleUser;
+
+const GIS_USER_STORAGE_KEY = 'atril_gis_auth_user_v1';
+const DRIVE_TOKEN_STORAGE_KEY = 'atril_drive_session_token_v1';
+const GOOGLE_CLIENT_ID = (
+  import.meta.env?.VITE_GOOGLE_CLIENT_ID ||
+  firebaseConfig.oAuthClientId ||
+  ''
+).trim();
+
+interface GisTokenResponse {
+  access_token?: string;
+  expires_in?: number;
+  scope?: string;
+  error?: string;
+  error_description?: string;
+}
+
+interface GisErrorResponse {
+  type?: string;
+  message?: string;
+}
+
+interface GisTokenClient {
+  requestAccessToken: (overrideConfig?: {
+    prompt?: string;
+    hint?: string;
+  }) => void;
+}
+
+interface GoogleAccountsWindow {
+  google?: {
+    accounts?: {
+      oauth2?: {
+        initTokenClient: (config: {
+          client_id: string;
+          scope: string;
+          hint?: string;
+          prompt?: string;
+          callback: (resp: GisTokenResponse) => void;
+          error_callback?: (err: GisErrorResponse) => void;
+        }) => GisTokenClient;
+        revoke?: (token: string, done?: () => void) => void;
+      };
+    };
+  };
+}
+
 let inFlightSignInPromise: Promise<GoogleSignInOutcome | null> | null = null;
+let gisScriptLoadPromise: Promise<void> | null = null;
+
+function loadStoredAuthUser(): AtrilGoogleUser | null {
+  if (typeof window === 'undefined') return null;
+  for (const storage of [window.sessionStorage, window.localStorage]) {
+    try {
+      const raw = storage.getItem(GIS_USER_STORAGE_KEY);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as Partial<AtrilGoogleUser>;
+      if (parsed && typeof parsed.email === 'string' && parsed.email.trim()) {
+        return {
+          uid: parsed.uid || parsed.email.trim().toLowerCase(),
+          email: parsed.email.trim().toLowerCase(),
+          displayName: parsed.displayName ?? null,
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  const bound = getBoundGoogleAccount();
+  if (bound?.email) {
+    return {
+      uid: bound.email.trim().toLowerCase(),
+      email: bound.email.trim().toLowerCase(),
+      displayName: bound.displayName ?? null,
+    };
+  }
+  return null;
+}
+
+function saveStoredAuthUser(user: AtrilGoogleUser | null): void {
+  if (typeof window === 'undefined') return;
+  for (const storage of [window.sessionStorage, window.localStorage]) {
+    try {
+      if (user) {
+        storage.setItem(GIS_USER_STORAGE_KEY, JSON.stringify(user));
+      } else {
+        storage.removeItem(GIS_USER_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+}
+
 // Short-lived Drive token restored from sessionStorage / IndexedDB while unexpired (~50m TTL)
 let cachedAccessToken: string | null = loadCachedDriveToken();
+let currentAuthUser: AtrilGoogleUser | null = loadStoredAuthUser();
 
 function setCachedAccessToken(token: string | null, email?: string | null): void {
   cachedAccessToken = token;
@@ -64,25 +133,24 @@ export const invalidateAccessToken = (): void => {
   setCachedAccessToken(null);
 };
 
-export const getCurrentAuthUser = (): User | null => auth.currentUser;
+export const getCurrentAuthUser = (): User | null => {
+  if (!currentAuthUser) {
+    currentAuthUser = loadStoredAuthUser();
+  }
+  return currentAuthUser;
+};
 
 /**
- * Waits briefly for Firebase Auth to hydrate persisted IndexedDB state without blocking offline boot.
+ * Restores persisted local Drive OAuth token & bound Google identity asynchronously
+ * without relying on Firebase Auth IndexedDB polling (prevents DB_TIMEOUT).
  */
-export const waitForAuthReady = async (timeoutMs = 1500): Promise<User | null> => {
-  try {
-    await Promise.race([
-      auth.authStateReady(),
-      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-    ]);
-  } catch {
-    // ignore auth initialization errors offline
-  }
-  const effectiveEmail = auth.currentUser?.email ?? getBoundGoogleAccount()?.email ?? null;
+export const waitForAuthReady = async (_timeoutMs = 1500): Promise<User | null> => {
+  const user = getCurrentAuthUser();
+  const effectiveEmail = user?.email ?? getBoundGoogleAccount()?.email ?? null;
   if (!cachedAccessToken && effectiveEmail) {
     cachedAccessToken = await loadCachedDriveTokenAsync(effectiveEmail);
   }
-  return auth.currentUser;
+  return getCurrentAuthUser();
 };
 
 export function isPopupFallbackError(err: unknown): boolean {
@@ -97,7 +165,9 @@ export function isPopupFallbackError(err: unknown): boolean {
     code === 'auth/popup-closed-by-user' ||
     code === 'auth/cancelled-popup-request' ||
     code === 'auth/operation-not-supported-in-this-environment' ||
-    code === 'auth/web-storage-unsupported'
+    code === 'auth/web-storage-unsupported' ||
+    code === 'popup_failed_to_open' ||
+    code === 'popup_closed'
   ) {
     return true;
   }
@@ -106,7 +176,9 @@ export function isPopupFallbackError(err: unknown): boolean {
     msg.includes('cross-origin-opener-policy') ||
     msg.includes('window.closed') ||
     msg.includes('popup-closed-by-user') ||
-    msg.includes('popup-blocked')
+    msg.includes('popup-blocked') ||
+    msg.includes('popup_failed_to_open') ||
+    msg.includes('popup_closed')
   );
 }
 
@@ -117,7 +189,8 @@ export function shouldUseRedirectFallback(err: unknown): boolean {
       : '';
   if (
     code === 'auth/popup-closed-by-user' ||
-    code === 'auth/cancelled-popup-request'
+    code === 'auth/cancelled-popup-request' ||
+    code === 'popup_closed'
   ) {
     return false;
   }
@@ -137,34 +210,69 @@ export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: () => void
 ) => {
-  return onAuthStateChanged(auth, async (user: User | null) => {
-    if (user) {
-      let token = cachedAccessToken || loadCachedDriveToken(user.email);
-      if (!token) {
-        token = await loadCachedDriveTokenAsync(user.email);
+  let active = true;
+
+  const hydrate = async () => {
+    const boundEmail = getBoundGoogleAccount()?.email ?? null;
+    const user = getCurrentAuthUser();
+    const token =
+      cachedAccessToken ||
+      loadCachedDriveToken(user?.email ?? boundEmail) ||
+      (await loadCachedDriveTokenAsync(user?.email ?? boundEmail));
+    if (!active) return;
+
+    if (token) {
+      cachedAccessToken = token;
+      const effectiveUser =
+        user ??
+        (boundEmail
+          ? {
+              uid: boundEmail.trim().toLowerCase(),
+              email: boundEmail.trim().toLowerCase(),
+              displayName: getBoundGoogleAccount()?.displayName ?? boundEmail,
+            }
+          : null);
+      if (effectiveUser) {
+        currentAuthUser = effectiveUser;
+        if (onAuthSuccess) onAuthSuccess(effectiveUser, token);
       }
-      if (token) {
-        cachedAccessToken = token;
-        if (onAuthSuccess) onAuthSuccess(user, token);
-      } else if (!isSigningIn) {
-        cachedAccessToken = null;
-        if (onAuthFailure) onAuthFailure();
-      }
-    } else {
-      // Never wipe valid cached Drive token from IndexedDB on passive Firebase auth=null ticks;
-      // only explicit logoutGoogle() or HTTP 401 invalidateAccessToken() clears it.
-      const boundEmail = getBoundGoogleAccount()?.email ?? null;
-      const restored = boundEmail
-        ? cachedAccessToken || (await loadCachedDriveTokenAsync(boundEmail))
-        : null;
-      if (restored) {
-        cachedAccessToken = restored;
-      } else {
-        cachedAccessToken = null;
-        if (onAuthFailure) onAuthFailure();
-      }
+    } else if (onAuthFailure) {
+      cachedAccessToken = null;
+      onAuthFailure();
     }
-  });
+  };
+
+  void hydrate();
+
+  const onStorage = (event: StorageEvent) => {
+    if (
+      event.key !== null &&
+      event.key !== DRIVE_TOKEN_STORAGE_KEY &&
+      event.key !== GIS_USER_STORAGE_KEY
+    ) {
+      return;
+    }
+    const nextUser = loadStoredAuthUser();
+    const nextToken = loadCachedDriveToken(nextUser?.email ?? getBoundGoogleAccount()?.email);
+    currentAuthUser = nextUser;
+    cachedAccessToken = nextToken;
+    if (nextToken && nextUser) {
+      if (onAuthSuccess) onAuthSuccess(nextUser, nextToken);
+    } else if (!nextToken && onAuthFailure) {
+      onAuthFailure();
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', onStorage);
+  }
+
+  return () => {
+    active = false;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', onStorage);
+    }
+  };
 };
 
 export interface GoogleSignInOutcome {
@@ -174,54 +282,146 @@ export interface GoogleSignInOutcome {
 }
 
 /**
- * Captures pending OAuth redirect credentials at app boot when returning from signInWithRedirect.
- * Never blocks boot when offline or when no redirect flow was initiated.
+ * Redirect auth handler is disabled: ATRIL uses in-page Google Identity Services (GIS)
+ * OAuth tokens directly and never navigates to firebaseapp.com/__/auth/handler.
  */
 export const consumeRedirectAuthResult = async (): Promise<{
   user: User;
   accessToken: string | null;
 } | null> => {
-  let hasPendingRedirect = false;
-  try {
-    hasPendingRedirect = Boolean(sessionStorage.getItem(REDIRECT_ATTEMPT_KEY));
-  } catch {
-    hasPendingRedirect = false;
+  return null;
+};
+
+async function ensureGisLoaded(): Promise<NonNullable<GoogleAccountsWindow['google']>> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    throw new Error('Google Sign-In solo está disponible en el navegador.');
+  }
+
+  const win = window as unknown as GoogleAccountsWindow;
+  if (win.google?.accounts?.oauth2?.initTokenClient) {
+    return win.google;
   }
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return null;
+    throw new Error('Necesitas conexión a internet para conectar tu cuenta de Google.');
   }
 
-  if (!hasPendingRedirect) {
-    return null;
+  if (!gisScriptLoadPromise) {
+    gisScriptLoadPromise = new Promise<void>((resolve, reject) => {
+      const existingScript = document.querySelector<HTMLScriptElement>(
+        'script[src*="accounts.google.com/gsi/client"]'
+      );
+
+      const waitUntilReady = () => {
+        const startedAt = Date.now();
+        const poll = () => {
+          const g = (window as unknown as GoogleAccountsWindow).google;
+          if (g?.accounts?.oauth2?.initTokenClient) {
+            resolve();
+            return;
+          }
+          if (Date.now() - startedAt > 8000) {
+            reject(new Error('No se pudo inicializar Google Identity Services.'));
+            return;
+          }
+          setTimeout(poll, 80);
+        };
+        poll();
+      };
+
+      if (existingScript) {
+        if ((window as unknown as GoogleAccountsWindow).google?.accounts?.oauth2?.initTokenClient) {
+          resolve();
+          return;
+        }
+        existingScript.addEventListener('load', waitUntilReady, { once: true });
+        existingScript.addEventListener(
+          'error',
+          () => reject(new Error('No se pudo cargar el servicio de autenticación de Google.')),
+          { once: true }
+        );
+        waitUntilReady();
+        return;
+      }
+
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = waitUntilReady;
+      script.onerror = () =>
+        reject(new Error('No se pudo cargar el servicio de autenticación de Google.'));
+      document.head.appendChild(script);
+    }).finally(() => {
+      gisScriptLoadPromise = null;
+    });
+  }
+
+  await gisScriptLoadPromise;
+  const loaded = (window as unknown as GoogleAccountsWindow).google;
+  if (!loaded?.accounts?.oauth2?.initTokenClient) {
+    throw new Error('Google Identity Services no está disponible en este momento.');
+  }
+  return loaded;
+}
+
+async function fetchGoogleUserProfile(
+  accessToken: string,
+  fallbackHint?: string
+): Promise<AtrilGoogleUser> {
+  try {
+    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        sub?: string;
+        email?: string;
+        name?: string;
+      };
+      if (data.email?.trim()) {
+        const cleanEmail = data.email.trim().toLowerCase();
+        return {
+          uid: (data.sub || cleanEmail).trim(),
+          email: cleanEmail,
+          displayName: data.name?.trim() || cleanEmail,
+        };
+      }
+    }
+  } catch {
+    // Fallback to Drive about user endpoint
   }
 
   try {
-    const result = await Promise.race([
-      getRedirectResult(auth),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
-    ]);
-    try {
-      sessionStorage.removeItem(REDIRECT_ATTEMPT_KEY);
-    } catch {
-      // ignore storage restrictions
+    const driveRes = await fetch(
+      'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName,permissionId)',
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (driveRes.ok) {
+      const data = (await driveRes.json()) as {
+        user?: { emailAddress?: string; displayName?: string; permissionId?: string };
+      };
+      if (data.user?.emailAddress?.trim()) {
+        const cleanEmail = data.user.emailAddress.trim().toLowerCase();
+        return {
+          uid: (data.user.permissionId || cleanEmail).trim(),
+          email: cleanEmail,
+          displayName: data.user.displayName?.trim() || cleanEmail,
+        };
+      }
     }
-    if (!result?.user) return null;
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    const token = credential?.accessToken ?? null;
-    if (token) {
-      setCachedAccessToken(token, result.user.email);
-    }
-    return { user: result.user, accessToken: token };
-  } catch (err) {
-    try {
-      sessionStorage.removeItem(REDIRECT_ATTEMPT_KEY);
-    } catch {
-      // ignore
-    }
-    throw err;
+  } catch {
+    // Fallback to bound email hint
   }
-};
+
+  const bound = getBoundGoogleAccount();
+  const fallbackEmail = (fallbackHint || bound?.email || '').trim().toLowerCase() || null;
+  return {
+    uid: fallbackEmail || 'google-user',
+    email: fallbackEmail,
+    displayName: bound?.displayName || fallbackEmail,
+  };
+}
 
 export interface GoogleSignInOptions {
   loginHint?: string;
@@ -234,18 +434,14 @@ export const googleSignIn = async (
 ): Promise<GoogleSignInOutcome | null> => {
   const loginHint =
     typeof hintOrOptions === 'string' ? hintOrOptions : hintOrOptions?.loginHint;
-  const allowRedirect =
-    typeof hintOrOptions === 'object' && hintOrOptions !== null
-      ? Boolean(hintOrOptions.allowRedirect)
-      : false;
   const forcePrompt =
     typeof hintOrOptions === 'object' && hintOrOptions !== null
       ? Boolean(hintOrOptions.forcePrompt)
       : false;
 
-  // Reuse active unexpired token + Firebase session without opening any popup window
+  // Reuse active unexpired token + stored Google account without triggering OAuth UI
   if (!forcePrompt) {
-    const currentUser = auth.currentUser;
+    const currentUser = getCurrentAuthUser();
     const normHint = (loginHint || '').trim().toLowerCase();
     const normCurrent = (currentUser?.email || '').trim().toLowerCase();
     const emailMatches = !normHint || !normCurrent || normHint === normCurrent;
@@ -266,88 +462,88 @@ export const googleSignIn = async (
     return inFlightSignInPromise;
   }
 
-  const provider = buildGoogleProvider(loginHint);
-  inFlightSignInPromise = (async () => {
+  inFlightSignInPromise = (async (): Promise<GoogleSignInOutcome | null> => {
     try {
-      isSigningIn = true;
-
-      // On top-level browsers (GitHub Pages / standalone PWA), use clean same-tab redirect
-      // directly so firebaseapp.com/__/auth/handler popups and COOP window.closed errors never fire.
-      if (allowRedirect && !isEmbeddedIframe()) {
-        let recentlyRedirected = false;
-        try {
-          const lastAttempt = Number(sessionStorage.getItem(REDIRECT_ATTEMPT_KEY) || '0');
-          recentlyRedirected = Date.now() - lastAttempt < REDIRECT_COOLDOWN_MS;
-        } catch {
-          recentlyRedirected = false;
-        }
-
-        if (!recentlyRedirected) {
-          try {
-            sessionStorage.setItem(REDIRECT_ATTEMPT_KEY, String(Date.now()));
-          } catch {
-            // ignore
-          }
-          await signInWithRedirect(auth, provider);
-          return { status: 'redirecting' as const };
-        }
-
-        throw new Error(
-          'No se completó el inicio de sesión con Google. Espera unos segundos e intenta de nuevo.'
-        );
+      if (!GOOGLE_CLIENT_ID) {
+        throw new Error('Falta configurar el ID de cliente OAuth de Google.');
       }
 
-      const result = await signInWithPopup(auth, provider);
-      const credential = GoogleAuthProvider.credentialFromResult(result);
-      if (!credential?.accessToken) {
-        throw new Error('No se pudo obtener el token de acceso de Google Drive.');
+      const g = await ensureGisLoaded();
+      const oauth2 = g.accounts?.oauth2;
+      if (!oauth2?.initTokenClient) {
+        throw new Error('El cliente OAuth de Google no está disponible.');
       }
-      try {
-        sessionStorage.removeItem(REDIRECT_ATTEMPT_KEY);
-      } catch {
-        // ignore
-      }
-      setCachedAccessToken(credential.accessToken, result.user.email);
-      return {
-        status: 'success' as const,
-        user: result.user,
-        accessToken: credential.accessToken,
-      };
-    } catch (err) {
-      if (isPopupFallbackError(err)) {
-        if (allowRedirect && shouldUseRedirectFallback(err)) {
-          let recentlyRedirected = false;
-          try {
-            const lastAttempt = Number(sessionStorage.getItem(REDIRECT_ATTEMPT_KEY) || '0');
-            recentlyRedirected = Date.now() - lastAttempt < REDIRECT_COOLDOWN_MS;
-          } catch {
-            recentlyRedirected = false;
-          }
 
-          if (!recentlyRedirected && !isEmbeddedIframe()) {
-            try {
-              sessionStorage.setItem(REDIRECT_ATTEMPT_KEY, String(Date.now()));
-            } catch {
-              // ignore
+      const tokenResponse = await new Promise<GisTokenResponse>((resolve, reject) => {
+        let settled = false;
+        const finishError = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        };
+
+        const client = oauth2.initTokenClient({
+          client_id: GOOGLE_CLIENT_ID,
+          scope: [...WORKSPACE_SCOPES, 'openid', 'email', 'profile'].join(' '),
+          ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
+          callback: (resp) => {
+            if (settled) return;
+            settled = true;
+            if (resp.error || !resp.access_token) {
+              finishError(
+                new Error(
+                  resp.error_description ||
+                    'No se pudo obtener el token de acceso de Google Drive.'
+                )
+              );
+              return;
             }
-            await signInWithRedirect(auth, provider);
-            return { status: 'redirecting' as const };
-          }
-        }
+            resolve(resp);
+          },
+          error_callback: (err) => {
+            const type = String(err?.type || '').toLowerCase();
+            if (type === 'popup_closed') {
+              finishError(
+                new Error('Se cerró la ventana de acceso de Google antes de completar la conexión.')
+              );
+              return;
+            }
+            if (type === 'popup_failed_to_open') {
+              finishError(
+                new Error(
+                  'El navegador bloqueó la ventana de inicio de sesión de Google. Permite las ventanas emergentes e intenta de nuevo.'
+                )
+              );
+              return;
+            }
+            finishError(
+              new Error(err?.message || 'No se pudo completar la conexión con Google.')
+            );
+          },
+        });
 
-        if (isEmbeddedIframe()) {
-          throw new Error(
-            'El navegador bloqueó la ventana emergente de Google. Permite las ventanas emergentes o abre ATRIL en una pestaña directa del navegador.'
-          );
-        }
+        client.requestAccessToken({
+          prompt: forcePrompt ? 'select_account' : loginHint?.trim() ? '' : 'select_account',
+          ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
+        });
+      });
 
-        throw new Error(
-          'No se completó el inicio de sesión con Google. Permite la ventana emergente e intenta de nuevo.'
-        );
+      const token = tokenResponse.access_token;
+      if (!token) {
+        throw new Error('No se recibió el token de Google Drive.');
       }
-      throw err;
+
+      const user = await fetchGoogleUserProfile(token, loginHint);
+      currentAuthUser = user;
+      saveStoredAuthUser(user);
+      setCachedAccessToken(token, user.email);
+
+      return {
+        status: 'success',
+        user,
+        accessToken: token,
+      };
     } finally {
-      isSigningIn = false;
       inFlightSignInPromise = null;
     }
   })();
@@ -359,7 +555,7 @@ export const getAccessToken = async (expectedEmail?: string | null): Promise<str
   if (cachedAccessToken) return cachedAccessToken;
   const boundEmail = getBoundGoogleAccount()?.email ?? null;
   const restored = await loadCachedDriveTokenAsync(
-    expectedEmail ?? auth.currentUser?.email ?? boundEmail
+    expectedEmail ?? currentAuthUser?.email ?? boundEmail
   );
   if (restored) {
     cachedAccessToken = restored;
@@ -368,7 +564,17 @@ export const getAccessToken = async (expectedEmail?: string | null): Promise<str
 };
 
 export const logoutGoogle = async (): Promise<void> => {
-  await auth.signOut();
+  const tokenToRevoke = cachedAccessToken;
+  currentAuthUser = null;
+  saveStoredAuthUser(null);
   setCachedAccessToken(null);
-};
 
+  if (tokenToRevoke && typeof window !== 'undefined') {
+    try {
+      const g = (window as unknown as GoogleAccountsWindow).google;
+      g?.accounts?.oauth2?.revoke?.(tokenToRevoke);
+    } catch {
+      // ignore revoke errors offline
+    }
+  }
+};

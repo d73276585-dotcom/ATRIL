@@ -14,6 +14,7 @@ import { formatGroupDisplayName, parseCsvRows } from '../utils/activation';
 import {
   extractSpreadsheetTitleFromHtml,
   fetchPublicSheetTabCsv,
+  probePublicSheetDeleted,
 } from './googleSheetsPublic';
 import { sortSongsCorrelative } from '../utils/correlativeOrder';
 
@@ -41,6 +42,30 @@ export class GoogleWorkspaceError extends Error {
     this.status = status;
     this.retryAfterMs = retryAfterMs;
   }
+}
+
+export class GroupDeletedError extends Error {
+  readonly isGroupDeleted = true;
+  constructor(message = 'El administrador eliminó este grupo.') {
+    super(message);
+    this.name = 'GroupDeletedError';
+  }
+}
+
+export function isGroupDeletedError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof GroupDeletedError) return true;
+  if (
+    typeof err === 'object' &&
+    'isGroupDeleted' in err &&
+    Boolean((err as { isGroupDeleted?: boolean }).isGroupDeleted)
+  ) {
+    return true;
+  }
+  if (err instanceof GoogleWorkspaceError && (err.status === 404 || err.status === 410)) {
+    return true;
+  }
+  return false;
 }
 
 export function compute429BackoffMs(
@@ -275,12 +300,21 @@ export async function listUserGroupSpreadsheets(
     `name contains 'Grupo:' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false`
   );
   const res = await googleFetch(
-    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,webViewLink)&orderBy=modifiedTime desc`,
+    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,webViewLink,trashed,appProperties)&orderBy=modifiedTime desc`,
     accessToken
   );
   if (!res.ok) return [];
-  const data = (await res.json()) as { files?: DriveSheetSummary[] };
-  return data.files ?? [];
+  const data = (await res.json()) as {
+    files?: Array<
+      DriveSheetSummary & {
+        trashed?: boolean;
+        appProperties?: Record<string, string>;
+      }
+    >;
+  };
+  return (data.files ?? [])
+    .filter((f) => !f.trashed && f.appProperties?.atrilDeleted !== 'true')
+    .map(({ id, name, webViewLink }) => ({ id, name, webViewLink }));
 }
 
 export async function findOrCreateGroupSpreadsheet(
@@ -322,12 +356,93 @@ export async function trashDriveSpreadsheet(
   accessToken: string,
   spreadsheetId: string
 ): Promise<void> {
+  const cleanId = spreadsheetId.trim();
+  invalidateSpreadsheetCache(cleanId);
+  const deletedAtIso = new Date().toISOString();
+
+  // 1) Write explicit deleted: true / status: "DELETED" inside CONFIG before trashing
+  try {
+    const configReadRes = await googleFetch(
+      `${SHEETS_API}/${encodeURIComponent(cleanId)}/values/CONFIG!A1:B100`,
+      accessToken
+    );
+    if (configReadRes.status === 401) {
+      throw new GoogleWorkspaceError(
+        'La sesión de Google Drive expiró. Reconecta tu cuenta para eliminar el grupo.',
+        401
+      );
+    }
+    if (configReadRes.status === 404) {
+      return;
+    }
+
+    let existingRows: string[][] = [];
+    if (configReadRes.ok) {
+      const configData = (await configReadRes.json()) as { values?: string[][] };
+      existingRows = configData.values ?? [];
+    }
+
+    let ritmoOrderVal = '[]';
+    let parsedAccess: Record<string, unknown> = {
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: [],
+      joinedDevices: [],
+      blockedDevices: [],
+    };
+    for (let i = 1; i < existingRows.length; i++) {
+      const row = existingRows[i];
+      const clave = String(row?.[0] ?? '').trim().toLowerCase();
+      if ((clave === 'ritmo_order' || clave === 'ritmosorder') && row?.[1]) {
+        ritmoOrderVal = String(row[1]);
+      } else if (clave === 'group_access' && row?.[1]) {
+        parsedAccess = safeJsonParse<Record<string, unknown>>(String(row[1]), parsedAccess);
+      }
+    }
+
+    const updatedAccess = {
+      ...parsedAccess,
+      deleted: true,
+      status: 'DELETED',
+      deletedAt: deletedAtIso,
+    };
+
+    await googleFetch(
+      `${SHEETS_API}/${encodeURIComponent(cleanId)}/values/CONFIG!A1?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          values: [
+            ['CLAVE', 'VALOR'],
+            ['ritmo_order', ritmoOrderVal],
+            ['group_access', JSON.stringify(updatedAccess)],
+            ['group_status', 'DELETED'],
+          ],
+        }),
+      }
+    ).catch(() => {});
+  } catch (err) {
+    if (err instanceof GoogleWorkspaceError && err.status === 401) {
+      throw err;
+    }
+    // Continue trashing in Drive even if sheet CONFIG write fails
+  }
+
+  // 2) Mark Drive file appProperties + move file to Drive Trash (trashed: true)
   const res = await googleFetch(
-    `${DRIVE_FILES_API}/${encodeURIComponent(spreadsheetId)}`,
+    `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}`,
     accessToken,
     {
       method: 'PATCH',
-      body: JSON.stringify({ trashed: true }),
+      body: JSON.stringify({
+        trashed: true,
+        appProperties: {
+          atrilDeleted: 'true',
+          atrilStatus: 'DELETED',
+        },
+        description: 'ATRIL_GROUP_DELETED',
+      }),
     }
   );
   if (res.status === 404) {
@@ -633,6 +748,7 @@ export function parseAtrilSnapshotFromRows(params: {
       const raw = String(row[1] ?? '').trim();
       const parsed = safeJsonParse<Partial<GroupAccessConfig>>(raw, {});
       groupAccess = {
+        ...(groupAccess ?? {}),
         ...(typeof parsed.ownerUid === 'string' && parsed.ownerUid.trim()
           ? { ownerUid: parsed.ownerUid.trim() }
           : {}),
@@ -653,7 +769,29 @@ export function parseAtrilSnapshotFromRows(params: {
                 Boolean(d && typeof d.deviceId === 'string' && d.deviceId.trim())
             )
           : [],
+        ...(parsed.deleted || groupAccess?.deleted ? { deleted: true } : {}),
+        ...(typeof parsed.status === 'string' && parsed.status.trim()
+          ? { status: parsed.status.trim().toUpperCase() }
+          : groupAccess?.status
+            ? { status: groupAccess.status }
+            : {}),
+        ...(typeof parsed.deletedAt === 'string' && parsed.deletedAt.trim()
+          ? { deletedAt: parsed.deletedAt.trim() }
+          : {}),
       };
+    } else if (clave === 'group_status') {
+      const statusVal = String(row[1] ?? '').trim().toUpperCase();
+      if (statusVal === 'DELETED') {
+        groupAccess = {
+          ...(groupAccess ?? {
+            restrictedToMembers: false,
+            members: [],
+            blockedEmails: [],
+          }),
+          deleted: true,
+          status: 'DELETED',
+        };
+      }
     }
   }
 
@@ -697,6 +835,11 @@ export async function loadSpreadsheetSnapshot(
         throw new GoogleWorkspaceError(
           'La sesión de Google Drive expiró. Reconecta tu cuenta para sincronizar.',
           401
+        );
+      }
+      if (metaRes.status === 404) {
+        throw new GroupDeletedError(
+          'El administrador eliminó este grupo o ya no existe en Google Drive.'
         );
       }
       throw new GoogleWorkspaceError(
@@ -786,6 +929,10 @@ export async function loadSpreadsheetSnapshot(
       legacyListRows: rowsByKey.legacyList,
       legacySongRows: rowsByKey.legacySong,
     });
+
+    if (snapshot.groupAccess?.deleted || snapshot.groupAccess?.status === 'DELETED') {
+      throw new GroupDeletedError('El administrador eliminó este grupo.');
+    }
 
     const result = {
       title: meta.properties?.title ?? 'Atril Repertorio',
@@ -902,6 +1049,9 @@ export async function saveSpreadsheetSnapshot(
     ['ritmo_order', JSON.stringify(snapshot.ritmosOrder || [])],
     ...(snapshot.groupAccess
       ? [['group_access', JSON.stringify(snapshot.groupAccess)]]
+      : []),
+    ...(snapshot.groupAccess?.deleted || snapshot.groupAccess?.status === 'DELETED'
+      ? [['group_status', 'DELETED']]
       : []),
   ];
 
@@ -1049,7 +1199,7 @@ export async function loadPublicGroupSpreadsheet(
     title: string;
     snapshot: AtrilRepertoireSnapshot;
   }> => {
-    if (accessToken && !options?.preferPublicFirst) {
+      if (accessToken && !options?.preferPublicFirst) {
       try {
         const result = await loadSpreadsheetSnapshot(accessToken, cleanId, {
           forceRefresh: options?.forceRefresh,
@@ -1060,6 +1210,10 @@ export async function loadPublicGroupSpreadsheet(
         });
         return result;
       } catch (err) {
+        if (err instanceof GroupDeletedError) {
+          publicGroupMemoryCache.delete(cleanId);
+          throw err;
+        }
         if (err instanceof GoogleWorkspaceError && err.status === 429) {
           throw err;
         }
@@ -1094,6 +1248,19 @@ export async function loadPublicGroupSpreadsheet(
         fetchPublicSheetTabCsv(cleanId, 'CONFIG', cacheBust),
       ]);
 
+      if (configCsv) {
+        const configOnlySnap = parseAtrilSnapshotFromRows({
+          cancioneroRows: [],
+          repertorioRows: [],
+          tonosRows: [],
+          configRows: parseCsvRows(configCsv),
+        });
+        if (configOnlySnap.groupAccess?.deleted || configOnlySnap.groupAccess?.status === 'DELETED') {
+          publicGroupMemoryCache.delete(cleanId);
+          throw new GroupDeletedError('El administrador eliminó este grupo.');
+        }
+      }
+
       if (!cancioneroCsv) {
         [legacyListasCsv, legacyCancionesCsv] = await Promise.all([
           fetchPublicSheetTabCsv(cleanId, 'Listas', cacheBust),
@@ -1105,6 +1272,9 @@ export async function loadPublicGroupSpreadsheet(
         fallbackCsv = await fetchPublicSheetTabCsv(cleanId, undefined, cacheBust);
       }
     } catch (err) {
+      if (err instanceof GroupDeletedError) {
+        throw err;
+      }
       if (err instanceof Error && err.message === 'RATE_LIMIT_429') {
         publicConsecutive429Count += 1;
         const backoffMs = compute429BackoffMs(publicConsecutive429Count);
@@ -1132,12 +1302,17 @@ export async function loadPublicGroupSpreadsheet(
             `https://docs.google.com/spreadsheets/d/${encodeURIComponent(cleanId)}/htmlview`,
             { redirect: 'follow', cache: 'no-store' }
           );
+          if (htmlRes.status === 404 || htmlRes.status === 410) {
+            publicGroupMemoryCache.delete(cleanId);
+            throw new GroupDeletedError('El administrador eliminó este grupo.');
+          }
           if (htmlRes.ok) {
             const html = await htmlRes.text();
             const extracted = extractSpreadsheetTitleFromHtml(html);
             if (extracted) resolvedTitle = extracted;
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof GroupDeletedError) throw err;
           // Optional title probe fallback
         }
       }
@@ -1154,6 +1329,11 @@ export async function loadPublicGroupSpreadsheet(
             : [],
       });
 
+      if (snapshot.groupAccess?.deleted || snapshot.groupAccess?.status === 'DELETED') {
+        publicGroupMemoryCache.delete(cleanId);
+        throw new GroupDeletedError('El administrador eliminó este grupo.');
+      }
+
       const result = {
         title: resolvedTitle,
         snapshot,
@@ -1166,8 +1346,33 @@ export async function loadPublicGroupSpreadsheet(
       return result;
     }
 
+    // Check if the spreadsheet was trashed or permanently removed (404/410)
+    if (await probePublicSheetDeleted(cleanId)) {
+      publicGroupMemoryCache.delete(cleanId);
+      throw new GroupDeletedError('El administrador eliminó este grupo.');
+    }
+
     if (accessToken && options?.preferPublicFirst) {
       try {
+        const metaRes = await googleFetch(
+          `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?fields=id,trashed,appProperties`,
+          accessToken
+        );
+        if (metaRes.status === 404 || metaRes.status === 410) {
+          publicGroupMemoryCache.delete(cleanId);
+          throw new GroupDeletedError('El administrador eliminó este grupo.');
+        }
+        if (metaRes.ok) {
+          const meta = (await metaRes.json()) as {
+            trashed?: boolean;
+            appProperties?: Record<string, string>;
+          };
+          if (meta.trashed || meta.appProperties?.atrilDeleted === 'true') {
+            publicGroupMemoryCache.delete(cleanId);
+            throw new GroupDeletedError('El administrador eliminó este grupo.');
+          }
+        }
+
         const result = await loadSpreadsheetSnapshot(accessToken, cleanId, {
           forceRefresh: options?.forceRefresh,
         });
@@ -1177,6 +1382,10 @@ export async function loadPublicGroupSpreadsheet(
         });
         return result;
       } catch (err) {
+        if (err instanceof GroupDeletedError) {
+          publicGroupMemoryCache.delete(cleanId);
+          throw err;
+        }
         if (err instanceof GoogleWorkspaceError && err.status === 429) {
           throw err;
         }

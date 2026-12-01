@@ -55,6 +55,9 @@ export interface GroupAccessConfig {
   blockedEmails: string[];
   joinedDevices?: GroupDeviceEntry[];
   blockedDevices?: GroupDeviceEntry[];
+  deleted?: boolean;
+  status?: 'ACTIVE' | 'DELETED' | string;
+  deletedAt?: string;
 }
 
 export interface SavedJoinedGroup {

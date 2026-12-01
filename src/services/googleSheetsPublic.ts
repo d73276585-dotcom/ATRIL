@@ -60,6 +60,32 @@ export async function fetchPublicSheetTabCsv(
   }
 }
 
+export async function probePublicSheetDeleted(spreadsheetId: string): Promise<boolean> {
+  try {
+    const res = await fetch(
+      `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId.trim())}/htmlview?_ts=${Date.now()}`,
+      { redirect: 'follow', cache: 'no-store' }
+    );
+    if (res.status === 404 || res.status === 410) {
+      return true;
+    }
+    if (res.ok) {
+      const html = await res.text().catch(() => '');
+      const lower = html.toLowerCase();
+      if (
+        lower.includes('file you have requested does not exist') ||
+        lower.includes('archivo que solicitaste no existe') ||
+        lower.includes('el archivo que has solicitado no existe')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Consulta el Web App de Google Apps Script para validar el código ATR-... en Google Sheets:
  * - Si existe y su ESTADO es DISPONIBLE, lo marca como USADO + registra FECHA DE USO y autoriza el equipo.

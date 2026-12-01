@@ -4,10 +4,13 @@ import {
   compute429BackoffMs,
   getSheetsRateLimitState,
   GoogleWorkspaceError,
+  GroupDeletedError,
   invalidateSpreadsheetCache,
+  isGroupDeletedError,
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
   resetSheetsRateLimitState,
+  trashDriveSpreadsheet,
 } from './googleWorkspace';
 
 test('compute429BackoffMs increases progressively and honors Retry-After headers', () => {
@@ -244,4 +247,94 @@ test('loadPublicGroupSpreadsheet with preferPublicFirst queries public CSV with 
     invalidateSpreadsheetCache();
   }
 });
+
+test('trashDriveSpreadsheet writes deleted/DELETED CONFIG marker before trashing Drive file, and reads detect GroupDeletedError', async () => {
+  const originalFetch = globalThis.fetch;
+  const sequence: Array<{ method: string; url: string; body?: string }> = [];
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    sequence.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
+
+    if (url.includes('/values/CONFIG!A1:B100') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          values: [
+            ['CLAVE', 'VALOR'],
+            ['ritmo_order', '["CUMBIA"]'],
+            ['group_access', '{"restrictedToMembers":false,"members":[],"blockedEmails":[]}'],
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/values/CONFIG!A1') && method === 'PUT') {
+      return new Response(JSON.stringify({ updatedRange: 'CONFIG!A1:B4' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/drive/v3/files/sheet-del-1') && method === 'PATCH') {
+      return new Response(JSON.stringify({ id: 'sheet-del-1', trashed: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('sheet=CONFIG') && url.includes('sheet-del-marked')) {
+      return new Response(
+        'CLAVE,VALOR\ngroup_access,"{""restrictedToMembers"":false,""deleted"":true,""status"":""DELETED""}"\ngroup_status,DELETED',
+        { status: 200, headers: { 'Content-Type': 'text/csv' } }
+      );
+    }
+    if (url.includes('sheet-del-404')) {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (url.includes('docs.google.com') && url.includes('sheet-del-marked')) {
+      return new Response('ID,ORDEN,TITULO\n1,1,TEMA', {
+        status: 200,
+        headers: { 'Content-Type': 'text/csv' },
+      });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await trashDriveSpreadsheet('tok-admin', 'sheet-del-1');
+    assert.equal(sequence.length, 3);
+    assert.equal(sequence[0].method, 'GET');
+    assert.equal(sequence[1].method, 'PUT');
+    assert.ok(sequence[1].body?.includes('\\"deleted\\":true'));
+    assert.ok(sequence[1].body?.includes('DELETED'));
+    assert.equal(sequence[2].method, 'PATCH');
+    assert.ok(sequence[2].body?.includes('"trashed":true'));
+    assert.ok(sequence[2].body?.includes('"atrilDeleted":"true"'));
+
+    await assert.rejects(
+      () =>
+        loadPublicGroupSpreadsheet('sheet-del-marked', null, {
+          forceRefresh: true,
+          preferPublicFirst: true,
+        }),
+      (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
+    );
+
+    await assert.rejects(
+      () =>
+        loadPublicGroupSpreadsheet('sheet-del-404', null, {
+          forceRefresh: true,
+          preferPublicFirst: true,
+        }),
+      (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
 
