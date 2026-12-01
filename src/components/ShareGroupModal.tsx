@@ -76,20 +76,73 @@ export function ShareGroupModal({
   const [isRefreshing, setIsRefreshing] = useState(false);
   const onRefreshAccessListsRef = useRef(onRefreshAccessLists);
   onRefreshAccessListsRef.current = onRefreshAccessLists;
+  const inFlightPollRef = useRef(false);
+
+  const isDemoGroup = Boolean(spreadsheetId?.startsWith('demo-group-sheet'));
+  const isPendingDrive = Boolean(
+    spreadsheetId && isLocalPendingGroupId(spreadsheetId) && !isDemoGroup
+  );
 
   useEffect(() => {
-    if (!isOpen) return;
-    setIsRefreshing(true);
-    onRefreshAccessListsRef
-      .current(Boolean(isOnline))
-      .catch(() => {})
-      .finally(() => setIsRefreshing(false));
-  }, [isOpen, isOnline]);
+    if (!isOpen || !spreadsheetId) return;
+
+    let active = true;
+    const runPoll = async (force: boolean, showSpin: boolean) => {
+      if (!active || inFlightPollRef.current) return;
+      if (!force && typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      inFlightPollRef.current = true;
+      if (showSpin) setIsRefreshing(true);
+      try {
+        await onRefreshAccessListsRef.current(force);
+      } catch {
+        // ignore transient refresh failures
+      } finally {
+        inFlightPollRef.current = false;
+        if (active && showSpin) setIsRefreshing(false);
+      }
+    };
+
+    void runPoll(Boolean(isOnline), true);
+
+    if (isDemoGroup || isPendingDrive) {
+      return () => {
+        active = false;
+      };
+    }
+
+    const handleFocus = () => {
+      void runPoll(false, false);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void runPoll(false, false);
+      }
+    };
+    const handleOnline = () => {
+      void runPoll(true, false);
+    };
+
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void runPoll(false, false);
+    }, 9_000);
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      window.clearInterval(intervalId);
+    };
+  }, [isOpen, isOnline, spreadsheetId, isDemoGroup, isPendingDrive]);
 
   if (!isOpen || !spreadsheetId) return null;
 
-  const isDemoGroup = spreadsheetId.startsWith('demo-group-sheet');
-  const isPendingDrive = isLocalPendingGroupId(spreadsheetId) && !isDemoGroup;
   const cleanName = formatGroupDisplayName(groupName) || 'GRUPO';
   const inviteUrl = buildGroupInviteUrl(spreadsheetId, cleanName);
   const sheetLink =

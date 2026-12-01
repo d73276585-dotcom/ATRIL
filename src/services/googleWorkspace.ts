@@ -109,6 +109,14 @@ const inFlightPublicGroupReads = new Map<
   string,
   Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }>
 >();
+const configAccessMemoryCache = new Map<
+  string,
+  { fetchedAt: number; groupAccess?: GroupAccessConfig; ritmosOrder: string[] }
+>();
+const inFlightConfigAccessReads = new Map<
+  string,
+  Promise<{ groupAccess?: GroupAccessConfig; ritmosOrder: string[] }>
+>();
 
 export function getSheetsRateLimitState(): {
   isCoolingDown: boolean;
@@ -138,11 +146,13 @@ export function invalidateSpreadsheetCache(spreadsheetId?: string): void {
   if (!spreadsheetId) {
     snapshotMemoryCache.clear();
     publicGroupMemoryCache.clear();
+    configAccessMemoryCache.clear();
     return;
   }
   const cleanId = spreadsheetId.trim();
   snapshotMemoryCache.delete(cleanId);
   publicGroupMemoryCache.delete(cleanId);
+  configAccessMemoryCache.delete(cleanId);
 }
 
 function enqueueSheetsRequest<T>(task: () => Promise<T>): Promise<T> {
@@ -752,6 +762,9 @@ export function parseAtrilSnapshotFromRows(params: {
         ...(typeof parsed.ownerUid === 'string' && parsed.ownerUid.trim()
           ? { ownerUid: parsed.ownerUid.trim() }
           : {}),
+        ...(typeof parsed.ownerEmail === 'string' && parsed.ownerEmail.trim()
+          ? { ownerEmail: parsed.ownerEmail.trim().toLowerCase() }
+          : {}),
         restrictedToMembers: Boolean(parsed.restrictedToMembers),
         members: Array.isArray(parsed.members) ? parsed.members : [],
         blockedEmails: Array.isArray(parsed.blockedEmails)
@@ -1108,6 +1121,11 @@ export async function saveSpreadsheetSnapshot(
     snapshot,
     fetchedAt: Date.now(),
   });
+  configAccessMemoryCache.set(spreadsheetId.trim(), {
+    fetchedAt: Date.now(),
+    groupAccess: snapshot.groupAccess,
+    ritmosOrder: snapshot.ritmosOrder || [...DEFAULT_RITMOS_ORDER],
+  });
 
   if (deletedSongBackup) {
     const existingTrashRes = await googleFetch(
@@ -1164,6 +1182,163 @@ export async function saveSpreadsheetSnapshot(
         }),
       }
     );
+  }
+}
+
+/**
+ * Lightweight 1-call read of CONFIG!A1:B100 for real-time member/blacklist polling
+ * without fetching all song tabs.
+ */
+export async function loadGroupAccessFromSheet(
+  accessToken: string,
+  spreadsheetId: string,
+  options?: { forceRefresh?: boolean; minIntervalMs?: number }
+): Promise<{ groupAccess?: GroupAccessConfig; ritmosOrder: string[] }> {
+  const cleanId = spreadsheetId.trim();
+  const cached = configAccessMemoryCache.get(cleanId);
+  const ageMs = cached ? Date.now() - cached.fetchedAt : Infinity;
+
+  if (cached) {
+    if (!options?.forceRefresh && ageMs <= DEFAULT_SNAPSHOT_CACHE_TTL_MS) {
+      return { groupAccess: cached.groupAccess, ritmosOrder: cached.ritmosOrder };
+    }
+    if (options?.minIntervalMs && options.minIntervalMs > 0 && ageMs < options.minIntervalMs) {
+      return { groupAccess: cached.groupAccess, ritmosOrder: cached.ritmosOrder };
+    }
+  }
+
+  const inFlight = inFlightConfigAccessReads.get(cleanId);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const fetchTask = (async () => {
+    const res = await googleFetch(
+      `${SHEETS_API}/${encodeURIComponent(cleanId)}/values/CONFIG!A1:B100`,
+      accessToken
+    );
+    if (!res.ok) {
+      if (res.status === 401) {
+        throw new GoogleWorkspaceError(
+          'La sesión de Google Drive expiró. Reconecta tu cuenta para sincronizar.',
+          401
+        );
+      }
+      if (res.status === 404 || res.status === 410) {
+        throw new GroupDeletedError(
+          'El administrador eliminó este grupo o ya no existe en Google Drive.'
+        );
+      }
+      throw new GoogleWorkspaceError(
+        'No se pudo consultar la configuración del grupo.',
+        res.status
+      );
+    }
+
+    const data = (await res.json()) as { values?: string[][] };
+    const parsed = parseAtrilSnapshotFromRows({
+      cancioneroRows: [],
+      repertorioRows: [],
+      tonosRows: [],
+      configRows: data.values ?? [],
+    });
+
+    if (parsed.groupAccess?.deleted || parsed.groupAccess?.status === 'DELETED') {
+      throw new GroupDeletedError('El administrador eliminó este grupo.');
+    }
+
+    const result = {
+      groupAccess: parsed.groupAccess,
+      ritmosOrder: parsed.ritmosOrder,
+    };
+    configAccessMemoryCache.set(cleanId, {
+      fetchedAt: Date.now(),
+      ...result,
+    });
+    const prevSnap = snapshotMemoryCache.get(cleanId);
+    if (prevSnap) {
+      snapshotMemoryCache.set(cleanId, {
+        ...prevSnap,
+        snapshot: {
+          ...prevSnap.snapshot,
+          groupAccess: parsed.groupAccess,
+        },
+        fetchedAt: Date.now(),
+      });
+    }
+    return result;
+  })();
+
+  inFlightConfigAccessReads.set(cleanId, fetchTask);
+  try {
+    return await fetchTask;
+  } finally {
+    if (inFlightConfigAccessReads.get(cleanId) === fetchTask) {
+      inFlightConfigAccessReads.delete(cleanId);
+    }
+  }
+}
+
+/**
+ * Lightweight 1-call update of CONFIG!A1:B10 so the Admin backs up newly joined devices
+ * into the group's Google Sheet without overwriting songs or repertorios.
+ */
+export async function saveGroupAccessConfigToSheet(
+  accessToken: string,
+  spreadsheetId: string,
+  groupAccess: GroupAccessConfig,
+  ritmosOrder: string[] = [...DEFAULT_RITMOS_ORDER]
+): Promise<void> {
+  const cleanId = spreadsheetId.trim();
+  const configValues: string[][] = [
+    ['CLAVE', 'VALOR'],
+    ['ritmo_order', JSON.stringify(ritmosOrder)],
+    ['group_access', JSON.stringify(groupAccess)],
+    ...(groupAccess.deleted || groupAccess.status === 'DELETED'
+      ? [['group_status', 'DELETED']]
+      : []),
+  ];
+
+  const putRes = await googleFetch(
+    `${SHEETS_API}/${encodeURIComponent(cleanId)}/values/CONFIG!A1?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        range: 'CONFIG!A1',
+        values: configValues,
+      }),
+    }
+  );
+
+  if (!putRes.ok) {
+    if (putRes.status === 401) {
+      throw new GoogleWorkspaceError(
+        'La sesión de Google Drive expiró. Reconecta tu cuenta para guardar.',
+        401
+      );
+    }
+    throw new GoogleWorkspaceError(
+      'No se pudo respaldar el registro de integrantes en la hoja del grupo.',
+      putRes.status
+    );
+  }
+
+  configAccessMemoryCache.set(cleanId, {
+    fetchedAt: Date.now(),
+    groupAccess,
+    ritmosOrder,
+  });
+  const prevSnap = snapshotMemoryCache.get(cleanId);
+  if (prevSnap) {
+    snapshotMemoryCache.set(cleanId, {
+      ...prevSnap,
+      snapshot: {
+        ...prevSnap.snapshot,
+        groupAccess,
+      },
+      fetchedAt: Date.now(),
+    });
   }
 }
 

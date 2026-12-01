@@ -25,6 +25,8 @@ import {
   verifyDeviceCodeForAccountAndDevice,
   evaluateAppsScriptActivationResponse,
   getLockedAccountMessage,
+  isUserOwnerOfGroup,
+  excludeOwnerEntriesFromJoinedDevices,
   mergeJoinedDeviceLists,
   upsertJoinedDeviceEntry,
   buildCleanSameTabUrl,
@@ -494,3 +496,67 @@ test('buildCleanSameTabUrl strips group share params while keeping base path and
     'https://usuario.github.io/atril/'
   );
 });
+
+test('isUserOwnerOfGroup and excludeOwnerEntriesFromJoinedDevices prevent counting creator as guest member', () => {
+  assert.equal(
+    isUserOwnerOfGroup({
+      spreadsheetId: 'sheet-owned-1',
+      ownedGroups: [{ id: 'sheet-owned-1', name: 'Grupo: Banda Norte' }],
+      userEmail: 'otro@gmail.com',
+    }),
+    true
+  );
+
+  assert.equal(
+    isUserOwnerOfGroup({
+      spreadsheetId: 'sheet-other-device',
+      ownedGroups: [],
+      groupAccess: {
+        ownerUid: 'admin@banda.com',
+        ownerEmail: 'admin@banda.com',
+      },
+      userEmail: 'ADMIN@banda.com',
+      userUid: 'admin@banda.com',
+    }),
+    true
+  );
+
+  assert.equal(
+    isUserOwnerOfGroup({
+      spreadsheetId: 'sheet-other-device',
+      ownedGroups: [],
+      groupAccess: {
+        ownerUid: 'admin@banda.com',
+        ownerEmail: 'admin@banda.com',
+      },
+      userEmail: 'musico@banda.com',
+      userUid: 'musico@banda.com',
+    }),
+    false
+  );
+
+  const filtered = excludeOwnerEntriesFromJoinedDevices(
+    [
+      {
+        deviceId: 'DEV-ADMIN',
+        name: 'Admin',
+        email: 'admin@banda.com',
+        joinedAt: '2026-12-01T00:00:00Z',
+        lastSeenAt: '2026-12-01T00:00:00Z',
+      },
+      {
+        deviceId: 'DEV-GUEST-1',
+        name: 'Carlos',
+        joinedAt: '2026-12-01T01:00:00Z',
+        lastSeenAt: '2026-12-01T01:00:00Z',
+      },
+    ],
+    {
+      ownerEmail: 'admin@banda.com',
+      ownerDeviceId: 'DEV-ADMIN',
+    }
+  );
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].deviceId, 'DEV-GUEST-1');
+});
+

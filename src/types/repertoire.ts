@@ -50,6 +50,7 @@ export interface GroupDeviceEntry {
 
 export interface GroupAccessConfig {
   ownerUid?: string;
+  ownerEmail?: string;
   restrictedToMembers: boolean;
   members: GroupMember[];
   blockedEmails: string[];

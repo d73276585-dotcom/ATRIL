@@ -10,7 +10,12 @@ import {
   waitForAuthReady,
   type User,
 } from './services/firebaseAuth';
-import { buildGroupInviteUrl } from './services/googleSheetsPublic';
+import {
+  buildGroupInviteUrl,
+  listGroupJoinsViaAppsScript,
+  registerGroupJoinViaAppsScript,
+  syncGroupDeviceStatusViaAppsScript,
+} from './services/googleSheetsPublic';
 import {
   enableGroupLinkSharing,
   findOrCreateGroupSpreadsheet,
@@ -21,8 +26,10 @@ import {
   isGroupDeletedError,
   listSpreadsheetPermissions,
   listUserGroupSpreadsheets,
+  loadGroupAccessFromSheet,
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
+  saveGroupAccessConfigToSheet,
   saveSpreadsheetSnapshot,
   trashDriveSpreadsheet,
   type DriveSheetSummary,
@@ -31,6 +38,7 @@ import {
   addPendingTrashGroupId,
   clearActivationRecord,
   clearLocalTabDriveTokenCache,
+  enqueuePendingGroupJoin,
   getBoundGoogleAccount,
   getOrCreateDeviceIdentity,
   getPendingSyncGroupIds,
@@ -42,6 +50,7 @@ import {
   loadJoinedGroups,
   loadMemberDisplayName,
   loadOwnedGroupsCache,
+  loadPendingGroupJoins,
   loadPendingTrashGroupIds,
   loadPersonalCache,
   loadSavedActivation,
@@ -49,6 +58,7 @@ import {
   refreshWorkspaceCacheFromLocalStorage,
   removeGroupCache,
   removeJoinedGroup,
+  removePendingGroupJoin,
   removePendingTrashGroupId,
   saveActivationRecord,
   saveBoundGoogleAccount,
@@ -68,6 +78,7 @@ import {
   dedupeGroupSummaries,
   deriveDeviceCode,
   excludeOwnedFromJoinedGroups,
+  excludeOwnerEntriesFromJoinedDevices,
   extractShareGroupPayload,
   findMatchingGroupByNameOrId,
   findOwnedGroupForSharedLink,
@@ -76,6 +87,7 @@ import {
   getGlobalSingerStorageKey,
   getLockedAccountMessage,
   isLocalPendingGroupId,
+  isUserOwnerOfGroup,
   mergeJoinedDeviceLists,
   removeSingerFromWorkspaceLocalStorage,
   upsertJoinedDeviceEntry,
@@ -204,6 +216,7 @@ export default function App() {
   const promotedGroupIdMapRef = useRef<Record<string, string>>({});
   const inFlightGroupPromotionsRef = useRef<Map<string, Promise<DriveSheetSummary>>>(new Map());
   const inFlightCreateGroupNamesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const inFlightAccessRefreshRef = useRef<Map<string, Promise<void>>>(new Map());
   const hasRefreshedHubFromDriveRef = useRef(false);
   const rateLimitBackoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -833,6 +846,7 @@ export default function App() {
         groupOwnerUid?: string;
         isDemo?: boolean;
         snapshot?: AtrilRepertoireSnapshot;
+        skipRemote?: boolean;
       }
     ): Promise<{ allowed: boolean; reason?: string; entry?: GroupDeviceEntry }> => {
       const cleanDevId = (devId || deviceIdRef.current || 'DEV-LOCAL').trim().toUpperCase();
@@ -855,7 +869,7 @@ export default function App() {
       const existingEntry = (baseAccess?.joinedDevices || []).find(
         (d) => d.deviceId.trim().toUpperCase() === cleanDevId
       );
-      const entry: GroupDeviceEntry = {
+      let entry: GroupDeviceEntry = {
         deviceId: cleanDevId,
         name: cleanName,
         ...(cleanEmail ? { email: cleanEmail } : {}),
@@ -863,7 +877,10 @@ export default function App() {
         lastSeenAt: nowIso,
       };
 
-      if (options?.isDemo || sheetId.startsWith('demo-group-sheet')) {
+      const isDemoOrLocal =
+        Boolean(options?.isDemo) || isLocalPendingGroupId(sheetId);
+
+      if (isDemoOrLocal) {
         const existingDemo = demoSnapshotsRef.current[targetDemoKey] ?? options?.snapshot;
         if (existingDemo) {
           demoSnapshotsRef.current[targetDemoKey] = {
@@ -871,32 +888,120 @@ export default function App() {
             groupAccess: upsertJoinedDeviceEntry(existingDemo.groupAccess, entry),
           };
         }
-      } else {
-        const baseSnap = cached?.snapshot ?? options?.snapshot;
-        if (baseSnap) {
-          const updatedAccess = upsertJoinedDeviceEntry(baseSnap.groupAccess, entry);
-          saveGroupCache(sheetId, {
-            title: cached?.title || 'GRUPO COMPARTIDO',
+        return { allowed: true, entry };
+      }
+
+      if (!options?.skipRemote) {
+        const isOfflineNow =
+          typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (isOfflineNow) {
+          enqueuePendingGroupJoin({
             spreadsheetId: sheetId,
-            spreadsheetUrl:
-              cached?.spreadsheetUrl ?? `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
-            isPublicReadOnly: true,
-            snapshot: {
-              ...baseSnap,
-              groupAccess: updatedAccess,
-            },
-            syncedSnapshot: cached?.syncedSnapshot,
-            updatedAt: nowIso,
-            pendingSync: Boolean(cached?.pendingSync),
-            lastAccessBlocked: false,
+            deviceId: cleanDevId,
+            name: cleanName,
+            ...(cleanEmail ? { email: cleanEmail } : {}),
+            joinedAt: entry.joinedAt,
+            lastSeenAt: entry.lastSeenAt,
           });
+        } else {
+          const gasRes = await registerGroupJoinViaAppsScript({
+            spreadsheetId: sheetId,
+            deviceId: cleanDevId,
+            name: cleanName,
+            email: cleanEmail,
+            joinedAt: entry.joinedAt,
+            lastSeenAt: entry.lastSeenAt,
+          });
+          if (!gasRes.allowed) {
+            return {
+              allowed: false,
+              reason:
+                gasRes.reason ??
+                'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.',
+            };
+          }
+          if (gasRes.ok) {
+            removePendingGroupJoin(sheetId, cleanDevId);
+            if (gasRes.entry) {
+              entry = gasRes.entry;
+            }
+          } else if (gasRes.transientFailure) {
+            enqueuePendingGroupJoin({
+              spreadsheetId: sheetId,
+              deviceId: cleanDevId,
+              name: cleanName,
+              ...(cleanEmail ? { email: cleanEmail } : {}),
+              joinedAt: entry.joinedAt,
+              lastSeenAt: entry.lastSeenAt,
+            });
+          }
         }
+      }
+
+      const latestCached = loadGroupCache(sheetId);
+      const baseSnap = latestCached?.snapshot ?? options?.snapshot;
+      if (baseSnap) {
+        const updatedAccess = upsertJoinedDeviceEntry(baseSnap.groupAccess, entry);
+        saveGroupCache(sheetId, {
+          title: latestCached?.title || 'GRUPO COMPARTIDO',
+          spreadsheetId: sheetId,
+          spreadsheetUrl:
+            latestCached?.spreadsheetUrl ?? `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+          isPublicReadOnly: true,
+          snapshot: {
+            ...baseSnap,
+            groupAccess: updatedAccess,
+          },
+          syncedSnapshot: latestCached?.syncedSnapshot,
+          updatedAt: nowIso,
+          pendingSync: Boolean(latestCached?.pendingSync),
+          lastAccessBlocked: false,
+        });
       }
 
       return { allowed: true, entry };
     },
     []
   );
+
+  const flushPendingGroupJoins = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const pending = loadPendingGroupJoins();
+    if (pending.length === 0) return;
+
+    for (const item of pending) {
+      if (isLocalPendingGroupId(item.spreadsheetId)) {
+        removePendingGroupJoin(item.spreadsheetId, item.deviceId);
+        continue;
+      }
+      const res = await registerGroupJoinViaAppsScript(item);
+      if (!res.allowed) {
+        removePendingGroupJoin(item.spreadsheetId, item.deviceId);
+        const existingCache = loadGroupCache(item.spreadsheetId);
+        if (existingCache) {
+          saveGroupCache(item.spreadsheetId, {
+            ...existingCache,
+            lastAccessBlocked: true,
+          });
+        }
+        const activeSess = sessionRef.current;
+        if (
+          activeSess?.mode === 'join-group' &&
+          activeSess.spreadsheetId === item.spreadsheetId
+        ) {
+          activeWorkspaceKeyRef.current = '';
+          setSession(null);
+          setStage('hub');
+          setHubError(
+            res.reason ??
+              'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.'
+          );
+        }
+      } else if (res.ok) {
+        removePendingGroupJoin(item.spreadsheetId, item.deviceId);
+      }
+    }
+  }, []);
 
   // Initialize device identity, activation check, permanent bound Google account, URL params (?grupo= / ?autostart=1)
   useEffect(() => {
@@ -1054,7 +1159,8 @@ export default function App() {
         }
       }
 
-      const emailForCheck = loadedBound?.email ?? null;
+      const emailForCheck = loadedBound?.email ?? getCurrentAuthUser()?.email ?? null;
+      const authUidForCheck = getCurrentAuthUser()?.uid ?? null;
       const shortMemberName =
         formatShortPersonName(
           loadMemberDisplayName() || loadedBound?.displayName || ''
@@ -1065,21 +1171,89 @@ export default function App() {
           preferPublicFirst: true,
         });
         if (!mounted) return true;
+
+        // Secondary creator check using ownerUid / ownerEmail from group CONFIG (even on another device)
+        if (
+          !deletedGroupIdsRef.current.has(groupSheetId) &&
+          isUserOwnerOfGroup({
+            spreadsheetId: groupSheetId,
+            ownedGroups: ownedCandidates,
+            promotedIdMap: promotedGroupIdMapRef.current,
+            groupAccess: loaded.snapshot.groupAccess,
+            userEmail: emailForCheck,
+            userUid: authUidForCheck,
+          })
+        ) {
+          const cleanOwnedName =
+            cleanGroupTitle(loaded.title) ||
+            cleanGroupTitle(sharePayload?.groupName || '') ||
+            'GRUPO';
+          const ownedSheetUrl = `https://docs.google.com/spreadsheets/d/${groupSheetId}/edit`;
+          const ownedSummary: DriveSheetSummary = {
+            id: groupSheetId,
+            name: `Grupo: ${cleanOwnedName}`,
+            webViewLink: ownedSheetUrl,
+          };
+          const nextOwned = dedupeGroupSummaries([ownedSummary, ...ownedCandidates]);
+          saveOwnedGroupsCache(nextOwned);
+          if (mounted) setExistingGroups(nextOwned);
+          const cleanedJoined = removeJoinedGroup(groupSheetId);
+          if (mounted) setJoinedGroups(cleanedJoined);
+          saveGroupCache(groupSheetId, {
+            title: cleanOwnedName,
+            spreadsheetId: groupSheetId,
+            spreadsheetUrl: ownedSheetUrl,
+            isPublicReadOnly: true,
+            snapshot: loaded.snapshot,
+            syncedSnapshot: loaded.snapshot,
+            updatedAt: new Date().toISOString(),
+            pendingSync: false,
+          });
+          const adminName =
+            formatShortPersonName(
+              loadedBound?.displayName || loadedBound?.email || ''
+            ).toUpperCase() || 'ADMINISTRADOR';
+          activeWorkspaceKeyRef.current = `create-group:${groupSheetId}`;
+          setSongs(loaded.snapshot.songs);
+          setRepertorios(loaded.snapshot.repertorios);
+          setRitmosOrder(loaded.snapshot.ritmosOrder);
+          setGroupAccess(loaded.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS);
+          setJoinedDevices(loaded.snapshot.groupAccess?.joinedDevices || []);
+          setBlockedDevices(loaded.snapshot.groupAccess?.blockedDevices || []);
+          setSession({
+            mode: 'create-group',
+            isAdmin: true,
+            userName: adminName,
+            workspaceName: cleanOwnedName,
+            spreadsheetId: groupSheetId,
+            spreadsheetUrl: ownedSheetUrl,
+            shareInviteUrl: buildGroupInviteUrl(groupSheetId, cleanOwnedName),
+            isPublicReadOnly: true,
+            clientKey: groupSheetId,
+          });
+          pendingSharedGroupRef.current = null;
+          cleanSharedGroupUrlInSameTab();
+          setStage('workspace');
+          return true;
+        }
+
         const accessCheck = checkGroupMemberAccess(
           loaded.snapshot.groupAccess,
           emailForCheck,
           devId
         );
-        const serverJoin = await registerDeviceJoinToGroup(
-          groupSheetId,
-          devId,
-          shortMemberName,
-          emailForCheck ?? undefined,
-          {
-            groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
-            snapshot: loaded.snapshot,
-          }
-        );
+        const serverJoin = accessCheck.allowed
+          ? await registerDeviceJoinToGroup(
+              groupSheetId,
+              devId,
+              shortMemberName,
+              emailForCheck ?? undefined,
+              {
+                groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
+                snapshot: loaded.snapshot,
+              }
+            )
+          : { allowed: false, reason: accessCheck.reason };
         if (!accessCheck.allowed || !serverJoin.allowed) {
           const existingCache = loadGroupCache(groupSheetId);
           if (existingCache) {
@@ -2407,9 +2581,18 @@ export default function App() {
 
       // Optimistic instant local creation: zero waiting on Drive API
       const ownerUid = getCurrentAuthUser()?.uid;
-      const initialGroupAccess: GroupAccessConfig = ownerUid
-        ? { ...DEFAULT_GROUP_ACCESS, ownerUid }
-        : DEFAULT_GROUP_ACCESS;
+      const ownerEmail = (
+        activeUserEmail ||
+        getCurrentAuthUser()?.email ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+      const initialGroupAccess: GroupAccessConfig = {
+        ...DEFAULT_GROUP_ACCESS,
+        ...(ownerUid ? { ownerUid } : {}),
+        ...(ownerEmail ? { ownerEmail } : {}),
+      };
       const initialGroupSnap: AtrilRepertoireSnapshot = {
         songs: [...SEED_SONGS],
         repertorios: cloneDefaultRepertoires(),
@@ -2758,15 +2941,39 @@ export default function App() {
     }
 
     // If this group already belongs to "Tus grupos creados", open directly as Admin and never duplicate in Grupos guardados
-    const ownedPool = dedupeGroupSummaries([
+    let ownedPool = dedupeGroupSummaries([
       ...loadOwnedGroupsCache(),
       ...existingGroups,
     ]).filter((g) => !deletedGroupIdsRef.current.has(g.id));
-    const ownedMatch = findOwnedGroupForSharedLink(
+    let ownedMatch = findOwnedGroupForSharedLink(
       ownedPool,
       linkOrId,
       promotedGroupIdMapRef.current
     );
+
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const liveTok = accessTokenRef.current;
+    if (!ownedMatch && liveTok && !isOffline) {
+      try {
+        const driveGroups = await listUserGroupSpreadsheets(liveTok);
+        if (driveGroups.length > 0) {
+          ownedPool = dedupeGroupSummaries([
+            ...driveGroups,
+            ...ownedPool.filter((g) => isLocalPendingGroupId(g.id)),
+          ]).filter((g) => !deletedGroupIdsRef.current.has(g.id));
+          saveOwnedGroupsCache(ownedPool);
+          setExistingGroups(ownedPool);
+          ownedMatch = findOwnedGroupForSharedLink(
+            ownedPool,
+            linkOrId,
+            promotedGroupIdMapRef.current
+          );
+        }
+      } catch {
+        // Continue with read-only join flow if Drive listing fails
+      }
+    }
+
     if (ownedMatch) {
       removeJoinedGroup(sheetId);
       setJoinedGroups(
@@ -2861,7 +3068,57 @@ export default function App() {
     }
 
     const cached = loadGroupCache(sheetId);
-    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    const openAsCreatorIfOwner = async (
+      snap: AtrilRepertoireSnapshot,
+      rawTitle?: string
+    ): Promise<boolean> => {
+      if (
+        deletedGroupIdsRef.current.has(sheetId) ||
+        !isUserOwnerOfGroup({
+          spreadsheetId: sheetId,
+          ownedGroups: ownedPool,
+          promotedIdMap: promotedGroupIdMapRef.current,
+          groupAccess: snap.groupAccess,
+          userEmail: activeUserEmail,
+          userUid: getCurrentAuthUser()?.uid,
+        })
+      ) {
+        return false;
+      }
+      const cleanOwnedName =
+        cleanGroupTitle(rawTitle || '') ||
+        cleanGroupTitle(sharePayload?.groupName || '') ||
+        'GRUPO';
+      const ownedSheetUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/edit`;
+      const ownedSummary: DriveSheetSummary = {
+        id: sheetId,
+        name: `Grupo: ${cleanOwnedName}`,
+        webViewLink: ownedSheetUrl,
+      };
+      const nextOwned = dedupeGroupSummaries([ownedSummary, ...ownedPool]);
+      saveOwnedGroupsCache(nextOwned);
+      setExistingGroups(nextOwned);
+      setJoinedGroups(
+        excludeOwnedFromJoinedGroups(
+          removeJoinedGroup(sheetId),
+          nextOwned,
+          promotedGroupIdMapRef.current
+        )
+      );
+      saveGroupCache(sheetId, {
+        title: cleanOwnedName,
+        spreadsheetId: sheetId,
+        spreadsheetUrl: ownedSheetUrl,
+        isPublicReadOnly: true,
+        snapshot: snap,
+        syncedSnapshot: snap,
+        updatedAt: new Date().toISOString(),
+        pendingSync: false,
+      });
+      await handleOpenExistingGroup(ownedSummary);
+      return true;
+    };
 
     const verifyAndApplyJoin = async (showSpinner: boolean) => {
       if (showSpinner) setIsLoadingWorkspace(true);
@@ -2871,21 +3128,28 @@ export default function App() {
           preferPublicFirst: true,
           skipTitleProbe: Boolean(cached?.title),
         });
+
+        if (await openAsCreatorIfOwner(loaded.snapshot, loaded.title)) {
+          return;
+        }
+
         const accessCheck = checkGroupMemberAccess(
           loaded.snapshot.groupAccess,
           activeUserEmail,
           deviceId
         );
-        const serverJoin = await registerDeviceJoinToGroup(
-          sheetId,
-          deviceId,
-          effectiveName,
-          activeUserEmail ?? undefined,
-          {
-            groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
-            snapshot: loaded.snapshot,
-          }
-        );
+        const serverJoin = accessCheck.allowed
+          ? await registerDeviceJoinToGroup(
+              sheetId,
+              deviceId,
+              effectiveName,
+              activeUserEmail ?? undefined,
+              {
+                groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
+                snapshot: loaded.snapshot,
+              }
+            )
+          : { allowed: false, reason: accessCheck.reason };
         if (!accessCheck.allowed || !serverJoin.allowed) {
           if (cached) {
             saveGroupCache(sheetId, { ...cached, lastAccessBlocked: true });
@@ -2978,6 +3242,9 @@ export default function App() {
         evictDeletedGroupForMember(sheetId);
         return;
       }
+      if (await openAsCreatorIfOwner(cached.snapshot, cached.title)) {
+        return;
+      }
       const offlineCheck = checkGroupMemberAccess(
         cached.snapshot.groupAccess,
         activeUserEmail,
@@ -2995,6 +3262,7 @@ export default function App() {
         {
           groupOwnerUid: cached.snapshot.groupAccess?.ownerUid,
           snapshot: cached.snapshot,
+          skipRemote: !isOffline,
         }
       );
       const cachedWithJoin: AtrilRepertoireSnapshot = localJoin.entry
@@ -3402,6 +3670,7 @@ export default function App() {
       }
       return;
     }
+    void flushPendingGroupJoins();
     if (stage !== 'hub' && stage !== 'workspace') return;
     reconnectRetryAttemptRef.current = 0;
     const shouldForceHub = Boolean(accessToken) && !hasRefreshedHubFromDriveRef.current;
@@ -3409,7 +3678,7 @@ export default function App() {
       hasRefreshedHubFromDriveRef.current = true;
     }
     void runAutoBackgroundSync(shouldForceHub);
-  }, [isOnline, accessToken, stage, runAutoBackgroundSync]);
+  }, [isOnline, accessToken, stage, runAutoBackgroundSync, flushPendingGroupJoins]);
 
   const syncJoinedGroupInBackground = useCallback(
     async (reason: 'open' | 'focus' | 'online' | 'poll') => {
@@ -4130,135 +4399,217 @@ export default function App() {
     async (forceRefresh = false) => {
       if (!session?.spreadsheetId) return;
       const targetId = session.spreadsheetId;
-      const currentAccess = currentSnapshotRef.current.groupAccess ?? DEFAULT_GROUP_ACCESS;
-      try {
-        if (session.isDemo) {
-          const demoSnap = demoSnapshotsRef.current[`group:${targetId}`];
-          const demoAccess = demoSnap?.groupAccess ?? currentAccess;
-          const mergedBlocked = demoAccess.blockedDevices || [];
-          const mergedJoined = mergeJoinedDeviceLists(
-            [demoAccess.joinedDevices, currentAccess.joinedDevices],
-            mergedBlocked,
-            demoAccess.blockedEmails
+
+      const existingInFlight = inFlightAccessRefreshRef.current.get(targetId);
+      if (existingInFlight) {
+        await existingInFlight;
+        return;
+      }
+
+      const refreshTask = (async () => {
+        const currentAccess = currentSnapshotRef.current.groupAccess ?? DEFAULT_GROUP_ACCESS;
+        try {
+          if (session.isDemo) {
+            const demoSnap = demoSnapshotsRef.current[`group:${targetId}`];
+            const demoAccess = demoSnap?.groupAccess ?? currentAccess;
+            const mergedBlocked = demoAccess.blockedDevices || [];
+            const mergedJoined = excludeOwnerEntriesFromJoinedDevices(
+              mergeJoinedDeviceLists(
+                [demoAccess.joinedDevices, currentAccess.joinedDevices],
+                mergedBlocked,
+                demoAccess.blockedEmails
+              ),
+              {
+                ownerEmail: demoAccess.ownerEmail || activeUserEmail,
+                ownerDeviceId: deviceIdRef.current,
+              }
+            );
+            setJoinedDevices((prev) =>
+              JSON.stringify(prev) === JSON.stringify(mergedJoined) ? prev : mergedJoined
+            );
+            setBlockedDevices((prev) =>
+              JSON.stringify(prev) === JSON.stringify(mergedBlocked) ? prev : mergedBlocked
+            );
+            setGroupAccess((prev) => {
+              const next: GroupAccessConfig = {
+                ...prev,
+                ...demoAccess,
+                joinedDevices: mergedJoined,
+                blockedDevices: mergedBlocked,
+              };
+              return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+            });
+            return;
+          }
+
+          const cached = loadGroupCache(targetId);
+          const tok =
+            accessTokenRef.current ||
+            accessToken ||
+            (await getAccessToken(activeUserEmail));
+          const authUid = getCurrentAuthUser()?.uid;
+          const cleanActiveEmail = (activeUserEmail || getCurrentAuthUser()?.email || '')
+            .trim()
+            .toLowerCase();
+
+          let cloudAccess: GroupAccessConfig | undefined;
+          let cloudSnap: AtrilRepertoireSnapshot | undefined;
+          let gasJoined: GroupDeviceEntry[] | undefined;
+
+          if (!isLocalPendingGroupId(targetId) && isOnline) {
+            const canHitSheets = Boolean(tok) && !getSheetsRateLimitState().isCoolingDown;
+            const [gasRes, sheetAccessRes] = await Promise.all([
+              listGroupJoinsViaAppsScript(targetId, {
+                forceRefresh,
+                minIntervalMs: forceRefresh ? 0 : 7_500,
+              }).catch(() => null),
+              canHitSheets && tok
+                ? forceRefresh
+                  ? loadSpreadsheetSnapshot(tok, targetId, { forceRefresh: true })
+                      .then((res) => {
+                        cloudSnap = res.snapshot;
+                        return res.snapshot.groupAccess;
+                      })
+                      .catch(() => undefined)
+                  : loadGroupAccessFromSheet(tok, targetId, {
+                      forceRefresh: true,
+                      minIntervalMs: 7_500,
+                    })
+                      .then((res) => res.groupAccess)
+                      .catch(() => undefined)
+                : Promise.resolve(undefined),
+            ]);
+
+            if (gasRes) {
+              gasJoined = gasRes.joinedDevices;
+            }
+            if (sheetAccessRes) {
+              cloudAccess = sheetAccessRes;
+            }
+          }
+
+          const mergedBlocked =
+            cloudAccess?.blockedDevices ??
+            cached?.snapshot.groupAccess?.blockedDevices ??
+            currentAccess.blockedDevices ??
+            [];
+          const mergedBlockedEmails =
+            cloudAccess?.blockedEmails ??
+            cached?.snapshot.groupAccess?.blockedEmails ??
+            currentAccess.blockedEmails ??
+            [];
+
+          const resolvedOwnerUid =
+            cloudAccess?.ownerUid ??
+            cached?.snapshot.groupAccess?.ownerUid ??
+            currentAccess.ownerUid ??
+            authUid;
+          const resolvedOwnerEmail =
+            cloudAccess?.ownerEmail ??
+            cached?.snapshot.groupAccess?.ownerEmail ??
+            currentAccess.ownerEmail ??
+            (cleanActiveEmail || undefined);
+
+          const mergedJoined = excludeOwnerEntriesFromJoinedDevices(
+            mergeJoinedDeviceLists(
+              [
+                gasJoined,
+                cloudAccess?.joinedDevices,
+                cached?.snapshot.groupAccess?.joinedDevices,
+                currentAccess.joinedDevices,
+              ],
+              mergedBlocked,
+              mergedBlockedEmails
+            ),
+            {
+              ownerEmail: resolvedOwnerEmail,
+              ownerDeviceId: deviceIdRef.current,
+            }
           );
+
+          const nextAccess: GroupAccessConfig = {
+            ...currentAccess,
+            ...(cached?.snapshot.groupAccess ?? {}),
+            ...(cloudAccess ?? {}),
+            ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
+            ...(resolvedOwnerEmail ? { ownerEmail: resolvedOwnerEmail } : {}),
+            joinedDevices: mergedJoined,
+            blockedDevices: mergedBlocked,
+            blockedEmails: mergedBlockedEmails,
+          };
+
           setJoinedDevices((prev) =>
             JSON.stringify(prev) === JSON.stringify(mergedJoined) ? prev : mergedJoined
           );
           setBlockedDevices((prev) =>
             JSON.stringify(prev) === JSON.stringify(mergedBlocked) ? prev : mergedBlocked
           );
-          setGroupAccess((prev) => {
-            const next: GroupAccessConfig = {
-              ...prev,
-              ...demoAccess,
-              joinedDevices: mergedJoined,
-              blockedDevices: mergedBlocked,
-            };
-            return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
-          });
-          return;
-        }
+          setGroupAccess((prev) =>
+            JSON.stringify(prev) === JSON.stringify(nextAccess) ? prev : nextAccess
+          );
 
-        const cached = loadGroupCache(targetId);
-        const tok =
-          accessTokenRef.current ||
-          accessToken ||
-          (await getAccessToken(activeUserEmail));
-        const authUid = getCurrentAuthUser()?.uid;
-
-        let cloudAccess: GroupAccessConfig | undefined;
-        let cloudSnap: AtrilRepertoireSnapshot | undefined;
-        if (!isLocalPendingGroupId(targetId) && isOnline && tok) {
-          const loadedCloud = await loadSpreadsheetSnapshot(tok, targetId, {
-            forceRefresh,
-          }).catch(() => null);
-          if (loadedCloud) {
-            cloudSnap = loadedCloud.snapshot;
-            cloudAccess = loadedCloud.snapshot.groupAccess;
-          }
-        }
-
-        const mergedBlocked =
-          cloudAccess?.blockedDevices ??
-          cached?.snapshot.groupAccess?.blockedDevices ??
-          currentAccess.blockedDevices ??
-          [];
-        const mergedBlockedEmails =
-          cloudAccess?.blockedEmails ??
-          cached?.snapshot.groupAccess?.blockedEmails ??
-          currentAccess.blockedEmails ??
-          [];
-        const mergedJoined = mergeJoinedDeviceLists(
-          [
-            cloudAccess?.joinedDevices,
-            cached?.snapshot.groupAccess?.joinedDevices,
-            currentAccess.joinedDevices,
-          ],
-          mergedBlocked,
-          mergedBlockedEmails
-        );
-        const resolvedOwnerUid =
-          cloudAccess?.ownerUid ??
-          cached?.snapshot.groupAccess?.ownerUid ??
-          currentAccess.ownerUid ??
-          authUid;
-
-        const nextAccess: GroupAccessConfig = {
-          ...currentAccess,
-          ...(cached?.snapshot.groupAccess ?? {}),
-          ...(cloudAccess ?? {}),
-          ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
-          joinedDevices: mergedJoined,
-          blockedDevices: mergedBlocked,
-          blockedEmails: mergedBlockedEmails,
-        };
-
-        setJoinedDevices((prev) =>
-          JSON.stringify(prev) === JSON.stringify(mergedJoined) ? prev : mergedJoined
-        );
-        setBlockedDevices((prev) =>
-          JSON.stringify(prev) === JSON.stringify(mergedBlocked) ? prev : mergedBlocked
-        );
-        setGroupAccess((prev) =>
-          JSON.stringify(prev) === JSON.stringify(nextAccess) ? prev : nextAccess
-        );
-
-        if (cached) {
-          saveGroupCache(targetId, {
-            ...cached,
-            snapshot: {
-              ...cached.snapshot,
-              groupAccess: nextAccess,
-            },
-            updatedAt: new Date().toISOString(),
-          });
-        }
-
-        if (
-          tok &&
-          cloudSnap &&
-          !isLocalPendingGroupId(targetId) &&
-          isOnline &&
-          (mergedJoined.length !== (cloudAccess?.joinedDevices?.length ?? 0) ||
-            Boolean(resolvedOwnerUid && !cloudAccess?.ownerUid))
-        ) {
-          const updatedCloudSnap: AtrilRepertoireSnapshot = {
-            ...cloudSnap,
-            groupAccess: nextAccess,
-          };
-          await saveSpreadsheetSnapshot(tok, targetId, updatedCloudSnap).catch(() => {});
           if (cached) {
             saveGroupCache(targetId, {
               ...cached,
-              snapshot: updatedCloudSnap,
-              syncedSnapshot: updatedCloudSnap,
+              snapshot: {
+                ...cached.snapshot,
+                groupAccess: nextAccess,
+              },
               updatedAt: new Date().toISOString(),
-              pendingSync: false,
             });
           }
+
+          const cloudJoinedSig = JSON.stringify(cloudAccess?.joinedDevices ?? []);
+          const nextJoinedSig = JSON.stringify(mergedJoined);
+          const needsBackupPush =
+            Boolean(tok) &&
+            !isLocalPendingGroupId(targetId) &&
+            isOnline &&
+            !getSheetsRateLimitState().isCoolingDown &&
+            (cloudJoinedSig !== nextJoinedSig ||
+              Boolean(resolvedOwnerUid && !cloudAccess?.ownerUid) ||
+              Boolean(resolvedOwnerEmail && !cloudAccess?.ownerEmail));
+
+          if (needsBackupPush && tok) {
+            await syncQueueRef.current
+              .catch(() => {})
+              .then(async () => {
+                await saveGroupAccessConfigToSheet(
+                  tok,
+                  targetId,
+                  nextAccess,
+                  currentSnapshotRef.current.ritmosOrder
+                );
+                const latestCached = loadGroupCache(targetId);
+                if (latestCached) {
+                  const baseSnap = cloudSnap ?? latestCached.snapshot;
+                  const updatedSnap: AtrilRepertoireSnapshot = {
+                    ...baseSnap,
+                    groupAccess: nextAccess,
+                  };
+                  saveGroupCache(targetId, {
+                    ...latestCached,
+                    snapshot: updatedSnap,
+                    syncedSnapshot: updatedSnap,
+                    updatedAt: new Date().toISOString(),
+                    pendingSync: false,
+                  });
+                }
+              })
+              .catch(() => {});
+          }
+        } catch {
+          // ignore network glitches or 429 cooldown
         }
-      } catch {
-        // ignore network glitches or 429 cooldown
+      })();
+
+      inFlightAccessRefreshRef.current.set(targetId, refreshTask);
+      try {
+        await refreshTask;
+      } finally {
+        if (inFlightAccessRefreshRef.current.get(targetId) === refreshTask) {
+          inFlightAccessRefreshRef.current.delete(targetId);
+        }
       }
     },
     [session?.spreadsheetId, session?.isDemo, accessToken, activeUserEmail, isOnline]
@@ -4335,7 +4686,22 @@ export default function App() {
             ritmosOrder,
             groupAccess: nextAccess,
           };
-          await syncSnapshotToCloud(session, nextSnap);
+          const gasStatusPromise =
+            !session.isDemo &&
+            session.spreadsheetId &&
+            !isLocalPendingGroupId(session.spreadsheetId)
+              ? syncGroupDeviceStatusViaAppsScript({
+                  spreadsheetId: session.spreadsheetId,
+                  deviceId: device.deviceId,
+                  name: device.name,
+                  email: device.email,
+                  status: 'BLOCKED',
+                })
+              : Promise.resolve();
+          await Promise.allSettled([
+            syncSnapshotToCloud(session, nextSnap),
+            gasStatusPromise,
+          ]);
           setConfirmDialog((d) => ({ ...d, isOpen: false }));
         } finally {
           setIsConfirmBusy(false);
@@ -4367,6 +4733,15 @@ export default function App() {
       ritmosOrder,
       groupAccess: nextAccess,
     });
+    if (!session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
+      void syncGroupDeviceStatusViaAppsScript({
+        spreadsheetId: session.spreadsheetId,
+        deviceId: device.deviceId,
+        name: device.name,
+        email: device.email,
+        status: 'ACTIVE',
+      });
+    }
   };
 
   const handleDeleteCurrentGroup = () => {

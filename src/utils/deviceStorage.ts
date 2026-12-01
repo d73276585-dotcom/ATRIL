@@ -19,6 +19,7 @@ const PENDING_TRASH_GROUPS_KEY = 'atril_pending_trash_groups_v1';
 const MEMBER_NAME_KEY = 'atril_member_name_v1';
 const DRIVE_TOKEN_KEY = 'atril_drive_session_token_v1';
 const SESSION_PULSE_KEY = 'atril_session_pulse_v1';
+const PENDING_GROUP_JOINS_KEY = 'atril_pending_group_joins_v1';
 const DEFAULT_DRIVE_TOKEN_TTL_MS = 50 * 60 * 1000;
 
 export const WORKSPACE_STORAGE_KEYS = {
@@ -29,6 +30,7 @@ export const WORKSPACE_STORAGE_KEYS = {
   JOINED_GROUPS_KEY,
   GROUP_CACHE_PREFIX,
   PENDING_TRASH_GROUPS_KEY,
+  PENDING_GROUP_JOINS_KEY,
   SESSION_PULSE_KEY,
 } as const;
 
@@ -235,6 +237,7 @@ function isWorkspaceCacheKey(key: string): boolean {
     key === OWNED_GROUPS_CACHE_KEY ||
     key === JOINED_GROUPS_KEY ||
     key === PENDING_TRASH_GROUPS_KEY ||
+    key === PENDING_GROUP_JOINS_KEY ||
     key.startsWith(GROUP_CACHE_PREFIX)
   );
 }
@@ -594,6 +597,86 @@ export function removePendingTrashGroupId(spreadsheetId: string): void {
   const cleanId = spreadsheetId.trim();
   const next = loadPendingTrashGroupIds().filter((id) => id !== cleanId);
   scheduleCoalescedIdbWrite(PENDING_TRASH_GROUPS_KEY, JSON.stringify(next));
+}
+
+export interface PendingGroupJoinRecord {
+  spreadsheetId: string;
+  deviceId: string;
+  name: string;
+  email?: string;
+  joinedAt: string;
+  lastSeenAt: string;
+}
+
+export function loadPendingGroupJoins(): PendingGroupJoinRecord[] {
+  const parsed = readCachedJson<unknown>(PENDING_GROUP_JOINS_KEY);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (item): item is PendingGroupJoinRecord =>
+      Boolean(
+        item &&
+          typeof item.spreadsheetId === 'string' &&
+          item.spreadsheetId.trim() &&
+          typeof item.deviceId === 'string' &&
+          item.deviceId.trim()
+      )
+  );
+}
+
+export function enqueuePendingGroupJoin(record: PendingGroupJoinRecord): void {
+  const cleanSheetId = record.spreadsheetId.trim();
+  const cleanDevId = record.deviceId.trim().toUpperCase();
+  if (!cleanSheetId || !cleanDevId) return;
+
+  const current = loadPendingGroupJoins();
+  const existing = current.find(
+    (item) =>
+      item.spreadsheetId.trim() === cleanSheetId &&
+      item.deviceId.trim().toUpperCase() === cleanDevId
+  );
+  const filtered = current.filter(
+    (item) =>
+      !(
+        item.spreadsheetId.trim() === cleanSheetId &&
+        item.deviceId.trim().toUpperCase() === cleanDevId
+      )
+  );
+  const nextRecord: PendingGroupJoinRecord = {
+    spreadsheetId: cleanSheetId,
+    deviceId: cleanDevId,
+    name: record.name.trim() || existing?.name || 'Integrante',
+    ...(record.email || existing?.email
+      ? { email: (record.email || existing?.email || '').trim().toLowerCase() }
+      : {}),
+    joinedAt:
+      existing?.joinedAt && existing.joinedAt < record.joinedAt
+        ? existing.joinedAt
+        : record.joinedAt,
+    lastSeenAt:
+      existing?.lastSeenAt && existing.lastSeenAt > record.lastSeenAt
+        ? existing.lastSeenAt
+        : record.lastSeenAt,
+  };
+  scheduleCoalescedIdbWrite(
+    PENDING_GROUP_JOINS_KEY,
+    JSON.stringify([nextRecord, ...filtered].slice(0, 40))
+  );
+}
+
+export function removePendingGroupJoin(spreadsheetId: string, deviceId: string): void {
+  const cleanSheetId = spreadsheetId.trim();
+  const cleanDevId = deviceId.trim().toUpperCase();
+  const current = loadPendingGroupJoins();
+  const next = current.filter(
+    (item) =>
+      !(
+        item.spreadsheetId.trim() === cleanSheetId &&
+        item.deviceId.trim().toUpperCase() === cleanDevId
+      )
+  );
+  if (next.length !== current.length) {
+    scheduleCoalescedIdbWrite(PENDING_GROUP_JOINS_KEY, JSON.stringify(next));
+  }
 }
 
 export function getPendingSyncGroupIds(): string[] {

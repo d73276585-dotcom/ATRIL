@@ -6,6 +6,10 @@ import {
   extractSpreadsheetTitleFromHtml,
   fetchPublicSheetTabCsv,
   isInvalidSheetCsvResponse,
+  listGroupJoinsViaAppsScript,
+  registerGroupJoinViaAppsScript,
+  resetGasJoinsCacheForTests,
+  syncGroupDeviceStatusViaAppsScript,
 } from './googleSheetsPublic';
 import { extractShareGroupPayload } from '../utils/activation';
 
@@ -82,5 +86,133 @@ test('fetchPublicSheetTabCsv appends _ts cache-buster only when cacheBust is tru
     globalThis.fetch = originalFetch;
   }
 });
+
+test('GAS join registration and polling handle active members, blocked devices, concurrency, and non-blocking fallbacks', async () => {
+  const originalFetch = globalThis.fetch;
+  let listCalls = 0;
+
+  resetGasJoinsCacheForTests();
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+    if (body.action === 'registerGroupJoin') {
+      if (body.deviceId === 'DEV-BLACKLISTED') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            allowed: false,
+            blocked: true,
+            status: 'BLOCKED',
+            reason: 'Bloqueado por admin.',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (body.spreadsheetId === 'sheet-old-gas') {
+        return new Response(
+          JSON.stringify({
+            authorized: false,
+            status: 'ERROR',
+            reason: 'Acción no reconocida',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          allowed: true,
+          entry: {
+            deviceId: body.deviceId,
+            name: body.name,
+            joinedAt: '2026-12-01T00:00:00Z',
+            lastSeenAt: '2026-12-01T00:05:00Z',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (body.action === 'listGroupJoins') {
+      listCalls += 1;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          joinedDevices: [
+            {
+              deviceId: 'DEV-MEM-1',
+              name: 'Mateo',
+              joinedAt: '2026-12-01T00:00:00Z',
+              lastSeenAt: '2026-12-01T00:05:00Z',
+            },
+          ],
+          blockedDevices: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (body.action === 'setGroupDeviceStatus') {
+      return new Response(JSON.stringify({ ok: true, status: body.status }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const okJoin = await registerGroupJoinViaAppsScript({
+      spreadsheetId: 'sheet-ro-1',
+      deviceId: 'dev-mem-1',
+      name: 'Mateo',
+    });
+    assert.equal(okJoin.ok, true);
+    assert.equal(okJoin.allowed, true);
+    assert.equal(okJoin.entry?.deviceId, 'DEV-MEM-1');
+
+    const blockedJoin = await registerGroupJoinViaAppsScript({
+      spreadsheetId: 'sheet-ro-1',
+      deviceId: 'DEV-BLACKLISTED',
+      name: 'Ex',
+    });
+    assert.equal(blockedJoin.allowed, false);
+    assert.equal(blockedJoin.blocked, true);
+
+    // Graceful non-blocking fallback if GAS endpoint is older or rejects unknown action
+    const fallbackJoin = await registerGroupJoinViaAppsScript({
+      spreadsheetId: 'sheet-old-gas',
+      deviceId: 'DEV-MEM-2',
+      name: 'Lucas',
+    });
+    assert.equal(fallbackJoin.allowed, true);
+    assert.equal(fallbackJoin.transientFailure, true);
+
+    // Deduplicate parallel polls and honor minIntervalMs
+    const [r1, r2] = await Promise.all([
+      listGroupJoinsViaAppsScript('sheet-ro-1', { forceRefresh: true }),
+      listGroupJoinsViaAppsScript('sheet-ro-1', { forceRefresh: true }),
+    ]);
+    assert.equal(listCalls, 1);
+    assert.equal(r1?.joinedDevices.length, 1);
+    assert.equal(r2?.joinedDevices[0].name, 'Mateo');
+
+    const cachedPoll = await listGroupJoinsViaAppsScript('sheet-ro-1', {
+      forceRefresh: true,
+      minIntervalMs: 30_000,
+    });
+    assert.equal(listCalls, 1);
+    assert.equal(cachedPoll?.joinedDevices.length, 1);
+
+    const statusUpdated = await syncGroupDeviceStatusViaAppsScript({
+      spreadsheetId: 'sheet-ro-1',
+      deviceId: 'DEV-MEM-1',
+      status: 'BLOCKED',
+    });
+    assert.equal(statusUpdated, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetGasJoinsCacheForTests();
+  }
+});
+
 
 

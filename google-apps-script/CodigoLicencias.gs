@@ -155,10 +155,281 @@ function processLicenseActivation_(codigoInput, emailInput, deviceIdInput) {
   }
 }
 
+var GROUP_JOINS_SHEET_NAME = 'GRUPOS_INGRESOS';
+
+function ensureGroupJoinsSheet_(ss) {
+  var sheet = ss.getSheetByName(GROUP_JOINS_SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(GROUP_JOINS_SHEET_NAME);
+    sheet
+      .getRange(1, 1, 1, 7)
+      .setValues([['GROUP_ID', 'DEVICE_ID', 'NAME', 'EMAIL', 'JOINED_AT', 'LAST_SEEN_AT', 'STATUS']]);
+    sheet.setFrozenRows(1);
+  } else if (sheet.getLastRow() < 1) {
+    sheet
+      .getRange(1, 1, 1, 7)
+      .setValues([['GROUP_ID', 'DEVICE_ID', 'NAME', 'EMAIL', 'JOINED_AT', 'LAST_SEEN_AT', 'STATUS']]);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function processRegisterGroupJoin_(params) {
+  var groupId = String((params && (params.spreadsheetId || params.groupId)) || '').trim();
+  var deviceId = String((params && params.deviceId) || '')
+    .trim()
+    .toUpperCase();
+  var name = String((params && params.name) || '').trim() || 'Integrante';
+  var email = String((params && params.email) || '')
+    .trim()
+    .toLowerCase();
+  var nowIso = new Date().toISOString();
+  var joinedAtInput = String((params && params.joinedAt) || '').trim() || nowIso;
+  var lastSeenAtInput = String((params && params.lastSeenAt) || '').trim() || nowIso;
+
+  if (!groupId || !deviceId) {
+    return {
+      ok: false,
+      allowed: true,
+      reason: 'Falta spreadsheetId o deviceId.',
+    };
+  }
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var ss =
+      SpreadsheetApp.getActiveSpreadsheet() ||
+      SpreadsheetApp.openById(LICENSE_SPREADSHEET_ID);
+    var sheet = ensureGroupJoinsSheet_(ss);
+    var lastRow = sheet.getLastRow();
+
+    if (lastRow >= 2) {
+      var values = sheet.getRange(2, 1, lastRow - 1, 7).getValues();
+      for (var r = 0; r < values.length; r++) {
+        var rowGroupId = String(values[r][0] || '').trim();
+        var rowDevId = String(values[r][1] || '')
+          .trim()
+          .toUpperCase();
+        if (rowGroupId !== groupId || rowDevId !== deviceId) continue;
+
+        var existingName = String(values[r][2] || '').trim() || 'Integrante';
+        var existingEmail = String(values[r][3] || '')
+          .trim()
+          .toLowerCase();
+        var existingJoinedAt = String(values[r][4] || '').trim() || joinedAtInput;
+        var existingStatus = String(values[r][6] || 'ACTIVE')
+          .trim()
+          .toUpperCase();
+
+        var chosenName = name !== 'Integrante' ? name : existingName;
+        var chosenEmail = email || existingEmail;
+        var rowNumber = r + 2;
+
+        if (existingStatus === 'BLOCKED') {
+          sheet.getRange(rowNumber, 3, 1, 4).setValues([[chosenName, chosenEmail, existingJoinedAt, lastSeenAtInput]]);
+          SpreadsheetApp.flush();
+          return {
+            ok: true,
+            allowed: false,
+            blocked: true,
+            status: 'BLOCKED',
+            reason:
+              'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.',
+          };
+        }
+
+        sheet
+          .getRange(rowNumber, 3, 1, 5)
+          .setValues([[chosenName, chosenEmail, existingJoinedAt, lastSeenAtInput, 'ACTIVE']]);
+        SpreadsheetApp.flush();
+        return {
+          ok: true,
+          allowed: true,
+          status: 'ACTIVE',
+          entry: {
+            deviceId: deviceId,
+            name: chosenName,
+            email: chosenEmail || undefined,
+            joinedAt: existingJoinedAt,
+            lastSeenAt: lastSeenAtInput,
+          },
+        };
+      }
+    }
+
+    sheet.appendRow([groupId, deviceId, name, email, joinedAtInput, lastSeenAtInput, 'ACTIVE']);
+    SpreadsheetApp.flush();
+    return {
+      ok: true,
+      allowed: true,
+      status: 'ACTIVE',
+      entry: {
+        deviceId: deviceId,
+        name: name,
+        email: email || undefined,
+        joinedAt: joinedAtInput,
+        lastSeenAt: lastSeenAtInput,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      allowed: true,
+      reason: 'Error interno al registrar ingreso: ' + String(err),
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function processListGroupJoins_(params) {
+  var groupId = String((params && (params.spreadsheetId || params.groupId)) || '').trim();
+  if (!groupId) {
+    return {
+      ok: false,
+      joinedDevices: [],
+      blockedDevices: [],
+      reason: 'Falta spreadsheetId.',
+    };
+  }
+
+  try {
+    var ss =
+      SpreadsheetApp.getActiveSpreadsheet() ||
+      SpreadsheetApp.openById(LICENSE_SPREADSHEET_ID);
+    var sheet = ss.getSheetByName(GROUP_JOINS_SHEET_NAME);
+    if (!sheet || sheet.getLastRow() < 2) {
+      return {
+        ok: true,
+        spreadsheetId: groupId,
+        joinedDevices: [],
+        blockedDevices: [],
+      };
+    }
+
+    var values = sheet.getRange(2, 1, sheet.getLastRow() - 1, 7).getValues();
+    var joinedDevices = [];
+    var blockedDevices = [];
+
+    for (var r = 0; r < values.length; r++) {
+      var rowGroupId = String(values[r][0] || '').trim();
+      if (rowGroupId !== groupId) continue;
+
+      var devId = String(values[r][1] || '')
+        .trim()
+        .toUpperCase();
+      if (!devId) continue;
+
+      var entry = {
+        deviceId: devId,
+        name: String(values[r][2] || '').trim() || 'Integrante',
+        email: String(values[r][3] || '')
+          .trim()
+          .toLowerCase() || undefined,
+        joinedAt: String(values[r][4] || '').trim() || new Date().toISOString(),
+        lastSeenAt:
+          String(values[r][5] || '').trim() ||
+          String(values[r][4] || '').trim() ||
+          new Date().toISOString(),
+      };
+      var status = String(values[r][6] || 'ACTIVE')
+        .trim()
+        .toUpperCase();
+      if (status === 'BLOCKED') {
+        blockedDevices.push(entry);
+      } else {
+        joinedDevices.push(entry);
+      }
+    }
+
+    joinedDevices.sort(function (a, b) {
+      return String(b.lastSeenAt || '').localeCompare(String(a.lastSeenAt || ''));
+    });
+
+    return {
+      ok: true,
+      spreadsheetId: groupId,
+      joinedDevices: joinedDevices,
+      blockedDevices: blockedDevices,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      joinedDevices: [],
+      blockedDevices: [],
+      reason: 'Error al consultar ingresos: ' + String(err),
+    };
+  }
+}
+
+function processSetGroupDeviceStatus_(params) {
+  var groupId = String((params && (params.spreadsheetId || params.groupId)) || '').trim();
+  var deviceId = String((params && params.deviceId) || '')
+    .trim()
+    .toUpperCase();
+  var status =
+    String((params && params.status) || 'BLOCKED')
+      .trim()
+      .toUpperCase() === 'ACTIVE'
+      ? 'ACTIVE'
+      : 'BLOCKED';
+  var name = String((params && params.name) || '').trim() || 'Integrante';
+  var email = String((params && params.email) || '')
+    .trim()
+    .toLowerCase();
+  var nowIso = new Date().toISOString();
+
+  if (!groupId || !deviceId) {
+    return { ok: false, reason: 'Falta spreadsheetId o deviceId.' };
+  }
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var ss =
+      SpreadsheetApp.getActiveSpreadsheet() ||
+      SpreadsheetApp.openById(LICENSE_SPREADSHEET_ID);
+    var sheet = ensureGroupJoinsSheet_(ss);
+    var lastRow = sheet.getLastRow();
+
+    if (lastRow >= 2) {
+      var values = sheet.getRange(2, 1, lastRow - 1, 7).getValues();
+      for (var r = 0; r < values.length; r++) {
+        var rowGroupId = String(values[r][0] || '').trim();
+        var rowDevId = String(values[r][1] || '')
+          .trim()
+          .toUpperCase();
+        if (rowGroupId !== groupId || rowDevId !== deviceId) continue;
+        sheet.getRange(r + 2, 7).setValue(status);
+        SpreadsheetApp.flush();
+        return { ok: true, spreadsheetId: groupId, deviceId: deviceId, status: status };
+      }
+    }
+
+    sheet.appendRow([groupId, deviceId, name, email, nowIso, nowIso, status]);
+    SpreadsheetApp.flush();
+    return { ok: true, spreadsheetId: groupId, deviceId: deviceId, status: status };
+  } catch (err) {
+    return { ok: false, reason: 'Error al actualizar estado: ' + String(err) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function doGet(e) {
   var params = (e && e.parameter) || {};
   var action = String(params.action || '').trim();
 
+  if (action === 'registerGroupJoin') {
+    return buildJsonResponse_(processRegisterGroupJoin_(params));
+  }
+  if (action === 'listGroupJoins') {
+    return buildJsonResponse_(processListGroupJoins_(params));
+  }
+  if (action === 'setGroupDeviceStatus') {
+    return buildJsonResponse_(processSetGroupDeviceStatus_(params));
+  }
   if (action === 'activateLicense' || params.codigo) {
     var result = processLicenseActivation_(params.codigo, params.email, params.deviceId);
     return buildJsonResponse_(result);
@@ -187,6 +458,15 @@ function doPost(e) {
   }
 
   var action = String(body.action || '').trim();
+  if (action === 'registerGroupJoin') {
+    return buildJsonResponse_(processRegisterGroupJoin_(body));
+  }
+  if (action === 'listGroupJoins') {
+    return buildJsonResponse_(processListGroupJoins_(body));
+  }
+  if (action === 'setGroupDeviceStatus') {
+    return buildJsonResponse_(processSetGroupDeviceStatus_(body));
+  }
   if (action === 'activateLicense' || body.codigo) {
     var result = processLicenseActivation_(body.codigo, body.email, body.deviceId);
     return buildJsonResponse_(result);

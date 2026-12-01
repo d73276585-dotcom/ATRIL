@@ -829,7 +829,7 @@ export function dedupeGroupSummaries<T extends { id: string; name: string }>(
 }
 
 export function findOwnedGroupForSharedLink<T extends { id: string; name: string }>(
-  ownedGroups: T[],
+  ownedGroups: ReadonlyArray<T>,
   shareInput: string,
   promotedIdMap?: Record<string, string>
 ): T | undefined {
@@ -967,6 +967,77 @@ export function upsertJoinedDeviceEntry(
   };
 }
 
+export function isUserOwnerOfGroup(params: {
+  spreadsheetId?: string | null;
+  ownedGroups?: ReadonlyArray<{ id: string; name: string }>;
+  promotedIdMap?: Record<string, string>;
+  groupAccess?: Pick<GroupAccessConfig, 'ownerUid' | 'ownerEmail'> | null;
+  userEmail?: string | null;
+  userUid?: string | null;
+}): boolean {
+  const cleanSheetId = (params.spreadsheetId || '').trim();
+  if (cleanSheetId && params.ownedGroups && params.ownedGroups.length > 0) {
+    if (params.ownedGroups.some((g) => g.id === cleanSheetId)) {
+      return true;
+    }
+    if (params.promotedIdMap) {
+      for (const [localId, driveId] of Object.entries(params.promotedIdMap)) {
+        if (
+          (driveId === cleanSheetId || localId === cleanSheetId) &&
+          params.ownedGroups.some((g) => g.id === localId || g.id === driveId)
+        ) {
+          return true;
+        }
+      }
+    }
+    if (findOwnedGroupForSharedLink(params.ownedGroups, cleanSheetId, params.promotedIdMap)) {
+      return true;
+    }
+  }
+
+  const normEmail = (params.userEmail || '').trim().toLowerCase();
+  const normUid = (params.userUid || '').trim().toLowerCase();
+  const ownerEmail = (params.groupAccess?.ownerEmail || '').trim().toLowerCase();
+  const ownerUid = (params.groupAccess?.ownerUid || '').trim().toLowerCase();
+
+  if (ownerEmail && normEmail && ownerEmail === normEmail) {
+    return true;
+  }
+  if (ownerUid) {
+    if (normUid && ownerUid === normUid) return true;
+    if (normEmail && ownerUid === normEmail) return true;
+  }
+
+  return false;
+}
+
+export function excludeOwnerEntriesFromJoinedDevices(
+  devices: ReadonlyArray<GroupDeviceEntry>,
+  params: {
+    ownerEmail?: string | null;
+    ownerDeviceId?: string | null;
+  }
+): GroupDeviceEntry[] {
+  const normOwnerEmail = (params.ownerEmail || '').trim().toLowerCase();
+  const normOwnerDevice = (params.ownerDeviceId || '').trim().toUpperCase();
+
+  return devices.filter((entry) => {
+    const entryEmail = (entry.email || '').trim().toLowerCase();
+    const entryDev = (entry.deviceId || '').trim().toUpperCase();
+    if (normOwnerEmail && entryEmail && entryEmail === normOwnerEmail) {
+      return false;
+    }
+    if (
+      normOwnerDevice &&
+      entryDev === normOwnerDevice &&
+      (!entryEmail || (normOwnerEmail && entryEmail === normOwnerEmail))
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
 export function buildCleanSameTabUrl(currentHref: string): string {
   try {
     const url = new URL(currentHref);
@@ -980,4 +1051,5 @@ export function buildCleanSameTabUrl(currentHref: string): string {
     return currentHref;
   }
 }
+
 

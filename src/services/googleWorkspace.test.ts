@@ -7,9 +7,11 @@ import {
   GroupDeletedError,
   invalidateSpreadsheetCache,
   isGroupDeletedError,
+  loadGroupAccessFromSheet,
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
   resetSheetsRateLimitState,
+  saveGroupAccessConfigToSheet,
   trashDriveSpreadsheet,
 } from './googleWorkspace';
 
@@ -336,5 +338,88 @@ test('trashDriveSpreadsheet writes deleted/DELETED CONFIG marker before trashing
     invalidateSpreadsheetCache();
   }
 });
+
+test('loadGroupAccessFromSheet and saveGroupAccessConfigToSheet perform single-request CONFIG sync with ownerEmail', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ method: string; url: string; body?: string }> = [];
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    requests.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
+
+    if (url.includes('sheet-cfg-1/values/CONFIG!A1:B100') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          values: [
+            ['CLAVE', 'VALOR'],
+            ['ritmo_order', '["CUMBIA"]'],
+            [
+              'group_access',
+              JSON.stringify({
+                ownerUid: 'admin@banda.com',
+                ownerEmail: 'admin@banda.com',
+                restrictedToMembers: false,
+                members: [],
+                blockedEmails: [],
+                joinedDevices: [
+                  {
+                    deviceId: 'DEV-MEM-9',
+                    name: 'Juan Perez',
+                    joinedAt: '2026-12-01T00:00:00Z',
+                    lastSeenAt: '2026-12-01T00:01:00Z',
+                  },
+                ],
+              }),
+            ],
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('sheet-cfg-1/values/CONFIG!A1') && method === 'PUT') {
+      return new Response(JSON.stringify({ updatedRange: 'CONFIG!A1:B3' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const loaded = await loadGroupAccessFromSheet('tok-admin', 'sheet-cfg-1', {
+      forceRefresh: true,
+    });
+    assert.equal(requests.length, 1);
+    assert.equal(loaded.groupAccess?.ownerEmail, 'admin@banda.com');
+    assert.equal(loaded.groupAccess?.joinedDevices?.length, 1);
+
+    await saveGroupAccessConfigToSheet('tok-admin', 'sheet-cfg-1', {
+      ...loaded.groupAccess!,
+      joinedDevices: [
+        ...loaded.groupAccess!.joinedDevices!,
+        {
+          deviceId: 'DEV-MEM-10',
+          name: 'Ana',
+          joinedAt: '2026-12-01T00:02:00Z',
+          lastSeenAt: '2026-12-01T00:02:00Z',
+        },
+      ],
+    });
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].method, 'PUT');
+    assert.ok(requests[1].body?.includes('DEV-MEM-10'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
 
 
