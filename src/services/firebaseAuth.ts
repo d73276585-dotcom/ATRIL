@@ -11,6 +11,7 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   clearCachedDriveToken,
+  getBoundGoogleAccount,
   loadCachedDriveToken,
   loadCachedDriveTokenAsync,
   saveCachedDriveToken,
@@ -77,8 +78,9 @@ export const waitForAuthReady = async (timeoutMs = 1500): Promise<User | null> =
   } catch {
     // ignore auth initialization errors offline
   }
-  if (!cachedAccessToken && auth.currentUser?.email) {
-    cachedAccessToken = await loadCachedDriveTokenAsync(auth.currentUser.email);
+  const effectiveEmail = auth.currentUser?.email ?? getBoundGoogleAccount()?.email ?? null;
+  if (!cachedAccessToken && effectiveEmail) {
+    cachedAccessToken = await loadCachedDriveTokenAsync(effectiveEmail);
   }
   return auth.currentUser;
 };
@@ -149,8 +151,18 @@ export const initAuth = (
         if (onAuthFailure) onAuthFailure();
       }
     } else {
-      setCachedAccessToken(null);
-      if (onAuthFailure) onAuthFailure();
+      // Never wipe valid cached Drive token from IndexedDB on passive Firebase auth=null ticks;
+      // only explicit logoutGoogle() or HTTP 401 invalidateAccessToken() clears it.
+      const boundEmail = getBoundGoogleAccount()?.email ?? null;
+      const restored = boundEmail
+        ? cachedAccessToken || (await loadCachedDriveTokenAsync(boundEmail))
+        : null;
+      if (restored) {
+        cachedAccessToken = restored;
+      } else {
+        cachedAccessToken = null;
+        if (onAuthFailure) onAuthFailure();
+      }
     }
   });
 };
@@ -258,6 +270,33 @@ export const googleSignIn = async (
   inFlightSignInPromise = (async () => {
     try {
       isSigningIn = true;
+
+      // On top-level browsers (GitHub Pages / standalone PWA), use clean same-tab redirect
+      // directly so firebaseapp.com/__/auth/handler popups and COOP window.closed errors never fire.
+      if (allowRedirect && !isEmbeddedIframe()) {
+        let recentlyRedirected = false;
+        try {
+          const lastAttempt = Number(sessionStorage.getItem(REDIRECT_ATTEMPT_KEY) || '0');
+          recentlyRedirected = Date.now() - lastAttempt < REDIRECT_COOLDOWN_MS;
+        } catch {
+          recentlyRedirected = false;
+        }
+
+        if (!recentlyRedirected) {
+          try {
+            sessionStorage.setItem(REDIRECT_ATTEMPT_KEY, String(Date.now()));
+          } catch {
+            // ignore
+          }
+          await signInWithRedirect(auth, provider);
+          return { status: 'redirecting' as const };
+        }
+
+        throw new Error(
+          'No se completó el inicio de sesión con Google. Espera unos segundos e intenta de nuevo.'
+        );
+      }
+
       const result = await signInWithPopup(auth, provider);
       const credential = GoogleAuthProvider.credentialFromResult(result);
       if (!credential?.accessToken) {
@@ -318,8 +357,9 @@ export const googleSignIn = async (
 
 export const getAccessToken = async (expectedEmail?: string | null): Promise<string | null> => {
   if (cachedAccessToken) return cachedAccessToken;
+  const boundEmail = getBoundGoogleAccount()?.email ?? null;
   const restored = await loadCachedDriveTokenAsync(
-    expectedEmail ?? auth.currentUser?.email ?? null
+    expectedEmail ?? auth.currentUser?.email ?? boundEmail
   );
   if (restored) {
     cachedAccessToken = restored;

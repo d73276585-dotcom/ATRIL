@@ -197,3 +197,51 @@ test('loadPublicGroupSpreadsheet deduplicates concurrent polls, respects minInte
     invalidateSpreadsheetCache();
   }
 });
+
+test('loadPublicGroupSpreadsheet with preferPublicFirst queries public CSV with _ts first even when member has accessToken', async () => {
+  const originalFetch = globalThis.fetch;
+  const calledUrls: string[] = [];
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calledUrls.push(url);
+
+    if (url.includes('docs.google.com') && url.includes('sheet=CANCIONERO')) {
+      return new Response(
+        'ID,ORDEN,TITULO,TONO_ORIGINAL,MODALIDAD,GENERO,RITMO,ESTRUCTURA\n1,1,CAMBIO ADMIN VIVO,D,MAYOR,CUMBIA,CUMBIA,[D]Vivo',
+        { status: 200, headers: { 'Content-Type': 'text/csv' } }
+      );
+    }
+    if (url.includes('/htmlview')) {
+      return new Response('<html><head><title>Grupo: Orquesta Viva - Google Sheets</title></head></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res = await loadPublicGroupSpreadsheet('pub-pref', 'member-token-123', {
+      forceRefresh: true,
+      preferPublicFirst: true,
+    });
+    assert.equal(res.snapshot.songs[0].titulo, 'CAMBIO ADMIN VIVO');
+    assert.equal(
+      calledUrls.some((u) => u.includes('sheets.googleapis.com')),
+      false
+    );
+    assert.equal(
+      calledUrls.some((u) => u.includes('gviz/tq') && u.includes('&_ts=')),
+      true
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+

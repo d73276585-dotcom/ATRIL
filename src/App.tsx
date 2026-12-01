@@ -7,18 +7,9 @@ import {
   googleSignIn,
   initAuth,
   invalidateAccessToken,
-  isEmbeddedIframe,
   logoutGoogle,
   waitForAuthReady,
 } from './services/firebaseAuth';
-import {
-  ensureUserProfile,
-  listGroupJoinsFromFirestore,
-  loadPersonalWorkspaceFromFirestore,
-  registerGroupJoinInFirestore,
-  removeGroupJoinInFirestore,
-  syncPersonalSnapshotIncremental,
-} from './services/firebaseDb';
 import { buildGroupInviteUrl } from './services/googleSheetsPublic';
 import {
   enableGroupLinkSharing,
@@ -170,6 +161,11 @@ export default function App() {
     loadJoinedGroups()
   );
   const [hubError, setHubError] = useState<string | null>(null);
+  const [needsGoogleReconnect, setNeedsGoogleReconnect] = useState(false);
+  const [workspaceSyncNotice, setWorkspaceSyncNotice] = useState<{
+    message: string;
+    needsReconnect?: boolean;
+  } | null>(null);
   const [isLoadingWorkspace, setIsLoadingWorkspace] = useState(false);
 
   const [session, setSession] = useState<WorkspaceSession | null>(null);
@@ -190,7 +186,6 @@ export default function App() {
     snapshot: AtrilRepertoireSnapshot;
     deletedSongBackup?: Song;
   } | null>(null);
-  const lastFirestoreBaselineRef = useRef<Record<string, AtrilRepertoireSnapshot>>({});
   const activeWorkspaceKeyRef = useRef<string>('');
   const demoSnapshotsRef = useRef<Record<string, AtrilRepertoireSnapshot>>({});
   const accessTokenRef = useRef<string | null>(null);
@@ -323,8 +318,19 @@ export default function App() {
     };
   }, []);
 
-  // Keep ATRIL group invite links loading inside the same active tab/view without extra tabs
+  // Keep ATRIL group invite links and PWA launches loading inside the same active tab/view without extra tabs
   useEffect(() => {
+    const routeUrlInSameTab = (rawUrl: string): boolean => {
+      const payload = extractShareGroupPayload(rawUrl);
+      if (!payload?.spreadsheetId) return false;
+      if (stageRef.current === 'hub' || stageRef.current === 'workspace') {
+        void handleJoinGroupRef.current(rawUrl);
+      } else {
+        pendingSharedGroupRef.current = rawUrl;
+      }
+      return true;
+    };
+
     const handleSameTabGroupLinkClick = (event: MouseEvent) => {
       if (event.defaultPrevented || event.button !== 0) return;
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -341,28 +347,36 @@ export default function App() {
       } catch {
         return;
       }
-      const isSameOrigin = resolvedUrl.origin === window.location.origin;
+      if (resolvedUrl.origin !== window.location.origin) return;
+
       const hasInviteQuery =
         resolvedUrl.searchParams.has('g') ||
         resolvedUrl.searchParams.has('grupo') ||
         resolvedUrl.searchParams.has('sheetId') ||
         resolvedUrl.searchParams.has('d') ||
         resolvedUrl.searchParams.has('token');
-      if (!isSameOrigin || !hasInviteQuery) return;
+      if (hasInviteQuery && routeUrlInSameTab(resolvedUrl.href)) {
+        event.preventDefault();
+        return;
+      }
 
-      const payload = extractShareGroupPayload(resolvedUrl.href);
-      if (!payload?.spreadsheetId) return;
-
-      event.preventDefault();
-      if (stageRef.current === 'hub' || stageRef.current === 'workspace') {
-        void handleJoinGroupRef.current(resolvedUrl.href);
-      } else {
-        pendingSharedGroupRef.current = resolvedUrl.href;
+      // Prevent internal app links marked target="_blank" from opening duplicate ATRIL tabs
+      if (
+        anchor.target === '_blank' &&
+        resolvedUrl.pathname === window.location.pathname
+      ) {
+        event.preventDefault();
+        if (resolvedUrl.href !== window.location.href) {
+          try {
+            window.history.replaceState(null, '', resolvedUrl.href);
+          } catch {
+            // ignore
+          }
+        }
       }
     };
 
-    const handlePopState = () => {
-      if (stageRef.current !== 'hub' && stageRef.current !== 'workspace') return;
+    const handlePopOrHashState = () => {
       const params = new URLSearchParams(window.location.search);
       const sharedParam =
         params.get('g') ||
@@ -370,16 +384,31 @@ export default function App() {
         params.get('sheetId') ||
         params.get('d') ||
         params.get('token');
-      if (sharedParam && extractShareGroupPayload(window.location.href)) {
-        void handleJoinGroupRef.current(window.location.href);
+      if (sharedParam) {
+        routeUrlInSameTab(window.location.href);
       }
     };
 
+    const winWithLaunch = window as Window & {
+      launchQueue?: {
+        setConsumer?: (
+          consumer: (launchParams: { targetURL?: string }) => void
+        ) => void;
+      };
+    };
+    winWithLaunch.launchQueue?.setConsumer?.((launchParams) => {
+      if (launchParams?.targetURL) {
+        routeUrlInSameTab(launchParams.targetURL);
+      }
+    });
+
     document.addEventListener('click', handleSameTabGroupLinkClick);
-    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('popstate', handlePopOrHashState);
+    window.addEventListener('hashchange', handlePopOrHashState);
     return () => {
       document.removeEventListener('click', handleSameTabGroupLinkClick);
-      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('popstate', handlePopOrHashState);
+      window.removeEventListener('hashchange', handlePopOrHashState);
     };
   }, []);
 
@@ -830,17 +859,6 @@ export default function App() {
             lastAccessBlocked: false,
           });
         }
-
-        const ownerUid = options?.groupOwnerUid || baseAccess?.ownerUid;
-        const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
-        if (ownerUid && !isOfflineNow) {
-          void registerGroupJoinInFirestore({
-            groupId: sheetId,
-            deviceId: cleanDevId,
-            groupOwnerUid: ownerUid,
-            name: cleanName,
-          });
-        }
       }
 
       return { allowed: true, entry };
@@ -1012,6 +1030,7 @@ export default function App() {
       try {
         const loaded = await loadPublicGroupSpreadsheet(groupSheetId, tok, {
           forceRefresh: true,
+          preferPublicFirst: true,
         });
         if (!mounted) return true;
         const accessCheck = checkGroupMemberAccess(
@@ -1126,7 +1145,11 @@ export default function App() {
       const params = new URLSearchParams(window.location.search);
       const isAutostartPreview = params.get('autostart') === '1';
       const sharedGroupParam =
-        params.get('g') || params.get('grupo') || params.get('sheetId');
+        params.get('g') ||
+        params.get('grupo') ||
+        params.get('sheetId') ||
+        params.get('d') ||
+        params.get('token');
       if (sharedGroupParam) {
         pendingSharedGroupRef.current = sharedGroupParam;
       }
@@ -1159,9 +1182,6 @@ export default function App() {
       const hydratedUser = await waitForAuthReady(1500);
       if (!mounted) return;
       const currentAuthUser = redirectOutcome?.user ?? hydratedUser ?? getCurrentAuthUser();
-      if (currentAuthUser && currentAuthUser.emailVerified) {
-        void ensureUserProfile(currentAuthUser, devId);
-      }
 
       const checkLocalOfflineLicense = async (emailToVerify: string): Promise<boolean> => {
         if (!savedActivation?.activated || savedActivation.deviceId !== devId) return false;
@@ -1682,20 +1702,6 @@ export default function App() {
             mergedPersonal = merged;
           }
 
-          if (liveAuthUser?.emailVerified) {
-            await syncPersonalSnapshotIncremental({
-              uid: liveAuthUser.uid,
-              deviceId: activeDeviceId || 'DEV-LOCAL',
-              title: 'Mi Repertorio',
-              spreadsheetId: targetSheetId,
-              spreadsheetUrl: targetSheetUrl,
-              prevSnapshot:
-                lastFirestoreBaselineRef.current[`personal:${liveAuthUser.uid}`] ?? null,
-              nextSnapshot: mergedPersonal,
-            }).catch(() => {});
-            lastFirestoreBaselineRef.current[`personal:${liveAuthUser.uid}`] = mergedPersonal;
-          }
-
           savePersonalCache({
             ...personalCached,
             spreadsheetId: targetSheetId,
@@ -1915,8 +1921,18 @@ export default function App() {
           if (pushG) {
             await saveSpreadsheetSnapshot(token, g.id, mergedG);
           }
+          let isPublic = Boolean(gCache.isPublicReadOnly);
+          if (!isPublic && !mergedG.groupAccess?.restrictedToMembers) {
+            try {
+              await enableGroupLinkSharing(token, g.id);
+              isPublic = true;
+            } catch {
+              // keep existing state if permissions API temporarily fails
+            }
+          }
           saveGroupCache(g.id, {
             ...gCache,
+            isPublicReadOnly: isPublic,
             snapshot: mergedG,
             syncedSnapshot: mergedG,
             updatedAt: new Date().toISOString(),
@@ -2019,7 +2035,8 @@ export default function App() {
 
       setGoogleUser(signedUser);
       setAccessToken(token);
-      await ensureUserProfile(signedUser, activeDeviceId || 'DEV-LOCAL');
+      setNeedsGoogleReconnect(false);
+      setWorkspaceSyncNotice(null);
 
       if (!hasValidOfflineLicense) {
         setIsActivated(false);
@@ -2162,8 +2179,10 @@ export default function App() {
     const reconcilePersonalInBackground = async () => {
       try {
         await syncQueueRef.current.catch(() => {});
-        const token = accessToken;
-        const authUser = (await waitForAuthReady(1500)) ?? getCurrentAuthUser();
+        const token =
+          accessTokenRef.current ||
+          accessToken ||
+          (await getAccessToken(activeUserEmail));
 
         if (token) {
           const { sheet, createdNew } = await findOrCreatePersonalSpreadsheet(token);
@@ -2187,18 +2206,6 @@ export default function App() {
               updatedAt: new Date().toISOString(),
               pendingSync: false,
             });
-            if (authUser?.emailVerified) {
-              await syncPersonalSnapshotIncremental({
-                uid: authUser.uid,
-                deviceId: deviceId || 'DEV-LOCAL',
-                title: 'Mi Repertorio',
-                spreadsheetId: sheet.id,
-                spreadsheetUrl: sheetUrl,
-                prevSnapshot: lastFirestoreBaselineRef.current[`personal:${authUser.uid}`] ?? null,
-                nextSnapshot: snapToUse,
-              }).catch(() => {});
-              lastFirestoreBaselineRef.current[`personal:${authUser.uid}`] = snapToUse;
-            }
             enterPersonalWorkspace(snapToUse, sheet.id, sheetUrl);
             return;
           }
@@ -2225,48 +2232,8 @@ export default function App() {
             updatedAt: new Date().toISOString(),
             pendingSync: false,
           });
-          if (authUser?.emailVerified) {
-            await syncPersonalSnapshotIncremental({
-              uid: authUser.uid,
-              deviceId: deviceId || 'DEV-LOCAL',
-              title: 'Mi Repertorio',
-              spreadsheetId: sheet.id,
-              spreadsheetUrl: sheetUrl,
-              prevSnapshot: lastFirestoreBaselineRef.current[`personal:${authUser.uid}`] ?? null,
-              nextSnapshot: merged,
-            }).catch(() => {});
-            lastFirestoreBaselineRef.current[`personal:${authUser.uid}`] = merged;
-          }
           enterPersonalWorkspace(merged, sheet.id, sheetUrl);
           return;
-        }
-
-        if (authUser?.emailVerified) {
-          const fsLoaded = await loadPersonalWorkspaceFromFirestore(authUser.uid);
-          if (fsLoaded) {
-            const latestCached = loadPersonalCache();
-            const mergedSnap = latestCached?.pendingSync
-              ? reconcileAtrilSnapshots({
-                  base: latestCached.syncedSnapshot,
-                  local: latestCached.snapshot,
-                  cloud: fsLoaded.snapshot,
-                  hasLocalPendingChanges: true,
-                }).merged
-              : fsLoaded.snapshot;
-            lastFirestoreBaselineRef.current[`personal:${authUser.uid}`] = fsLoaded.snapshot;
-            const resolvedId = fsLoaded.spreadsheetId ?? latestCached?.spreadsheetId ?? null;
-            const resolvedUrl = fsLoaded.spreadsheetUrl ?? latestCached?.spreadsheetUrl ?? null;
-            savePersonalCache({
-              title: fsLoaded.title,
-              spreadsheetId: resolvedId,
-              spreadsheetUrl: resolvedUrl,
-              snapshot: mergedSnap,
-              syncedSnapshot: fsLoaded.snapshot,
-              updatedAt: new Date().toISOString(),
-              pendingSync: Boolean(latestCached?.pendingSync),
-            });
-            enterPersonalWorkspace(mergedSnap, resolvedId, resolvedUrl);
-          }
         }
       } catch (err) {
         if (err instanceof GoogleWorkspaceError && err.status === 401) {
@@ -2309,32 +2276,7 @@ export default function App() {
 
     setIsLoadingWorkspace(true);
     try {
-      const authUser = (await waitForAuthReady(1500)) ?? getCurrentAuthUser();
-      if (authUser?.emailVerified && !accessToken) {
-        try {
-          const fsLoaded = await loadPersonalWorkspaceFromFirestore(authUser.uid);
-          if (fsLoaded) {
-            lastFirestoreBaselineRef.current[`personal:${authUser.uid}`] = fsLoaded.snapshot;
-            const resolvedId = fsLoaded.spreadsheetId ?? null;
-            const resolvedUrl = fsLoaded.spreadsheetUrl ?? null;
-            savePersonalCache({
-              title: fsLoaded.title,
-              spreadsheetId: resolvedId,
-              spreadsheetUrl: resolvedUrl,
-              snapshot: fsLoaded.snapshot,
-              syncedSnapshot: fsLoaded.snapshot,
-              updatedAt: new Date().toISOString(),
-              pendingSync: false,
-            });
-            enterPersonalWorkspace(fsLoaded.snapshot, resolvedId, resolvedUrl);
-            return;
-          }
-        } catch {
-          // Continue to Drive/local fallback cleanly
-        }
-      }
-
-      if (accessToken) {
+      if (accessTokenRef.current || accessToken || (await getAccessToken(activeUserEmail))) {
         await reconcilePersonalInBackground();
         if (activeWorkspaceKeyRef.current === workspaceKey && loadPersonalCache()) {
           return;
@@ -2355,18 +2297,6 @@ export default function App() {
         updatedAt: new Date().toISOString(),
         pendingSync: true,
       });
-      if (authUser?.emailVerified) {
-        void syncPersonalSnapshotIncremental({
-          uid: authUser.uid,
-          deviceId: deviceId || 'DEV-LOCAL',
-          title: 'Mi Repertorio',
-          spreadsheetId: null,
-          spreadsheetUrl: null,
-          prevSnapshot: null,
-          nextSnapshot: initialSnap,
-        }).catch(() => {});
-        lastFirestoreBaselineRef.current[`personal:${authUser.uid}`] = initialSnap;
-      }
       enterPersonalWorkspace(initialSnap, null, null);
     } finally {
       setIsLoadingWorkspace(false);
@@ -2616,12 +2546,7 @@ export default function App() {
 
         if (token && !isPendingDrive) {
           const authUid = getCurrentAuthUser()?.uid;
-          const [loaded, firestoreJoins] = await Promise.all([
-            loadSpreadsheetSnapshot(token, sheet.id),
-            authUid
-              ? listGroupJoinsFromFirestore(sheet.id, authUid).catch(() => [])
-              : Promise.resolve([]),
-          ]);
+          const loaded = await loadSpreadsheetSnapshot(token, sheet.id);
           const latestCached = loadGroupCache(sheet.id);
           const { merged, needsCloudPush } = reconcileAtrilSnapshots({
             base: latestCached?.syncedSnapshot,
@@ -2635,7 +2560,6 @@ export default function App() {
             [
               merged.groupAccess?.joinedDevices,
               latestCached?.snapshot.groupAccess?.joinedDevices,
-              firestoreJoins,
             ],
             mergedBlocked,
             mergedBlockedEmails
@@ -2869,6 +2793,7 @@ export default function App() {
       try {
         const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
           forceRefresh: true,
+          preferPublicFirst: true,
           skipTitleProbe: Boolean(cached?.title),
         });
         const accessCheck = checkGroupMemberAccess(
@@ -3033,118 +2958,112 @@ export default function App() {
       accessTokenRef.current ||
       accessToken ||
       (await getAccessToken(authUser?.email || boundAccount?.email || null));
-    const canSyncPersonalFirestore =
-      targetSession.mode === 'personal' && Boolean(authUser?.emailVerified) && !isOfflineNow;
     const canSyncDrive = Boolean(liveToken) && !isOfflineNow;
 
-    persistSnapshotToCache(targetSession, nextSnapshot, !canSyncPersonalFirestore && !canSyncDrive);
+    persistSnapshotToCache(targetSession, nextSnapshot, true);
 
-    if (canSyncPersonalFirestore && authUser) {
-      const key = `personal:${authUser.uid}`;
-      await syncPersonalSnapshotIncremental({
-        uid: authUser.uid,
-        deviceId: deviceIdRef.current || deviceId || 'DEV-LOCAL',
-        title: targetSession.workspaceName || 'Mi Repertorio',
-        spreadsheetId: targetSession.spreadsheetId,
-        spreadsheetUrl: targetSession.spreadsheetUrl,
-        prevSnapshot: lastFirestoreBaselineRef.current[key] ?? null,
-        nextSnapshot,
-      }).catch(() => {});
-      lastFirestoreBaselineRef.current[key] = nextSnapshot;
+    if (!canSyncDrive || !liveToken) {
+      return;
     }
 
-    let resolvedSession = targetSession;
-    let syncedToDrive = false;
+    if (targetSession.mode === 'personal') {
+      let sheetId = targetSession.spreadsheetId;
+      let sheetUrl = targetSession.spreadsheetUrl;
+      let snapshotToSave = nextSnapshot;
+      let resolvedSession = targetSession;
 
-    if (canSyncDrive && liveToken) {
-      if (targetSession.mode === 'personal') {
-        let sheetId = targetSession.spreadsheetId;
-        let sheetUrl = targetSession.spreadsheetUrl;
-        let snapshotToSave = nextSnapshot;
-
-        if (!sheetId) {
-          const { sheet, createdNew } = await findOrCreatePersonalSpreadsheet(liveToken);
-          sheetId = sheet.id;
-          sheetUrl =
-            sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
-          if (!createdNew) {
-            const loaded = await loadSpreadsheetSnapshot(liveToken, sheetId);
-            const personalCached = loadPersonalCache();
-            snapshotToSave = reconcileAtrilSnapshots({
-              base: personalCached?.syncedSnapshot,
-              local: nextSnapshot,
-              cloud: loaded.snapshot,
-              hasLocalPendingChanges: true,
-            }).merged;
-          }
-          resolvedSession = {
-            ...targetSession,
-            spreadsheetId: sheetId,
-            spreadsheetUrl: sheetUrl,
-          };
-          if (activeWorkspaceKeyRef.current === 'personal:main') {
-            setSession((prev) =>
-              prev && prev.mode === 'personal'
-                ? { ...prev, spreadsheetId: sheetId, spreadsheetUrl: sheetUrl }
-                : prev
-            );
-          }
+      if (!sheetId) {
+        const { sheet, createdNew } = await findOrCreatePersonalSpreadsheet(liveToken);
+        sheetId = sheet.id;
+        sheetUrl =
+          sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+        if (!createdNew) {
+          const loaded = await loadSpreadsheetSnapshot(liveToken, sheetId);
+          const personalCached = loadPersonalCache();
+          snapshotToSave = reconcileAtrilSnapshots({
+            base: personalCached?.syncedSnapshot,
+            local: nextSnapshot,
+            cloud: loaded.snapshot,
+            hasLocalPendingChanges: true,
+          }).merged;
         }
-
-        await saveSpreadsheetSnapshot(liveToken, sheetId, snapshotToSave, deletedSongBackup);
-        persistSnapshotToCache(resolvedSession, snapshotToSave, false, snapshotToSave);
-        syncedToDrive = true;
-      } else if (targetSession.mode === 'create-group') {
-        const rawId = targetSession.spreadsheetId;
-        const mappedId = rawId ? promotedGroupIdMapRef.current[rawId] : undefined;
-        const effectiveId = mappedId || rawId;
-        if (
-          (rawId && deletedGroupIdsRef.current.has(rawId)) ||
-          (effectiveId && deletedGroupIdsRef.current.has(effectiveId))
-        ) {
-          return;
-        }
-
-        if (!effectiveId || isLocalPendingGroupId(effectiveId)) {
-          const { sheet, resolvedSnapshot, isPublicReadOnly } =
-            await promoteLocalGroupToDriveSingleFlight({
-              token: liveToken,
-              localId: effectiveId,
-              groupName: targetSession.workspaceName,
-              snapshot: nextSnapshot,
-              deletedSongBackup,
-            });
-          const sheetUrl =
-            sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
-          resolvedSession = {
-            ...targetSession,
-            spreadsheetId: sheet.id,
-            spreadsheetUrl: sheetUrl,
-            shareInviteUrl: buildGroupInviteUrl(sheet.id, targetSession.workspaceName),
-            isPublicReadOnly,
-          };
-          persistSnapshotToCache(resolvedSession, resolvedSnapshot, false, resolvedSnapshot);
-          syncedToDrive = true;
-        } else {
-          await saveSpreadsheetSnapshot(liveToken, effectiveId, nextSnapshot, deletedSongBackup);
-          resolvedSession = {
-            ...targetSession,
-            spreadsheetId: effectiveId,
-            spreadsheetUrl:
-              targetSession.spreadsheetUrl ??
-              `https://docs.google.com/spreadsheets/d/${effectiveId}/edit`,
-            shareInviteUrl:
-              targetSession.shareInviteUrl ??
-              buildGroupInviteUrl(effectiveId, targetSession.workspaceName),
-          };
-          persistSnapshotToCache(resolvedSession, nextSnapshot, false, nextSnapshot);
-          syncedToDrive = true;
+        resolvedSession = {
+          ...targetSession,
+          spreadsheetId: sheetId,
+          spreadsheetUrl: sheetUrl,
+        };
+        if (activeWorkspaceKeyRef.current === 'personal:main') {
+          setSession((prev) =>
+            prev && prev.mode === 'personal'
+              ? { ...prev, spreadsheetId: sheetId, spreadsheetUrl: sheetUrl }
+              : prev
+          );
         }
       }
-    }
 
-    if (!syncedToDrive && canSyncPersonalFirestore) {
-      persistSnapshotToCache(resolvedSession, nextSnapshot, !canSyncDrive);
+      await saveSpreadsheetSnapshot(liveToken, sheetId, snapshotToSave, deletedSongBackup);
+      persistSnapshotToCache(resolvedSession, snapshotToSave, false, snapshotToSave);
+    } else if (targetSession.mode === 'create-group') {
+      const rawId = targetSession.spreadsheetId;
+      const mappedId = rawId ? promotedGroupIdMapRef.current[rawId] : undefined;
+      const effectiveId = mappedId || rawId;
+      if (
+        (rawId && deletedGroupIdsRef.current.has(rawId)) ||
+        (effectiveId && deletedGroupIdsRef.current.has(effectiveId))
+      ) {
+        return;
+      }
+
+      if (!effectiveId || isLocalPendingGroupId(effectiveId)) {
+        const { sheet, resolvedSnapshot, isPublicReadOnly } =
+          await promoteLocalGroupToDriveSingleFlight({
+            token: liveToken,
+            localId: effectiveId,
+            groupName: targetSession.workspaceName,
+            snapshot: nextSnapshot,
+            deletedSongBackup,
+          });
+        const sheetUrl =
+          sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+        const resolvedSession: WorkspaceSession = {
+          ...targetSession,
+          spreadsheetId: sheet.id,
+          spreadsheetUrl: sheetUrl,
+          shareInviteUrl: buildGroupInviteUrl(sheet.id, targetSession.workspaceName),
+          isPublicReadOnly,
+        };
+        persistSnapshotToCache(resolvedSession, resolvedSnapshot, false, resolvedSnapshot);
+      } else {
+        await saveSpreadsheetSnapshot(liveToken, effectiveId, nextSnapshot, deletedSongBackup);
+        let isPublicReadOnly = Boolean(targetSession.isPublicReadOnly);
+        if (!isPublicReadOnly && !nextSnapshot.groupAccess?.restrictedToMembers) {
+          try {
+            await enableGroupLinkSharing(liveToken, effectiveId);
+            isPublicReadOnly = true;
+            if (activeWorkspaceKeyRef.current === `create-group:${effectiveId}`) {
+              setSession((prev) =>
+                prev && prev.mode === 'create-group' && prev.spreadsheetId === effectiveId
+                  ? { ...prev, isPublicReadOnly: true }
+                  : prev
+              );
+            }
+          } catch {
+            // keep existing sharing flag if Drive permissions request fails
+          }
+        }
+        const resolvedSession: WorkspaceSession = {
+          ...targetSession,
+          spreadsheetId: effectiveId,
+          spreadsheetUrl:
+            targetSession.spreadsheetUrl ??
+            `https://docs.google.com/spreadsheets/d/${effectiveId}/edit`,
+          shareInviteUrl:
+            targetSession.shareInviteUrl ??
+            buildGroupInviteUrl(effectiveId, targetSession.workspaceName),
+          isPublicReadOnly,
+        };
+        persistSnapshotToCache(resolvedSession, nextSnapshot, false, nextSnapshot);
+      }
     }
   };
 
@@ -3187,7 +3106,9 @@ export default function App() {
         if (err instanceof GoogleWorkspaceError && err.status === 401) {
           invalidateAccessToken();
           setAccessToken(null);
+          setNeedsGoogleReconnect(true);
           setHubError(err.message);
+          setWorkspaceSyncNotice({ message: err.message, needsReconnect: true });
         }
       })
       .finally(() => {
@@ -3208,19 +3129,18 @@ export default function App() {
     const activeSession = sessionRef.current || session;
     if (!activeSession) return;
     const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
-    const authUser = getCurrentAuthUser();
     const liveToken = accessTokenRef.current || accessToken;
-    const hasBoundEmail = Boolean(authUser?.email || boundAccountRef.current?.email);
-    const hasCloudRoute =
-      activeSession.mode === 'personal'
-        ? Boolean(authUser?.emailVerified) || Boolean(liveToken) || hasBoundEmail
-        : activeSession.mode === 'create-group'
-          ? Boolean(liveToken) || hasBoundEmail
-          : false;
+    const hasBoundEmail = Boolean(getCurrentAuthUser()?.email || boundAccountRef.current?.email);
+    const canTryCloudSync =
+      (activeSession.mode === 'personal' || activeSession.mode === 'create-group') &&
+      !activeSession.isDemo &&
+      !isOfflineNow &&
+      Boolean(liveToken || hasBoundEmail);
 
-    persistSnapshotToCache(activeSession, nextSnapshot, isOfflineNow || !hasCloudRoute);
+    // Always preserve pendingSync: true locally until Drive upload actually confirms success
+    persistSnapshotToCache(activeSession, nextSnapshot, true);
 
-    if (activeSession.isDemo || isOfflineNow || !hasCloudRoute) {
+    if (!canTryCloudSync) {
       return;
     }
 
@@ -3441,6 +3361,7 @@ export default function App() {
       try {
         const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
           forceRefresh: true,
+          preferPublicFirst: true,
           skipTitleProbe: true,
           minIntervalMs,
         });
@@ -3493,6 +3414,8 @@ export default function App() {
             lastAccessBlocked: false,
           });
           applySnapshot(loaded.snapshot);
+          setJoinedDevices(loaded.snapshot.groupAccess?.joinedDevices || []);
+          setBlockedDevices(loaded.snapshot.groupAccess?.blockedDevices || []);
           if (resolvedTitle && resolvedTitle !== activeAfterFetch.workspaceName) {
             setSession((prev) =>
               prev &&
@@ -3589,12 +3512,28 @@ export default function App() {
     if (!session || session.isDemo) return;
     setIsSyncing(true);
     setHubError(null);
+    setNeedsGoogleReconnect(false);
+    setWorkspaceSyncNotice(null);
     try {
       await syncQueueRef.current.catch(() => {});
 
+      const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+
       if (session.mode === 'join-group') {
         if (!session.spreadsheetId) return;
-        const loaded = await loadPublicGroupSpreadsheet(session.spreadsheetId, accessToken);
+        if (isOfflineNow) {
+          setWorkspaceSyncNotice({
+            message:
+              'Sin conexión a internet. Se muestran los datos guardados en este dispositivo.',
+          });
+          return;
+        }
+        invalidateSpreadsheetCache(session.spreadsheetId);
+        const loaded = await loadPublicGroupSpreadsheet(
+          session.spreadsheetId,
+          accessTokenRef.current,
+          { forceRefresh: true, preferPublicFirst: true }
+        );
         const accessCheck = checkGroupMemberAccess(
           loaded.snapshot.groupAccess,
           activeUserEmail,
@@ -3624,6 +3563,10 @@ export default function App() {
           setStage('hub');
           return;
         }
+        const resolvedTitle =
+          cleanGroupTitle(loaded.title) && loaded.title !== 'Grupo Compartido - Atril'
+            ? cleanGroupTitle(loaded.title)
+            : session.workspaceName;
         const snapshotWithJoin: AtrilRepertoireSnapshot = serverJoin.entry
           ? {
               ...loaded.snapshot,
@@ -3631,18 +3574,58 @@ export default function App() {
             }
           : loaded.snapshot;
         applySnapshot(snapshotWithJoin);
-        persistSnapshotToCache(session, snapshotWithJoin, false, loaded.snapshot);
+        setJoinedDevices(snapshotWithJoin.groupAccess?.joinedDevices || []);
+        setBlockedDevices(snapshotWithJoin.groupAccess?.blockedDevices || []);
+        const nextMemberSession: WorkspaceSession = {
+          ...session,
+          workspaceName: resolvedTitle,
+        };
+        if (resolvedTitle !== session.workspaceName) {
+          setSession(nextMemberSession);
+        }
+        persistSnapshotToCache(nextMemberSession, snapshotWithJoin, false, loaded.snapshot);
         return;
       }
 
-      let token =
+      if (isOfflineNow) {
+        setWorkspaceSyncNotice({
+          message:
+            'Sin conexión a internet. Los cambios pendientes se subirán automáticamente al reconectar.',
+        });
+        return;
+      }
+
+      const token =
         accessTokenRef.current ||
         accessToken ||
         (await getAccessToken(activeUserEmail));
       if (!token) {
-        token = await handleGoogleSignIn({ allowRedirect: !isEmbeddedIframe() });
+        // If Admin has an already-synced public group without pending uploads, still allow public refresh cleanly without popups
+        if (
+          session.mode === 'create-group' &&
+          session.spreadsheetId &&
+          !isLocalPendingGroupId(session.spreadsheetId) &&
+          session.isPublicReadOnly &&
+          !loadGroupCache(session.spreadsheetId)?.pendingSync
+        ) {
+          invalidateSpreadsheetCache(session.spreadsheetId);
+          const loaded = await loadPublicGroupSpreadsheet(session.spreadsheetId, null, {
+            forceRefresh: true,
+            preferPublicFirst: true,
+          });
+          applySnapshot(loaded.snapshot);
+          persistSnapshotToCache(session, loaded.snapshot, false, loaded.snapshot);
+          return;
+        }
+
+        setNeedsGoogleReconnect(true);
+        setWorkspaceSyncNotice({
+          message:
+            'Tu sesión de Google Drive expiró. Pulsa "Reconectar Drive" para sincronizar tus cambios con la nube.',
+          needsReconnect: true,
+        });
+        return;
       }
-      if (deviceConflictRef.current || !token) return;
 
       const liveAuthUser = getCurrentAuthUser();
       const { migratedMap } = await migratePendingLocalWorkspacesToDrive(
@@ -3689,13 +3672,22 @@ export default function App() {
           if (needsCloudPush) {
             await saveSpreadsheetSnapshot(token, activeId, merged);
           }
+          let isPublic = Boolean(latestGroupCache?.isPublicReadOnly);
+          if (!isPublic && !merged.groupAccess?.restrictedToMembers) {
+            try {
+              await enableGroupLinkSharing(token, activeId);
+              isPublic = true;
+            } catch {
+              // ignore if permissions unchanged
+            }
+          }
           saveGroupCache(activeId, {
             title: latestGroupCache?.title || session.workspaceName,
             spreadsheetId: activeId,
             spreadsheetUrl:
               latestGroupCache?.spreadsheetUrl ??
               `https://docs.google.com/spreadsheets/d/${activeId}/edit`,
-            isPublicReadOnly: Boolean(latestGroupCache?.isPublicReadOnly),
+            isPublicReadOnly: isPublic,
             snapshot: merged,
             syncedSnapshot: merged,
             updatedAt: new Date().toISOString(),
@@ -3725,10 +3717,15 @@ export default function App() {
       if (err instanceof GoogleWorkspaceError && err.status === 401) {
         invalidateAccessToken();
         setAccessToken(null);
+        setNeedsGoogleReconnect(true);
       }
-      setHubError(
-        err instanceof Error ? err.message : 'No se pudo sincronizar con Google Sheets.'
-      );
+      const message =
+        err instanceof Error ? err.message : 'No se pudo sincronizar con Google Sheets.';
+      setHubError(message);
+      setWorkspaceSyncNotice({
+        message,
+        needsReconnect: err instanceof GoogleWorkspaceError && err.status === 401,
+      });
     } finally {
       setIsSyncing(false);
     }
@@ -3736,17 +3733,27 @@ export default function App() {
 
   const handleHubSync = async () => {
     setHubError(null);
+    setNeedsGoogleReconnect(false);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setHubError(
+        'Sin conexión a internet. Tus cambios locales se subirán automáticamente al reconectar.'
+      );
+      return;
+    }
     setIsLoadingWorkspace(true);
     try {
       await syncQueueRef.current.catch(() => {});
-      let token =
+      const token =
         accessTokenRef.current ||
         accessToken ||
         (await getAccessToken(activeUserEmail));
       if (!token) {
-        token = await handleGoogleSignIn({ allowRedirect: !isEmbeddedIframe() });
+        setNeedsGoogleReconnect(true);
+        setHubError(
+          'Tu sesión de Google Drive expiró. Pulsa "Reconectar Drive" para sincronizar tus grupos y cambios.'
+        );
+        return;
       }
-      if (deviceConflictRef.current || !token) return;
       const liveAuthUser = getCurrentAuthUser();
       await migratePendingLocalWorkspacesToDrive(
         token,
@@ -3758,6 +3765,7 @@ export default function App() {
       if (err instanceof GoogleWorkspaceError && err.status === 401) {
         invalidateAccessToken();
         setAccessToken(null);
+        setNeedsGoogleReconnect(true);
       }
       setHubError(
         err instanceof Error ? err.message : 'No se pudo sincronizar con Google Drive.'
@@ -4066,22 +4074,14 @@ export default function App() {
 
         let cloudAccess: GroupAccessConfig | undefined;
         let cloudSnap: AtrilRepertoireSnapshot | undefined;
-        let firestoreJoins: GroupDeviceEntry[] = [];
-
-        if (!isLocalPendingGroupId(targetId) && isOnline) {
-          const [loadedCloud, fsJoins] = await Promise.all([
-            tok
-              ? loadSpreadsheetSnapshot(tok, targetId, { forceRefresh }).catch(() => null)
-              : Promise.resolve(null),
-            authUid
-              ? listGroupJoinsFromFirestore(targetId, authUid).catch(() => [])
-              : Promise.resolve([]),
-          ]);
+        if (!isLocalPendingGroupId(targetId) && isOnline && tok) {
+          const loadedCloud = await loadSpreadsheetSnapshot(tok, targetId, {
+            forceRefresh,
+          }).catch(() => null);
           if (loadedCloud) {
             cloudSnap = loadedCloud.snapshot;
             cloudAccess = loadedCloud.snapshot.groupAccess;
           }
-          firestoreJoins = fsJoins;
         }
 
         const mergedBlocked =
@@ -4099,7 +4099,6 @@ export default function App() {
             cloudAccess?.joinedDevices,
             cached?.snapshot.groupAccess?.joinedDevices,
             currentAccess.joinedDevices,
-            firestoreJoins,
           ],
           mergedBlocked,
           mergedBlockedEmails
@@ -4181,17 +4180,21 @@ export default function App() {
         ...(authUid ? { ownerUid: groupAccess.ownerUid || authUid } : {}),
         restrictedToMembers: false,
       };
-      if (accessToken && !session.isDemo) {
-        await enableGroupLinkSharing(accessToken, session.spreadsheetId);
+      const tok =
+        accessTokenRef.current ||
+        accessToken ||
+        (await getAccessToken(activeUserEmail));
+      if (tok && !session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
+        await enableGroupLinkSharing(tok, session.spreadsheetId);
         await syncSnapshotToDrive({
           songs,
           repertorios,
           ritmosOrder,
           groupAccess: nextAccess,
         });
+        setSession((prev) => (prev ? { ...prev, isPublicReadOnly: true } : prev));
       }
       setGroupAccess(nextAccess);
-      setSession((prev) => (prev ? { ...prev, isPublicReadOnly: true } : prev));
     } finally {
       setIsEnablingShare(false);
     }
@@ -4232,9 +4235,6 @@ export default function App() {
             blockedEmails: Array.from(emailSet),
           };
           setGroupAccess(nextAccess);
-          if (!session.isDemo) {
-            void removeGroupJoinInFirestore(session.spreadsheetId!, device.deviceId);
-          }
           const nextSnap: AtrilRepertoireSnapshot = {
             songs,
             repertorios,
@@ -4490,6 +4490,10 @@ export default function App() {
           onConnectGoogle={() => {
             void handleHubSync();
           }}
+          needsGoogleReconnect={needsGoogleReconnect}
+          onReconnectGoogle={() => {
+            void handleGoogleSignIn({ allowRedirect: true });
+          }}
         />
       )}
 
@@ -4520,6 +4524,7 @@ export default function App() {
               flushCoalescedCloudSync();
             }
             activeWorkspaceKeyRef.current = '';
+            setWorkspaceSyncNotice(null);
             cleanSharedGroupUrlInSameTab();
             setStage('hub');
           }}
@@ -4547,6 +4552,11 @@ export default function App() {
           onSaveSongsOrder={handleSaveSongsOrder}
           onSaveRitmosOrder={handleSaveRitmosOrder}
           onDeleteContextSinger={handleDeleteContextSinger}
+          syncNotice={workspaceSyncNotice}
+          onDismissSyncNotice={() => setWorkspaceSyncNotice(null)}
+          onReconnectGoogle={() => {
+            void handleGoogleSignIn({ allowRedirect: true });
+          }}
         />
       )}
 
@@ -4564,7 +4574,13 @@ export default function App() {
         blockedDevices={blockedDevices}
         onRefreshAccessLists={handleRefreshAccessLists}
         onEnablePublicSharing={handleEnablePublicSharing}
-        onSyncNow={handleReloadFromCloud}
+        onSyncNow={async () => {
+          if (!accessTokenRef.current && !accessToken) {
+            await handleGoogleSignIn({ allowRedirect: true });
+          } else {
+            await handleReloadFromCloud();
+          }
+        }}
         onBlockDevice={handleBlockGroupDevice}
         onUnblockDevice={handleUnblockGroupDevice}
         onClose={() => setShareModalOpen(false)}

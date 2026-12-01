@@ -1024,6 +1024,7 @@ export async function loadPublicGroupSpreadsheet(
     forceRefresh?: boolean;
     skipTitleProbe?: boolean;
     minIntervalMs?: number;
+    preferPublicFirst?: boolean;
   }
 ): Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }> {
   const cleanId = spreadsheetId.trim();
@@ -1048,7 +1049,7 @@ export async function loadPublicGroupSpreadsheet(
     title: string;
     snapshot: AtrilRepertoireSnapshot;
   }> => {
-    if (accessToken) {
+    if (accessToken && !options?.preferPublicFirst) {
       try {
         const result = await loadSpreadsheetSnapshot(accessToken, cleanId, {
           forceRefresh: options?.forceRefresh,
@@ -1083,24 +1084,25 @@ export async function loadPublicGroupSpreadsheet(
     let legacyListasCsv: string | null = null;
     let legacyCancionesCsv: string | null = null;
     let fallbackCsv: string | null = null;
+    const cacheBust = Boolean(options?.forceRefresh);
 
     try {
       [cancioneroCsv, repertoriosCsv, tonosCsv, configCsv] = await Promise.all([
-        fetchPublicSheetTabCsv(cleanId, 'CANCIONERO'),
-        fetchPublicSheetTabCsv(cleanId, 'REPERTORIOS'),
-        fetchPublicSheetTabCsv(cleanId, 'TONOS CANTANTES'),
-        fetchPublicSheetTabCsv(cleanId, 'CONFIG'),
+        fetchPublicSheetTabCsv(cleanId, 'CANCIONERO', cacheBust),
+        fetchPublicSheetTabCsv(cleanId, 'REPERTORIOS', cacheBust),
+        fetchPublicSheetTabCsv(cleanId, 'TONOS CANTANTES', cacheBust),
+        fetchPublicSheetTabCsv(cleanId, 'CONFIG', cacheBust),
       ]);
 
       if (!cancioneroCsv) {
         [legacyListasCsv, legacyCancionesCsv] = await Promise.all([
-          fetchPublicSheetTabCsv(cleanId, 'Listas'),
-          fetchPublicSheetTabCsv(cleanId, 'Canciones'),
+          fetchPublicSheetTabCsv(cleanId, 'Listas', cacheBust),
+          fetchPublicSheetTabCsv(cleanId, 'Canciones', cacheBust),
         ]);
       }
 
       if (!cancioneroCsv && !legacyCancionesCsv) {
-        fallbackCsv = await fetchPublicSheetTabCsv(cleanId);
+        fallbackCsv = await fetchPublicSheetTabCsv(cleanId, undefined, cacheBust);
       }
     } catch (err) {
       if (err instanceof Error && err.message === 'RATE_LIMIT_429') {
@@ -1128,7 +1130,7 @@ export async function loadPublicGroupSpreadsheet(
         try {
           const htmlRes = await fetch(
             `https://docs.google.com/spreadsheets/d/${encodeURIComponent(cleanId)}/htmlview`,
-            { redirect: 'follow' }
+            { redirect: 'follow', cache: 'no-store' }
           );
           if (htmlRes.ok) {
             const html = await htmlRes.text();
@@ -1162,6 +1164,23 @@ export async function loadPublicGroupSpreadsheet(
       });
 
       return result;
+    }
+
+    if (accessToken && options?.preferPublicFirst) {
+      try {
+        const result = await loadSpreadsheetSnapshot(accessToken, cleanId, {
+          forceRefresh: options?.forceRefresh,
+        });
+        publicGroupMemoryCache.set(cleanId, {
+          ...result,
+          fetchedAt: Date.now(),
+        });
+        return result;
+      } catch (err) {
+        if (err instanceof GoogleWorkspaceError && err.status === 429) {
+          throw err;
+        }
+      }
     }
 
     throw new Error(

@@ -4,6 +4,7 @@ import {
   buildGroupInviteUrl,
   buildPublicSheetCsvUrl,
   extractSpreadsheetTitleFromHtml,
+  fetchPublicSheetTabCsv,
   isInvalidSheetCsvResponse,
 } from './googleSheetsPublic';
 import { extractShareGroupPayload } from '../utils/activation';
@@ -56,4 +57,30 @@ test('buildGroupInviteUrl generates obfuscated ?g= link without plaintext ID or 
     groupName: 'BANDA NORTE',
   });
 });
+
+test('fetchPublicSheetTabCsv appends _ts cache-buster only when cacheBust is true', async () => {
+  const originalFetch = globalThis.fetch;
+  const requestedUrls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    requestedUrls.push(String(input));
+    return new Response('"ID","TITULO"\n"1","ACTUALIZADA"', {
+      status: 200,
+      headers: { 'Content-Type': 'text/csv' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const csvNormal = await fetchPublicSheetTabCsv('sheet-xyz', 'CANCIONERO', false);
+    const csvBust = await fetchPublicSheetTabCsv('sheet-xyz', 'CANCIONERO', true);
+    assert.ok(csvNormal?.includes('ACTUALIZADA'));
+    assert.ok(csvBust?.includes('ACTUALIZADA'));
+    assert.equal(requestedUrls.length, 2);
+    assert.equal(requestedUrls[0].includes('_ts='), false);
+    assert.match(requestedUrls[1], /&_ts=\d+$/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 

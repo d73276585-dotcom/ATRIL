@@ -41,6 +41,8 @@ interface ModeHubScreenProps {
   onRemoveJoinedGroup: (spreadsheetId: string) => void;
   onOpenLicenseInfo: () => void;
   onConnectGoogle: () => void;
+  needsGoogleReconnect?: boolean;
+  onReconnectGoogle?: () => void;
 }
 
 export function ModeHubScreen({
@@ -65,6 +67,8 @@ export function ModeHubScreen({
   onRemoveJoinedGroup,
   onOpenLicenseInfo,
   onConnectGoogle,
+  needsGoogleReconnect = false,
+  onReconnectGoogle,
 }: ModeHubScreenProps) {
   const shortUserName = formatShortPersonName(userName) || userEmail || '';
   const [activeModal, setActiveModal] = useState<'none' | 'create' | 'join'>('none');
@@ -172,9 +176,19 @@ export function ModeHubScreen({
             {errorMsg && (
               <div
                 role="alert"
-                className="mt-6 mx-auto max-w-2xl rounded-2xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/50 px-4 py-3 text-xs sm:text-sm font-medium text-rose-700 dark:text-rose-200"
+                className="mt-6 mx-auto max-w-2xl rounded-2xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/50 px-4 py-3 text-xs sm:text-sm font-medium text-rose-700 dark:text-rose-200 flex items-center justify-between gap-3 flex-wrap"
               >
-                {errorMsg}
+                <span className="min-w-0 flex-1">{errorMsg}</span>
+                {needsGoogleReconnect && onReconnectGoogle && (
+                  <button
+                    type="button"
+                    disabled={isLoadingAction}
+                    onClick={onReconnectGoogle}
+                    className="rounded-xl bg-blue-600 hover:bg-blue-500 px-3.5 py-1.5 text-xs font-bold text-white transition-colors shadow shrink-0 disabled:opacity-60"
+                  >
+                    Reconectar Drive
+                  </button>
+                )}
               </div>
             )}
 

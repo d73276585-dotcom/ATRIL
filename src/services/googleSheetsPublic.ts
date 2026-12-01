@@ -35,10 +35,12 @@ export function extractSpreadsheetTitleFromHtml(html: string): string | null {
 
 export async function fetchPublicSheetTabCsv(
   spreadsheetId: string,
-  tabName?: string
+  tabName?: string,
+  cacheBust = false
 ): Promise<string | null> {
   try {
-    const url = buildPublicSheetCsvUrl(spreadsheetId, tabName);
+    const baseUrl = buildPublicSheetCsvUrl(spreadsheetId, tabName);
+    const url = cacheBust ? `${baseUrl}&_ts=${Date.now()}` : baseUrl;
     const res = await fetch(url, { redirect: 'follow', cache: 'no-store' });
     if (res.status === 429) {
       throw new Error('RATE_LIMIT_429');

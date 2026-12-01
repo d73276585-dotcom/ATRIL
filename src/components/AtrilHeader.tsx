@@ -217,7 +217,11 @@ export function AtrilHeader({
             type="button"
             onClick={onReload}
             aria-label="Sincronizar con Google Sheets"
-            title="Sincronizar app y hoja de cálculo"
+            title={
+              session.mode === 'join-group'
+                ? 'Descargar últimos cambios del grupo'
+                : 'Sincronizar app y hoja de cálculo'
+            }
             className="bg-sky-50 dark:bg-sky-600/20 hover:bg-sky-100 dark:hover:bg-sky-600/40 border border-sky-200 dark:border-sky-500/40 text-sky-700 dark:text-sky-300 w-[34px] h-[34px] sm:w-[36px] sm:h-[36px] rounded-xl text-xs transition shadow-sm font-bold flex items-center justify-center shrink-0 touch-manipulation"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
