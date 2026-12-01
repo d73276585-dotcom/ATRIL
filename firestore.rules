@@ -42,6 +42,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidDriveGroupId(id) {
+      return id is string && id.size() >= 20 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function userExists(userId) {
       return exists(/databases/$(database)/documents/users/$(userId));
     }
@@ -266,6 +270,22 @@ service cloud.firestore {
         && data.joinedAt is timestamp
         && data.lastSeenAt is timestamp
         && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidGroupPresenceDevice(data, groupId, deviceId) {
+      return data.keys().hasAll([
+          'groupId', 'deviceId', 'name', 'status', 'joinedAt', 'lastSeenAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'groupId', 'deviceId', 'name', 'status', 'joinedAt', 'lastSeenAt', 'updatedAt'
+        ])
+        && isValidDriveGroupId(data.groupId) && data.groupId == groupId
+        && isValidShortId(data.deviceId) && data.deviceId == deviceId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.status in ['ACTIVE', 'BLOCKED']
+        && data.joinedAt is timestamp
+        && data.lastSeenAt is timestamp
         && data.updatedAt == request.time;
     }
 
@@ -595,6 +615,36 @@ service cloud.firestore {
       allow delete: if isValidId(joinId)
         && isVerifiedUser()
         && (existing().groupOwnerUid == request.auth.uid || existing().memberUid == request.auth.uid);
+    }
+
+    // =========================================================================
+    // 4. Drive-Backed Group Device Presence (Zero-PII, groupId-scoped)
+    // =========================================================================
+    match /group_presence/{groupId}/devices/{deviceId} {
+      allow get: if isValidDriveGroupId(groupId) && isValidShortId(deviceId);
+      allow list: if resource.data.groupId is string && resource.data.groupId == groupId;
+      allow create: if isValidDriveGroupId(groupId)
+        && isValidShortId(deviceId)
+        && isValidGroupPresenceDevice(incoming(), groupId, deviceId)
+        && incoming().status == 'ACTIVE'
+        && incoming().joinedAt == request.time
+        && incoming().lastSeenAt == request.time;
+      allow update: if isValidDriveGroupId(groupId)
+        && isValidShortId(deviceId)
+        && isValidGroupPresenceDevice(incoming(), groupId, deviceId)
+        && incoming().groupId == existing().groupId
+        && incoming().deviceId == existing().deviceId
+        && incoming().joinedAt == existing().joinedAt
+        && incoming().lastSeenAt == request.time
+        && (
+          (existing().status == 'ACTIVE'
+            && incoming().status == 'ACTIVE'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'lastSeenAt', 'updatedAt']))
+          || ('status' in incoming().diff(existing()).affectedKeys()
+            && existing().status != incoming().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'name', 'lastSeenAt', 'updatedAt']))
+        );
+      allow delete: if false;
     }
   }
 }

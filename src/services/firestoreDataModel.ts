@@ -263,10 +263,47 @@ export function validatePayloadAgainstBlueprint(
     | 'RepertoireDoc'
     | 'GroupWorkspace'
     | 'GroupDeviceDoc'
-    | 'GroupJoinPresenceDoc',
+    | 'GroupJoinPresenceDoc'
+    | 'GroupPresenceDeviceDoc',
   payload: Record<string, unknown>,
   authContext: { uid: string; emailVerified: boolean; targetId?: string; isBlocked?: boolean }
 ): { allowed: boolean; reason?: string } {
+  if (entity === 'GroupPresenceDeviceDoc') {
+    const allowed = [
+      'groupId',
+      'deviceId',
+      'name',
+      'status',
+      'joinedAt',
+      'lastSeenAt',
+      'updatedAt',
+    ];
+    const keys = Object.keys(payload);
+    if (!allowed.every((k) => keys.includes(k)) || keys.some((k) => !allowed.includes(k))) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: invalid GroupPresenceDeviceDoc keys' };
+    }
+    if (
+      typeof payload.groupId !== 'string' ||
+      payload.groupId.length < 20 ||
+      payload.groupId.length > BLUEPRINT_LIMITS.ID_MAX_LEN ||
+      !BLUEPRINT_LIMITS.ID_PATTERN.test(payload.groupId) ||
+      typeof payload.deviceId !== 'string' ||
+      payload.deviceId.length < 1 ||
+      payload.deviceId.length > BLUEPRINT_LIMITS.SHORT_ID_MAX_LEN ||
+      !BLUEPRINT_LIMITS.ID_PATTERN.test(payload.deviceId) ||
+      typeof payload.name !== 'string' ||
+      payload.name.length < 1 ||
+      payload.name.length > BLUEPRINT_LIMITS.DISPLAY_NAME_MAX_LEN ||
+      (payload.status !== 'ACTIVE' && payload.status !== 'BLOCKED')
+    ) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: invalid GroupPresenceDeviceDoc values' };
+    }
+    if (authContext.isBlocked && payload.status === 'ACTIVE') {
+      return { allowed: false, reason: 'PERMISSION_DENIED: blocked device cannot silently stay active' };
+    }
+    return { allowed: true };
+  }
+
   if (!authContext.uid || !authContext.emailVerified) {
     return { allowed: false, reason: 'PERMISSION_DENIED: unverified or missing auth' };
   }

@@ -10,12 +10,18 @@ import {
   waitForAuthReady,
   type User,
 } from './services/firebaseAuth';
+import { buildGroupInviteUrl } from './services/googleSheetsPublic';
 import {
-  buildGroupInviteUrl,
-  listGroupJoinsViaAppsScript,
-  registerGroupJoinViaAppsScript,
-  syncGroupDeviceStatusViaAppsScript,
-} from './services/googleSheetsPublic';
+  listGroupJoinsFromSharedStore,
+  registerGroupJoinInSharedStore,
+  syncGroupDeviceStatusInSharedStore,
+} from './services/groupPresence';
+import {
+  handoffGroupNavigationToExistingTab,
+  isGroupNavStorageKey,
+  startGroupNavListener,
+  unregisterActiveTab,
+} from './utils/groupNavChannel';
 import {
   enableGroupLinkSharing,
   findOrCreateGroupSpreadsheet,
@@ -124,7 +130,13 @@ import { ImportFromPersonalModal } from './components/ImportFromPersonalModal';
 import { LicenseInfoModal } from './components/LicenseInfoModal';
 import { ConfirmActionDialog } from './components/ConfirmActionDialog';
 
-type AppStage = 'loading' | 'activation' | 'google-connect' | 'hub' | 'workspace';
+type AppStage =
+  | 'loading'
+  | 'activation'
+  | 'google-connect'
+  | 'hub'
+  | 'workspace'
+  | 'handed-off';
 
 const DEFAULT_GROUP_ACCESS: GroupAccessConfig = {
   restrictedToMembers: false,
@@ -164,6 +176,7 @@ export default function App() {
   const [isAuthBusy, setIsAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const pendingSharedGroupRef = useRef<string | null>(null);
+  const [handedOffTargetUrl, setHandedOffTargetUrl] = useState<string | null>(null);
   const deviceConflictRef = useRef(false);
 
   // Hub & Workspace state (cached offline-first)
@@ -447,10 +460,16 @@ export default function App() {
       }
     });
 
+    const stopNavListener = startGroupNavListener(({ targetUrl }) => {
+      if (stageRef.current === 'handed-off') return;
+      routeUrlInSameTab(targetUrl);
+    });
+
     document.addEventListener('click', handleSameTabGroupLinkClick);
     window.addEventListener('popstate', handlePopOrHashState);
     window.addEventListener('hashchange', handlePopOrHashState);
     return () => {
+      stopNavListener();
       document.removeEventListener('click', handleSameTabGroupLinkClick);
       window.removeEventListener('popstate', handlePopOrHashState);
       window.removeEventListener('hashchange', handlePopOrHashState);
@@ -741,6 +760,7 @@ export default function App() {
     };
 
     const handleStorage = (e: StorageEvent) => {
+      if (isGroupNavStorageKey(e.key)) return;
       syncCrossTabState(e.key, e.newValue);
     };
     const handleFocus = () => {
@@ -904,28 +924,30 @@ export default function App() {
             lastSeenAt: entry.lastSeenAt,
           });
         } else {
-          const gasRes = await registerGroupJoinViaAppsScript({
+          const sharedRes = await registerGroupJoinInSharedStore({
             spreadsheetId: sheetId,
             deviceId: cleanDevId,
             name: cleanName,
-            email: cleanEmail,
             joinedAt: entry.joinedAt,
             lastSeenAt: entry.lastSeenAt,
           });
-          if (!gasRes.allowed) {
+          if (!sharedRes.allowed) {
             return {
               allowed: false,
               reason:
-                gasRes.reason ??
+                sharedRes.reason ??
                 'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.',
             };
           }
-          if (gasRes.ok) {
+          if (sharedRes.ok) {
             removePendingGroupJoin(sheetId, cleanDevId);
-            if (gasRes.entry) {
-              entry = gasRes.entry;
+            if (sharedRes.entry) {
+              entry = {
+                ...sharedRes.entry,
+                ...(cleanEmail ? { email: cleanEmail } : {}),
+              };
             }
-          } else if (gasRes.transientFailure) {
+          } else if (sharedRes.transientFailure) {
             enqueuePendingGroupJoin({
               spreadsheetId: sheetId,
               deviceId: cleanDevId,
@@ -974,7 +996,7 @@ export default function App() {
         removePendingGroupJoin(item.spreadsheetId, item.deviceId);
         continue;
       }
-      const res = await registerGroupJoinViaAppsScript(item);
+      const res = await registerGroupJoinInSharedStore(item);
       if (!res.allowed) {
         removePendingGroupJoin(item.spreadsheetId, item.deviceId);
         const existingCache = loadGroupCache(item.spreadsheetId);
@@ -1360,7 +1382,30 @@ export default function App() {
         params.get('sheetId') ||
         params.get('d') ||
         params.get('token');
-      if (sharedGroupParam) {
+      if (sharedGroupParam && !isAutostartPreview) {
+        const rawIncomingUrl = window.location.href;
+        const payloadPreview = extractShareGroupPayload(sharedGroupParam);
+        const handoff = await handoffGroupNavigationToExistingTab({
+          targetUrl: rawIncomingUrl,
+          sharedParam: sharedGroupParam,
+          spreadsheetId: payloadPreview?.spreadsheetId ?? null,
+        });
+        if (!mounted) return;
+        if (handoff.handedOff) {
+          pendingSharedGroupRef.current = null;
+          unregisterActiveTab();
+          setHandedOffTargetUrl(rawIncomingUrl);
+          cleanSharedGroupUrlInSameTab();
+          setStage('handed-off');
+          try {
+            window.close();
+          } catch {
+            // Browser may block window.close() if tab was manually opened
+          }
+          return;
+        }
+        pendingSharedGroupRef.current = sharedGroupParam;
+      } else if (sharedGroupParam) {
         pendingSharedGroupRef.current = sharedGroupParam;
       }
 
@@ -4454,14 +4499,15 @@ export default function App() {
 
           let cloudAccess: GroupAccessConfig | undefined;
           let cloudSnap: AtrilRepertoireSnapshot | undefined;
-          let gasJoined: GroupDeviceEntry[] | undefined;
+          let sharedJoined: GroupDeviceEntry[] | undefined;
+          let sharedBlocked: GroupDeviceEntry[] | undefined;
 
           if (!isLocalPendingGroupId(targetId) && isOnline) {
             const canHitSheets = Boolean(tok) && !getSheetsRateLimitState().isCoolingDown;
-            const [gasRes, sheetAccessRes] = await Promise.all([
-              listGroupJoinsViaAppsScript(targetId, {
+            const [sharedRes, sheetAccessRes] = await Promise.all([
+              listGroupJoinsFromSharedStore(targetId, {
                 forceRefresh,
-                minIntervalMs: forceRefresh ? 0 : 7_500,
+                minIntervalMs: forceRefresh ? 0 : 3_000,
               }).catch(() => null),
               canHitSheets && tok
                 ? forceRefresh
@@ -4473,26 +4519,44 @@ export default function App() {
                       .catch(() => undefined)
                   : loadGroupAccessFromSheet(tok, targetId, {
                       forceRefresh: true,
-                      minIntervalMs: 7_500,
+                      minIntervalMs: 12_000,
                     })
                       .then((res) => res.groupAccess)
                       .catch(() => undefined)
                 : Promise.resolve(undefined),
             ]);
 
-            if (gasRes) {
-              gasJoined = gasRes.joinedDevices;
+            if (sharedRes) {
+              sharedJoined = sharedRes.joinedDevices;
+              sharedBlocked = sharedRes.blockedDevices;
             }
             if (sheetAccessRes) {
               cloudAccess = sheetAccessRes;
             }
           }
 
-          const mergedBlocked =
+          const baseBlocked =
             cloudAccess?.blockedDevices ??
             cached?.snapshot.groupAccess?.blockedDevices ??
             currentAccess.blockedDevices ??
             [];
+          const activeInSharedSet = new Set(
+            (sharedJoined ?? []).map((d) => d.deviceId.trim().toUpperCase())
+          );
+          const mergedBlockedMap = new Map<string, GroupDeviceEntry>();
+          for (const b of baseBlocked) {
+            const id = b.deviceId.trim().toUpperCase();
+            if (id && !activeInSharedSet.has(id)) {
+              mergedBlockedMap.set(id, { ...b, deviceId: id });
+            }
+          }
+          for (const b of sharedBlocked ?? []) {
+            const id = b.deviceId.trim().toUpperCase();
+            if (id) {
+              mergedBlockedMap.set(id, { ...b, deviceId: id });
+            }
+          }
+          const mergedBlocked = Array.from(mergedBlockedMap.values());
           const mergedBlockedEmails =
             cloudAccess?.blockedEmails ??
             cached?.snapshot.groupAccess?.blockedEmails ??
@@ -4513,7 +4577,7 @@ export default function App() {
           const mergedJoined = excludeOwnerEntriesFromJoinedDevices(
             mergeJoinedDeviceLists(
               [
-                gasJoined,
+                sharedJoined,
                 cloudAccess?.joinedDevices,
                 cached?.snapshot.groupAccess?.joinedDevices,
                 currentAccess.joinedDevices,
@@ -4686,21 +4750,20 @@ export default function App() {
             ritmosOrder,
             groupAccess: nextAccess,
           };
-          const gasStatusPromise =
+          const sharedStatusPromise =
             !session.isDemo &&
             session.spreadsheetId &&
             !isLocalPendingGroupId(session.spreadsheetId)
-              ? syncGroupDeviceStatusViaAppsScript({
+              ? syncGroupDeviceStatusInSharedStore({
                   spreadsheetId: session.spreadsheetId,
                   deviceId: device.deviceId,
                   name: device.name,
-                  email: device.email,
                   status: 'BLOCKED',
                 })
               : Promise.resolve();
           await Promise.allSettled([
             syncSnapshotToCloud(session, nextSnap),
-            gasStatusPromise,
+            sharedStatusPromise,
           ]);
           setConfirmDialog((d) => ({ ...d, isOpen: false }));
         } finally {
@@ -4721,27 +4784,40 @@ export default function App() {
     );
     setBlockedDevices(nextBlocked);
 
+    const nextJoined = joinedDevices.some(
+      (d) => d.deviceId.toUpperCase() === device.deviceId.toUpperCase()
+    )
+      ? joinedDevices
+      : [
+          {
+            ...device,
+            lastSeenAt: new Date().toISOString(),
+          },
+          ...joinedDevices,
+        ];
+    setJoinedDevices(nextJoined);
+
     const nextAccess: GroupAccessConfig = {
       ...groupAccess,
+      joinedDevices: nextJoined,
       blockedDevices: nextBlocked,
       blockedEmails: nextBlockedEmails,
     };
     setGroupAccess(nextAccess);
+    if (!session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
+      await syncGroupDeviceStatusInSharedStore({
+        spreadsheetId: session.spreadsheetId,
+        deviceId: device.deviceId,
+        name: device.name,
+        status: 'ACTIVE',
+      }).catch(() => false);
+    }
     queueBackgroundSync({
       songs,
       repertorios,
       ritmosOrder,
       groupAccess: nextAccess,
     });
-    if (!session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
-      void syncGroupDeviceStatusViaAppsScript({
-        spreadsheetId: session.spreadsheetId,
-        deviceId: device.deviceId,
-        name: device.name,
-        email: device.email,
-        status: 'ACTIVE',
-      });
-    }
   };
 
   const handleDeleteCurrentGroup = () => {
@@ -4881,6 +4957,51 @@ export default function App() {
     return (
       <div className="min-h-screen bg-slate-100 dark:bg-slate-950 flex items-center justify-center text-sm text-slate-600 dark:text-slate-400">
         Cargando ATRIL...
+      </div>
+    );
+  }
+
+  if (stage === 'handed-off') {
+    return (
+      <div className="min-h-screen bg-slate-100 dark:bg-slate-950 flex items-center justify-center p-6">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl text-center space-y-4">
+          <h1 className="text-base font-bold text-slate-900 dark:text-slate-100">
+            Grupo abierto en tu pestaña de ATRIL
+          </h1>
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            Para evitar pestañas duplicadas, el enlace se cargó automáticamente en la ventana de ATRIL que ya tenías abierta.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                try {
+                  window.close();
+                } catch {
+                  // ignore
+                }
+                setStage('hub');
+              }}
+              className="rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-2 text-xs font-bold hover:opacity-90"
+            >
+              Ir al inicio
+            </button>
+            {handedOffTargetUrl && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = handedOffTargetUrl;
+                  setHandedOffTargetUrl(null);
+                  setStage('hub');
+                  void handleJoinGroup(target);
+                }}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Abrir aquí de todas formas
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     );
   }

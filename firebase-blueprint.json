@@ -510,6 +510,52 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "GroupPresenceDeviceDoc": {
+      "title": "GroupPresenceDeviceDoc",
+      "description": "Zero-PII member device join presence and authorization status for Drive-backed groups.",
+      "type": "object",
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "BLOCKED"]
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "groupId",
+        "deviceId",
+        "name",
+        "status",
+        "joinedAt",
+        "lastSeenAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -560,6 +606,10 @@
     "/group_joins/{joinId}": {
       "schema": { "$ref": "#/entities/GroupJoinPresenceDoc" },
       "description": "Zero-PII member join presence entries for Drive-backed groups."
+    },
+    "/group_presence/{groupId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/GroupPresenceDeviceDoc" },
+      "description": "Zero-PII device join presence and block status scoped by Drive spreadsheet groupId."
     }
   }
 }

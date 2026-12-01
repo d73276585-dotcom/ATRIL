@@ -309,3 +309,55 @@ test('Production firestore.rules and blueprint validate GroupJoinPresenceDoc sec
   );
   assert.equal(shadowField.allowed, false);
 });
+
+test('Production firestore.rules and blueprint validate GroupPresenceDeviceDoc without PII', () => {
+  const rulesText = fs.readFileSync('firestore.rules', 'utf8');
+  assert.match(rulesText, /match \/group_presence\/\{groupId\}\/devices\/\{deviceId\}/);
+  assert.match(rulesText, /isValidGroupPresenceDevice/);
+
+  const validPresence = validatePayloadAgainstBlueprint(
+    'GroupPresenceDeviceDoc',
+    {
+      groupId: '1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE',
+      deviceId: 'DEV-123',
+      name: 'Mateo',
+      status: 'ACTIVE',
+      joinedAt: 't',
+      lastSeenAt: 't',
+      updatedAt: 't',
+    },
+    { uid: '', emailVerified: false }
+  );
+  assert.equal(validPresence.allowed, true);
+
+  const shortGroupIdRejected = validatePayloadAgainstBlueprint(
+    'GroupPresenceDeviceDoc',
+    {
+      groupId: 'short-id',
+      deviceId: 'DEV-123',
+      name: 'Mateo',
+      status: 'ACTIVE',
+      joinedAt: 't',
+      lastSeenAt: 't',
+      updatedAt: 't',
+    },
+    { uid: '', emailVerified: false }
+  );
+  assert.equal(shortGroupIdRejected.allowed, false);
+
+  const piiFieldRejected = validatePayloadAgainstBlueprint(
+    'GroupPresenceDeviceDoc',
+    {
+      groupId: '1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE',
+      deviceId: 'DEV-123',
+      name: 'Mateo',
+      email: 'mateo@example.com',
+      status: 'ACTIVE',
+      joinedAt: 't',
+      lastSeenAt: 't',
+      updatedAt: 't',
+    },
+    { uid: '', emailVerified: false }
+  );
+  assert.equal(piiFieldRejected.allowed, false);
+});

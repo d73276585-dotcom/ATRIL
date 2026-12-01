@@ -17,6 +17,10 @@
 6. **Verified Identity Gate & Secure Queries**:
    - Every authenticated read/write requires `request.auth != null && request.auth.token.email_verified == true`.
    - Every `allow list` validates `resource.data` directly without `get()`/`exists()` calls (preventing query scraping and O(n) cost explosions).
+7. **Zero-PII Drive Group Presence (`/group_presence/{groupId}/devices/{deviceId}`)**:
+   - Stores only `groupId`, `deviceId`, `name`, `status` (`'ACTIVE' | 'BLOCKED'`), `joinedAt`, `lastSeenAt`, `updatedAt` (no email or PII).
+   - Scoped to valid Google Drive `groupId` (20..128 chars matching `^[a-zA-Z0-9_\-]+$`) and `deviceId` (1..64 chars).
+   - `joinedAt` is immutable after creation (`joinedAt == request.time` on `create`), `lastSeenAt` and `updatedAt` must equal `request.time`, deletes are denied (`allow delete: if false`), and `allow list` validates `resource.data.groupId == groupId`.
 
 ## 2. The "Dirty Dozen" Attack Payloads
 1. **Unverified Email Spoof**: `{ auth: { uid: 'attacker', token: { email_verified: false } } }` writing to `/users/attacker` -> **PERMISSION_DENIED**.

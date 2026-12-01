@@ -130,7 +130,7 @@ export function ShareGroupModal({
       if (document.visibilityState === 'hidden') return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       void runPoll(false, false);
-    }, 9_000);
+    }, 4_000);
 
     return () => {
       active = false;
