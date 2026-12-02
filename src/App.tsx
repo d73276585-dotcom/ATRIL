@@ -3038,9 +3038,9 @@ export default function App() {
     const effectiveName =
       formatShortPersonName(
         memberName?.trim() ||
+          loadMemberDisplayName() ||
           googleUser?.displayName ||
-          boundAccount?.displayName ||
-          loadMemberDisplayName()
+          boundAccount?.displayName
       ) || 'Integrante';
 
     const workspaceKey = `join-group:${sheetId}`;
