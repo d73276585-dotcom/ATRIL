@@ -7,6 +7,10 @@ import {
   normalizeActivationCode,
   type AppsScriptActivationResult,
 } from '../utils/activation';
+import {
+  saveCachedSupportPhone,
+  type CachedSupportPhone,
+} from '../utils/supportConfig';
 
 export function buildPublicSheetCsvUrl(spreadsheetId: string, tabName?: string): string {
   const base = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId.trim())}/gviz/tq?tqx=out:csv`;
@@ -166,4 +170,70 @@ export function buildGroupInviteUrl(spreadsheetId: string, groupName?: string): 
   url.hash = '';
   url.searchParams.set('g', encodedToken);
   return url.toString();
+}
+
+let inFlightConfigPromise: Promise<CachedSupportPhone | null> | null = null;
+
+/**
+ * Consulta en segundo plano la acción pública ?action=getConfig del endpoint
+ * de configuración/licencias para obtener supportPhone y respaldarlo en localStorage.
+ */
+export async function fetchRemoteSupportConfig(): Promise<CachedSupportPhone | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
+  if (inFlightConfigPromise) {
+    return inFlightConfigPromise;
+  }
+
+  inFlightConfigPromise = (async (): Promise<CachedSupportPhone | null> => {
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => {
+          controller.abort();
+        }, 5_000)
+      : null;
+
+    try {
+      const configUrl = new URL(GAS_WEB_APP_URL);
+      configUrl.searchParams.set('action', 'getConfig');
+
+      const res = await fetch(configUrl.toString(), {
+        method: 'GET',
+        mode: 'cors',
+        redirect: 'follow',
+        cache: 'no-store',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!res.ok) return null;
+
+      const rawText = await res.text();
+      if (!rawText || !rawText.trim()) return null;
+
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return null;
+      }
+
+      if (!parsed || typeof parsed !== 'object') return null;
+      const obj = parsed as {
+        supportPhone?: unknown;
+        config?: { supportPhone?: unknown };
+        data?: { supportPhone?: unknown };
+      };
+      const rawPhone =
+        obj.supportPhone ?? obj.config?.supportPhone ?? obj.data?.supportPhone;
+      return saveCachedSupportPhone(rawPhone);
+    } catch {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+      inFlightConfigPromise = null;
+    }
+  })();
+
+  return inFlightConfigPromise;
 }

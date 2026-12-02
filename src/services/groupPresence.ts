@@ -265,7 +265,7 @@ async function getPresenceDoc(
       return { exists: false, rateLimited: true, error: true };
     }
     if (queryRes.ok) {
-      const rows = (await queryRes.json()) as unknown;
+      const rows = (await queryRes.json().catch(() => null)) as unknown;
       if (Array.isArray(rows)) {
         for (const row of rows) {
           if (!row || typeof row !== 'object') continue;
@@ -297,7 +297,7 @@ async function getPresenceDoc(
       return { exists: false, error: true };
     }
 
-    const raw = (await res.json()) as unknown;
+    const raw = (await res.json().catch(() => null)) as unknown;
     const parsed = parseFirestoreDeviceDoc(raw);
     if (!parsed) {
       return { exists: false, error: true };
@@ -638,7 +638,7 @@ export async function listGroupJoinsFromSharedStore(
         return null;
       }
 
-      const rows = (await res.json()) as unknown;
+      const rows = (await res.json().catch(() => null)) as unknown;
       if (!Array.isArray(rows)) return null;
 
       const records: GroupPresenceRecord[] = [];

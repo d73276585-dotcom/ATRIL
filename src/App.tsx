@@ -10,7 +10,10 @@ import {
   waitForAuthReady,
   type User,
 } from './services/firebaseAuth';
-import { buildGroupInviteUrl } from './services/googleSheetsPublic';
+import {
+  buildGroupInviteUrl,
+  fetchRemoteSupportConfig,
+} from './services/googleSheetsPublic';
 import {
   listGroupJoinsFromSharedStore,
   registerGroupJoinInSharedStore,
@@ -22,6 +25,10 @@ import {
   startGroupNavListener,
   unregisterActiveTab,
 } from './utils/groupNavChannel';
+import {
+  getCachedSupportPhone,
+  SUPPORT_PHONE_STORAGE_KEY,
+} from './utils/supportConfig';
 import {
   enableGroupLinkSharing,
   findOrCreateGroupSpreadsheet,
@@ -135,8 +142,7 @@ type AppStage =
   | 'activation'
   | 'google-connect'
   | 'hub'
-  | 'workspace'
-  | 'handed-off';
+  | 'workspace';
 
 const DEFAULT_GROUP_ACCESS: GroupAccessConfig = {
   restrictedToMembers: false,
@@ -153,7 +159,11 @@ function cleanGroupTitle(rawTitle: string): string {
 export default function App() {
   const [stage, setStage] = useState<AppStage>('loading');
   const [isDark, setIsDark] = useState<boolean>(() => {
-    return localStorage.getItem('acordecloud_theme') !== 'light';
+    try {
+      return localStorage.getItem('acordecloud_theme') !== 'light';
+    } catch {
+      return true;
+    }
   });
   const [isOnline, setIsOnline] = useState<boolean>(() => {
     return typeof navigator !== 'undefined' ? navigator.onLine : true;
@@ -166,6 +176,9 @@ export default function App() {
   const [isActivated, setIsActivated] = useState<boolean>(() =>
     Boolean(loadSavedActivation()?.activated)
   );
+  const [supportPhone, setSupportPhone] = useState<string>(() =>
+    getCachedSupportPhone().digits
+  );
 
   // Google Auth + permanent account binding per device (token kept strictly in memory via firebaseAuth.ts)
   const [boundAccount, setBoundAccount] = useState<BoundGoogleAccount | null>(() =>
@@ -176,7 +189,6 @@ export default function App() {
   const [isAuthBusy, setIsAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const pendingSharedGroupRef = useRef<string | null>(null);
-  const [handedOffTargetUrl, setHandedOffTargetUrl] = useState<string | null>(null);
   const deviceConflictRef = useRef(false);
 
   // Hub & Workspace state (cached offline-first)
@@ -306,10 +318,18 @@ export default function App() {
     const root = document.documentElement;
     if (isDark) {
       root.classList.add('dark');
-      localStorage.setItem('acordecloud_theme', 'dark');
+      try {
+        localStorage.setItem('acordecloud_theme', 'dark');
+      } catch {
+        // ignore storage errors
+      }
     } else {
       root.classList.remove('dark');
-      localStorage.setItem('acordecloud_theme', 'light');
+      try {
+        localStorage.setItem('acordecloud_theme', 'light');
+      } catch {
+        // ignore storage errors
+      }
     }
   }, [isDark]);
 
@@ -381,8 +401,16 @@ export default function App() {
     const routeUrlInSameTab = (rawUrl: string): boolean => {
       const payload = extractShareGroupPayload(rawUrl);
       if (!payload?.spreadsheetId) return false;
+      setShareModalOpen(false);
+      setImportPersonalModalOpen(false);
+      setLicenseModalOpen(false);
+      try {
+        window.focus();
+      } catch {
+        // ignore browser focus restriction
+      }
       if (stageRef.current === 'hub' || stageRef.current === 'workspace') {
-        void handleJoinGroupRef.current(rawUrl);
+        void handleJoinGroupRef.current(rawUrl).catch(() => {});
       } else {
         pendingSharedGroupRef.current = rawUrl;
       }
@@ -461,7 +489,6 @@ export default function App() {
     });
 
     const stopNavListener = startGroupNavListener(({ targetUrl }) => {
-      if (stageRef.current === 'handed-off') return;
       routeUrlInSameTab(targetUrl);
     });
 
@@ -534,6 +561,14 @@ export default function App() {
         }
       }
 
+      if (
+        changedKey === undefined ||
+        changedKey === null ||
+        changedKey === SUPPORT_PHONE_STORAGE_KEY
+      ) {
+        setSupportPhone(getCachedSupportPhone().digits);
+      }
+
       // Sync Google Drive token session across tabs via IndexedDB
       if (
         changedKey === undefined ||
@@ -555,13 +590,15 @@ export default function App() {
             // ignore
           }
         }
-        void loadCachedDriveTokenAsync(emailHint, { preferIdb: true }).then((tok) => {
-          if (tok && tok !== accessTokenRef.current) {
-            setAccessToken(tok);
-          } else if (!tok && accessTokenRef.current) {
-            setAccessToken(null);
-          }
-        });
+        void loadCachedDriveTokenAsync(emailHint, { preferIdb: true })
+          .then((tok) => {
+            if (tok && tok !== accessTokenRef.current) {
+              setAccessToken(tok);
+            } else if (!tok && accessTokenRef.current) {
+              setAccessToken(null);
+            }
+          })
+          .catch(() => {});
       }
 
       const activeSess = sessionRef.current;
@@ -1056,7 +1093,8 @@ export default function App() {
       sharedGroupParam: string,
       devId: string,
       loadedBound: BoundGoogleAccount | null,
-      tok: string | null
+      tok: string | null,
+      options?: { handedOffToSibling?: boolean }
     ): Promise<boolean> => {
       const sharePayload = extractShareGroupPayload(sharedGroupParam);
       const groupSheetId = sharePayload?.spreadsheetId ?? null;
@@ -1273,6 +1311,7 @@ export default function App() {
               {
                 groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
                 snapshot: loaded.snapshot,
+                skipRemote: Boolean(options?.handedOffToSibling),
               }
             )
           : { allowed: false, reason: accessCheck.reason };
@@ -1348,66 +1387,68 @@ export default function App() {
     };
 
     const bootstrap = async () => {
-      let redirectOutcome: Awaited<ReturnType<typeof consumeRedirectAuthResult>> = null;
-      let redirectAuthError: string | null = null;
       try {
-        redirectOutcome = await consumeRedirectAuthResult();
-      } catch (err) {
-        redirectAuthError =
-          err instanceof Error
-            ? err.message
-            : 'No se pudo completar el inicio de sesión con Google.';
-      }
-
-      const [{ deviceId: devId }, loadedBound, savedActivation] = await Promise.all([
-        getOrCreateDeviceIdentity(),
-        loadBoundGoogleAccount(),
-        loadSavedActivationAsync(),
-        hydrateStorageFromIdb(),
-      ]);
-      if (!mounted) return;
-      setDeviceId(devId);
-      setBoundAccount(loadedBound);
-      setExistingGroups(loadOwnedGroupsCache());
-      setJoinedGroups(loadJoinedGroups());
-      if (redirectAuthError) {
-        setAuthError(redirectAuthError);
-      }
-
-      const params = new URLSearchParams(window.location.search);
-      const isAutostartPreview = params.get('autostart') === '1';
-      const sharedGroupParam =
-        params.get('g') ||
-        params.get('grupo') ||
-        params.get('sheetId') ||
-        params.get('d') ||
-        params.get('token');
-      if (sharedGroupParam && !isAutostartPreview) {
-        const rawIncomingUrl = window.location.href;
-        const payloadPreview = extractShareGroupPayload(sharedGroupParam);
-        const handoff = await handoffGroupNavigationToExistingTab({
-          targetUrl: rawIncomingUrl,
-          sharedParam: sharedGroupParam,
-          spreadsheetId: payloadPreview?.spreadsheetId ?? null,
-        });
-        if (!mounted) return;
-        if (handoff.handedOff) {
-          pendingSharedGroupRef.current = null;
-          unregisterActiveTab();
-          setHandedOffTargetUrl(rawIncomingUrl);
-          cleanSharedGroupUrlInSameTab();
-          setStage('handed-off');
-          try {
-            window.close();
-          } catch {
-            // Browser may block window.close() if tab was manually opened
-          }
-          return;
+        let redirectOutcome: Awaited<ReturnType<typeof consumeRedirectAuthResult>> = null;
+        let redirectAuthError: string | null = null;
+        try {
+          redirectOutcome = await consumeRedirectAuthResult();
+        } catch (err) {
+          redirectAuthError =
+            err instanceof Error
+              ? err.message
+              : 'No se pudo completar el inicio de sesión con Google.';
         }
-        pendingSharedGroupRef.current = sharedGroupParam;
-      } else if (sharedGroupParam) {
-        pendingSharedGroupRef.current = sharedGroupParam;
-      }
+
+        const [{ deviceId: devId }, loadedBound, savedActivation] = await Promise.all([
+          getOrCreateDeviceIdentity(),
+          loadBoundGoogleAccount(),
+          loadSavedActivationAsync(),
+          hydrateStorageFromIdb().catch(() => {}),
+        ]);
+        if (!mounted) return;
+        setDeviceId(devId);
+        setBoundAccount(loadedBound);
+        setExistingGroups(loadOwnedGroupsCache());
+        setJoinedGroups(loadJoinedGroups());
+        if (redirectAuthError) {
+          setAuthError(redirectAuthError);
+        }
+
+        const params = new URLSearchParams(window.location.search);
+        const isAutostartPreview = params.get('autostart') === '1';
+        const sharedGroupParam =
+          params.get('g') ||
+          params.get('grupo') ||
+          params.get('sheetId') ||
+          params.get('d') ||
+          params.get('token');
+        let handedOffToSibling = false;
+        if (sharedGroupParam && !isAutostartPreview) {
+          const rawIncomingUrl = window.location.href;
+          const payloadPreview = extractShareGroupPayload(sharedGroupParam);
+          const handoff = await handoffGroupNavigationToExistingTab({
+            targetUrl: rawIncomingUrl,
+            sharedParam: sharedGroupParam,
+            spreadsheetId: payloadPreview?.spreadsheetId ?? null,
+          });
+          if (!mounted) return;
+          if (handoff.handedOff) {
+            handedOffToSibling = true;
+            unregisterActiveTab();
+            try {
+              window.close();
+            } catch {
+              // Browser may block window.close() if tab was manually opened
+            }
+            await new Promise((r) => setTimeout(r, 60));
+            if (!mounted || window.closed) {
+              return;
+            }
+          }
+          pendingSharedGroupRef.current = sharedGroupParam;
+        } else if (sharedGroupParam) {
+          pendingSharedGroupRef.current = sharedGroupParam;
+        }
 
       if (isAutostartPreview) {
         const demoSnap: AtrilRepertoireSnapshot = {
@@ -1512,7 +1553,12 @@ export default function App() {
                 // Keep cached groups offline
               }
             }
-            if (sharedGroupParam && (await tryOpenPendingSharedGroup(sharedGroupParam, devId, activeBound, tok))) {
+            if (
+              sharedGroupParam &&
+              (await tryOpenPendingSharedGroup(sharedGroupParam, devId, activeBound, tok, {
+                handedOffToSibling,
+              }))
+            ) {
               return;
             }
             if (mounted) setStage('hub');
@@ -1541,7 +1587,12 @@ export default function App() {
         if (currentAuthUser && mounted) {
           setGoogleUser(currentAuthUser);
         }
-        if (sharedGroupParam && (await tryOpenPendingSharedGroup(sharedGroupParam, devId, loadedBound, tok))) {
+        if (
+          sharedGroupParam &&
+          (await tryOpenPendingSharedGroup(sharedGroupParam, devId, loadedBound, tok, {
+            handedOffToSibling,
+          }))
+        ) {
           return;
         }
         if (mounted) setStage('hub');
@@ -1569,9 +1620,23 @@ export default function App() {
         setIsActivated(false);
         setStage('google-connect');
       }
+      } catch {
+        if (mounted) {
+          const fallbackBound = getBoundGoogleAccount();
+          const fallbackAct = loadSavedActivation();
+          setIsActivated(Boolean(fallbackAct?.activated));
+          setStage(
+            fallbackAct?.activated
+              ? 'hub'
+              : fallbackBound?.email
+                ? 'activation'
+                : 'google-connect'
+          );
+        }
+      }
     };
 
-    void bootstrap();
+    void bootstrap().catch(() => {});
     return () => {
       mounted = false;
       unsubscribeAuth();
@@ -3705,6 +3770,22 @@ export default function App() {
 
   runAutoBackgroundSyncRef.current = runAutoBackgroundSync;
 
+  // Background fetch of dynamic support phone (?action=getConfig) with offline localStorage backup
+  useEffect(() => {
+    if (!isOnline) return;
+    let active = true;
+    void fetchRemoteSupportConfig()
+      .then((cfg) => {
+        if (active && cfg?.digits) {
+          setSupportPhone(cfg.digits);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isOnline]);
+
   useEffect(() => {
     if (!isOnline) {
       hasRefreshedHubFromDriveRef.current = false;
@@ -3715,14 +3796,14 @@ export default function App() {
       }
       return;
     }
-    void flushPendingGroupJoins();
+    void flushPendingGroupJoins().catch(() => {});
     if (stage !== 'hub' && stage !== 'workspace') return;
     reconnectRetryAttemptRef.current = 0;
     const shouldForceHub = Boolean(accessToken) && !hasRefreshedHubFromDriveRef.current;
     if (shouldForceHub) {
       hasRefreshedHubFromDriveRef.current = true;
     }
-    void runAutoBackgroundSync(shouldForceHub);
+    void runAutoBackgroundSync(shouldForceHub).catch(() => {});
   }, [isOnline, accessToken, stage, runAutoBackgroundSync, flushPendingGroupJoins]);
 
   const syncJoinedGroupInBackground = useCallback(
@@ -4961,51 +5042,6 @@ export default function App() {
     );
   }
 
-  if (stage === 'handed-off') {
-    return (
-      <div className="min-h-screen bg-slate-100 dark:bg-slate-950 flex items-center justify-center p-6">
-        <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl text-center space-y-4">
-          <h1 className="text-base font-bold text-slate-900 dark:text-slate-100">
-            Grupo abierto en tu pestaña de ATRIL
-          </h1>
-          <p className="text-xs text-slate-600 dark:text-slate-400">
-            Para evitar pestañas duplicadas, el enlace se cargó automáticamente en la ventana de ATRIL que ya tenías abierta.
-          </p>
-          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => {
-                try {
-                  window.close();
-                } catch {
-                  // ignore
-                }
-                setStage('hub');
-              }}
-              className="rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-2 text-xs font-bold hover:opacity-90"
-            >
-              Ir al inicio
-            </button>
-            {handedOffTargetUrl && (
-              <button
-                type="button"
-                onClick={() => {
-                  const target = handedOffTargetUrl;
-                  setHandedOffTargetUrl(null);
-                  setStage('hub');
-                  void handleJoinGroup(target);
-                }}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                Abrir aquí de todas formas
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <>
       {stage === 'activation' && (
@@ -5013,6 +5049,7 @@ export default function App() {
           deviceId={deviceId}
           userEmail={pendingEmail || boundAccount?.email || googleUser?.email || ''}
           generatedCode={generatedCode}
+          supportPhone={supportPhone}
           isDark={isDark}
           onToggleTheme={() => setIsDark((d) => !d)}
           onActivated={(payload) => {
@@ -5190,6 +5227,7 @@ export default function App() {
         isOpen={licenseModalOpen}
         isActivated={isActivated}
         activationCode={generatedCode}
+        supportPhone={supportPhone}
         onClose={() => setLicenseModalOpen(false)}
       />
 

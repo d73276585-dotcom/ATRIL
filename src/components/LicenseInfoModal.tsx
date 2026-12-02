@@ -1,24 +1,35 @@
 import { CheckCircle2, MessageCircle, Music2, ShieldCheck, X } from 'lucide-react';
+import {
+  buildWhatsAppSupportUrl,
+  formatSupportPhoneDisplay,
+  getCachedSupportPhone,
+} from '../utils/supportConfig';
 
 interface LicenseInfoModalProps {
   isOpen: boolean;
   isActivated: boolean;
   activationCode?: string;
+  supportPhone?: string;
   onClose: () => void;
 }
-
-const WHATSAPP_NUMBER_DISPLAY = '+591 64117161';
-const WHATSAPP_LINK =
-  'https://wa.me/59164117161?text=' +
-  encodeURIComponent('Hola, necesito información sobre ATRIL.');
 
 export function LicenseInfoModal({
   isOpen,
   isActivated,
   activationCode,
+  supportPhone,
   onClose,
 }: LicenseInfoModalProps) {
   if (!isOpen) return null;
+
+  const cachedSupport = getCachedSupportPhone();
+  const whatsappDisplay = supportPhone
+    ? formatSupportPhoneDisplay(supportPhone)
+    : cachedSupport.display;
+  const whatsappLink = buildWhatsAppSupportUrl(
+    'Hola, necesito información sobre ATRIL.',
+    supportPhone ?? cachedSupport.digits
+  );
 
   return (
     <div
@@ -81,16 +92,16 @@ export function LicenseInfoModal({
             Para mayor información, soporte o nuevas licencias, contáctanos por WhatsApp:
           </p>
           <p className="text-base font-bold tracking-wide text-emerald-700 dark:text-emerald-400">
-            {WHATSAPP_NUMBER_DISPLAY}
+            {whatsappDisplay}
           </p>
           <a
-            href={WHATSAPP_LINK}
+            href={whatsappLink}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex w-full min-h-[40px] items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-bold text-white shadow transition-colors"
           >
             <MessageCircle className="h-4 w-4" />
-            <span>Escribir al WhatsApp {WHATSAPP_NUMBER_DISPLAY}</span>
+            <span>Escribir al WhatsApp {whatsappDisplay}</span>
           </a>
         </div>
       </div>

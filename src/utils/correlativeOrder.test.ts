@@ -27,12 +27,19 @@ function makeSong(id: string, orden: number, tonosCantantes: Record<string, stri
   };
 }
 
-test('buildWhatsAppActivationUrl targets +591 64117161 with encoded device code message', () => {
+test('buildWhatsAppActivationUrl targets +591 64117161 by default and honors dynamic supportPhone', () => {
   const url = buildWhatsAppActivationUrl('ATR-ABC123-XYZ9-12');
   assert.ok(url.startsWith('https://wa.me/59164117161?text='));
   const decoded = decodeURIComponent(url.split('?text=')[1]);
   assert.ok(decoded.includes('ATR-ABC123-XYZ9-12'));
   assert.ok(decoded.includes('Atril'));
+
+  const dynamicUrl = buildWhatsAppActivationUrl(
+    'ATR-ABC123-XYZ9-12',
+    'user@example.com',
+    '+591 77788899'
+  );
+  assert.ok(dynamicUrl.startsWith('https://wa.me/59177788899?text='));
 });
 
 test('getNextSongCorrelativeMeta assigns sequential 1, 2, 3 IDs and orden', () => {

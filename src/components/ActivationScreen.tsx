@@ -22,6 +22,7 @@ interface ActivationScreenProps {
   deviceId: string;
   userEmail: string;
   generatedCode: string;
+  supportPhone?: string;
   isDark: boolean;
   onToggleTheme: () => void;
   onActivated: (payload: {
@@ -35,6 +36,7 @@ export function ActivationScreen({
   deviceId,
   userEmail,
   generatedCode,
+  supportPhone,
   isDark,
   onToggleTheme,
   onActivated,
@@ -55,7 +57,7 @@ export function ActivationScreen({
     }
   };
 
-  const whatsappHref = buildWhatsAppActivationUrl(generatedCode, userEmail);
+  const whatsappHref = buildWhatsAppActivationUrl(generatedCode, userEmail, supportPhone);
 
   const handleVerify = async () => {
     setErrorMsg(null);

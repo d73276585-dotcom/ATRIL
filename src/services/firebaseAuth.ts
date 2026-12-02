@@ -213,36 +213,43 @@ export const initAuth = (
   let active = true;
 
   const hydrate = async () => {
-    const boundEmail = getBoundGoogleAccount()?.email ?? null;
-    const user = getCurrentAuthUser();
-    const token =
-      cachedAccessToken ||
-      loadCachedDriveToken(user?.email ?? boundEmail) ||
-      (await loadCachedDriveTokenAsync(user?.email ?? boundEmail));
-    if (!active) return;
+    try {
+      const boundEmail = getBoundGoogleAccount()?.email ?? null;
+      const user = getCurrentAuthUser();
+      const token =
+        cachedAccessToken ||
+        loadCachedDriveToken(user?.email ?? boundEmail) ||
+        (await loadCachedDriveTokenAsync(user?.email ?? boundEmail));
+      if (!active) return;
 
-    if (token) {
-      cachedAccessToken = token;
-      const effectiveUser =
-        user ??
-        (boundEmail
-          ? {
-              uid: boundEmail.trim().toLowerCase(),
-              email: boundEmail.trim().toLowerCase(),
-              displayName: getBoundGoogleAccount()?.displayName ?? boundEmail,
-            }
-          : null);
-      if (effectiveUser) {
-        currentAuthUser = effectiveUser;
-        if (onAuthSuccess) onAuthSuccess(effectiveUser, token);
+      if (token) {
+        cachedAccessToken = token;
+        const effectiveUser =
+          user ??
+          (boundEmail
+            ? {
+                uid: boundEmail.trim().toLowerCase(),
+                email: boundEmail.trim().toLowerCase(),
+                displayName: getBoundGoogleAccount()?.displayName ?? boundEmail,
+              }
+            : null);
+        if (effectiveUser) {
+          currentAuthUser = effectiveUser;
+          if (onAuthSuccess) onAuthSuccess(effectiveUser, token);
+        }
+      } else if (onAuthFailure) {
+        cachedAccessToken = null;
+        onAuthFailure();
       }
-    } else if (onAuthFailure) {
-      cachedAccessToken = null;
-      onAuthFailure();
+    } catch {
+      if (active && onAuthFailure) {
+        cachedAccessToken = null;
+        onAuthFailure();
+      }
     }
   };
 
-  void hydrate();
+  void hydrate().catch(() => {});
 
   const onStorage = (event: StorageEvent) => {
     if (

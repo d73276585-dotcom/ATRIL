@@ -5,9 +5,11 @@ import {
   buildPublicSheetCsvUrl,
   extractSpreadsheetTitleFromHtml,
   fetchPublicSheetTabCsv,
+  fetchRemoteSupportConfig,
   isInvalidSheetCsvResponse,
 } from './googleSheetsPublic';
 import { extractShareGroupPayload } from '../utils/activation';
+import { getCachedSupportPhone } from '../utils/supportConfig';
 
 test('buildPublicSheetCsvUrl formats gviz CSV URLs with and without tab names', () => {
   assert.equal(
@@ -80,6 +82,71 @@ test('fetchPublicSheetTabCsv appends _ts cache-buster only when cacheBust is tru
     assert.match(requestedUrls[1], /&_ts=\d+$/);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('fetchRemoteSupportConfig fetches ?action=getConfig, caches supportPhone, and safely ignores empty or network errors', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const store = new Map<string, string>();
+  (globalThis as { localStorage?: Storage }).localStorage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+
+  const requestedUrls: string[] = [];
+  let mode: 'valid' | 'empty' | 'error' = 'valid';
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    requestedUrls.push(String(input));
+    if (mode === 'error') {
+      throw new Error('Network error');
+    }
+    if (mode === 'empty') {
+      return new Response('', { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true, supportPhone: '+591 75544332' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const res = await fetchRemoteSupportConfig();
+    assert.equal(requestedUrls.length, 1);
+    assert.ok(requestedUrls[0].includes('action=getConfig'));
+    assert.deepEqual(res, {
+      digits: '59175544332',
+      display: '+591 75544332',
+      isCached: true,
+    });
+    assert.equal(getCachedSupportPhone().digits, '59175544332');
+
+    // Empty body & network error return null safely without throwing or clearing cached phone
+    mode = 'empty';
+    assert.equal(await fetchRemoteSupportConfig(), null);
+    assert.equal(getCachedSupportPhone().digits, '59175544332');
+
+    mode = 'error';
+    assert.equal(await fetchRemoteSupportConfig(), null);
+    assert.equal(getCachedSupportPhone().digits, '59175544332');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = originalStorage;
+    }
   }
 });
 

@@ -4,7 +4,21 @@ import App from './App.tsx';
 import {ErrorBoundary} from './components/ErrorBoundary.tsx';
 import './index.css';
 
-registerSW({immediate: true});
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  try {
+    const swRegistration = registerSW({
+      immediate: true,
+      onRegisterError: () => {
+        // Ignore Service Worker registration failures offline or in restricted environments
+      },
+    }) as unknown;
+    if (swRegistration && typeof (swRegistration as Promise<unknown>).catch === 'function') {
+      void (swRegistration as Promise<unknown>).catch(() => {});
+    }
+  } catch {
+    // Ignore unsupported Service Worker registration errors
+  }
+}
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
