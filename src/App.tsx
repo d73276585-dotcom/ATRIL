@@ -345,9 +345,22 @@ export default function App() {
     }
   }, []);
 
+  const refreshSupportPhoneInBackground = useCallback((minIntervalMs = 2_000) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    void fetchRemoteSupportConfig({ minIntervalMs })
+      .then((cfg) => {
+        if (cfg?.digits) {
+          setSupportPhone(cfg.digits);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   const evictDeletedGroupForMember = useCallback(
     (sheetId: string, customMessage?: string) => {
       const cleanId = sheetId.trim();
+      deletedGroupIdsRef.current.add(cleanId);
+      pendingSharedGroupRef.current = null;
       setJoinedGroups(removeJoinedGroup(cleanId));
       removeGroupCache(cleanId);
       invalidateSpreadsheetCache(cleanId);
@@ -355,6 +368,7 @@ export default function App() {
         mode: 'join-group',
         spreadsheetId: cleanId,
       });
+      cleanSharedGroupUrlInSameTab();
 
       const activeSess = sessionRef.current;
       const isViewingDeletedGroup =
@@ -363,24 +377,25 @@ export default function App() {
       if (isViewingDeletedGroup) {
         activeWorkspaceKeyRef.current = '';
         setShareModalOpen(false);
+        setImportPersonalModalOpen(false);
         setSession(null);
         setWorkspaceSyncNotice(null);
-        cleanSharedGroupUrlInSameTab();
         setStage('hub');
       }
       setHubError(
         customMessage ??
-          'El administrador eliminó este grupo. Se quitó automáticamente de tus grupos guardados.'
+          'Este grupo ya no está disponible o fue eliminado por el administrador. Se quitó de tus grupos guardados.'
       );
     },
     [cleanSharedGroupUrlInSameTab]
   );
 
-  // Track online / offline connectivity live and trigger background upload on reconnect
+  // Track online / offline connectivity live and trigger background upload + support config refresh on reconnect
   useEffect(() => {
     const onOnline = () => {
       reconnectRetryAttemptRef.current = 0;
       setIsOnline(true);
+      refreshSupportPhoneInBackground(1_000);
       if (stageRef.current === 'hub' || stageRef.current === 'workspace') {
         void runAutoBackgroundSyncRef.current(false);
       }
@@ -394,7 +409,7 @@ export default function App() {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, []);
+  }, [refreshSupportPhoneInBackground]);
 
   // Keep ATRIL group invite links and PWA launches loading inside the same active tab/view without extra tabs
   useEffect(() => {
@@ -3236,7 +3251,7 @@ export default function App() {
         const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
           forceRefresh: true,
           preferPublicFirst: true,
-          skipTitleProbe: Boolean(cached?.title),
+          skipTitleProbe: false,
         });
 
         if (await openAsCreatorIfOwner(loaded.snapshot, loaded.title)) {
@@ -3770,21 +3785,32 @@ export default function App() {
 
   runAutoBackgroundSyncRef.current = runAutoBackgroundSync;
 
-  // Background fetch of dynamic support phone (?action=getConfig) with offline localStorage backup
+  // Background fetch of dynamic support phone (?action=getConfig) on startup, support/activation/contact views, and reconnect
   useEffect(() => {
     if (!isOnline) return;
-    let active = true;
-    void fetchRemoteSupportConfig()
-      .then((cfg) => {
-        if (active && cfg?.digits) {
-          setSupportPhone(cfg.digits);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
+    if (
+      stage === 'loading' ||
+      stage === 'activation' ||
+      stage === 'google-connect' ||
+      stage === 'hub' ||
+      licenseModalOpen
+    ) {
+      refreshSupportPhoneInBackground(2_000);
+    }
+  }, [isOnline, stage, licenseModalOpen, refreshSupportPhoneInBackground]);
+
+  useEffect(() => {
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      refreshSupportPhoneInBackground(15_000);
     };
-  }, [isOnline]);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [refreshSupportPhoneInBackground]);
 
   useEffect(() => {
     if (!isOnline) {
@@ -3843,7 +3869,7 @@ export default function App() {
         const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
           forceRefresh: true,
           preferPublicFirst: true,
-          skipTitleProbe: true,
+          skipTitleProbe: reason === 'poll',
           minIntervalMs,
         });
 

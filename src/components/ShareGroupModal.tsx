@@ -159,7 +159,7 @@ export function ShareGroupModal({
   };
 
   const whatsappShareUrl = `https://wa.me/?text=${encodeURIComponent(
-    `Únete al grupo "${cleanName}" en Atril (solo lectura):\n${inviteUrl}`
+    `Únete al grupo "${cleanName}" en Atril:\n${inviteUrl}`
   )}`;
 
   const handleManualRefresh = async () => {

@@ -332,6 +332,34 @@ test('trashDriveSpreadsheet writes deleted/DELETED CONFIG marker before trashing
         }),
       (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
     );
+
+    // Even if public gviz CDN briefly serves stale CSV, trashed htmlview triggers GroupDeletedError
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/htmlview')) {
+        return new Response('<html><body>Este archivo está en la papelera.</body></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      if (url.includes('sheet=CANCIONERO')) {
+        return new Response('ID,ORDEN,TITULO\n1,1,TEMA VIEJO', {
+          status: 200,
+          headers: { 'Content-Type': 'text/csv' },
+        });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        loadPublicGroupSpreadsheet('sheet-del-trash-html', null, {
+          forceRefresh: true,
+          preferPublicFirst: true,
+          skipTitleProbe: false,
+        }),
+      (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
+    );
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();

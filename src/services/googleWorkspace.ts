@@ -14,6 +14,7 @@ import { formatGroupDisplayName, parseCsvRows } from '../utils/activation';
 import {
   extractSpreadsheetTitleFromHtml,
   fetchPublicSheetTabCsv,
+  isDeletedDriveHtml,
   probePublicSheetDeleted,
 } from './googleSheetsPublic';
 import { sortSongsCorrelative } from '../utils/correlativeOrder';
@@ -1483,6 +1484,10 @@ export async function loadPublicGroupSpreadsheet(
           }
           if (htmlRes.ok) {
             const html = await htmlRes.text();
+            if (isDeletedDriveHtml(html)) {
+              publicGroupMemoryCache.delete(cleanId);
+              throw new GroupDeletedError('El administrador eliminó este grupo.');
+            }
             const extracted = extractSpreadsheetTitleFromHtml(html);
             if (extracted) resolvedTitle = extracted;
           }

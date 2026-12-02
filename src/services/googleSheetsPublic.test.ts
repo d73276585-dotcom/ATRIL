@@ -6,7 +6,10 @@ import {
   extractSpreadsheetTitleFromHtml,
   fetchPublicSheetTabCsv,
   fetchRemoteSupportConfig,
+  isDeletedDriveHtml,
   isInvalidSheetCsvResponse,
+  probePublicSheetDeleted,
+  resetSupportConfigFetchStateForTests,
 } from './googleSheetsPublic';
 import { extractShareGroupPayload } from '../utils/activation';
 import { getCachedSupportPhone } from '../utils/supportConfig';
@@ -140,13 +143,43 @@ test('fetchRemoteSupportConfig fetches ?action=getConfig, caches supportPhone, a
     mode = 'error';
     assert.equal(await fetchRemoteSupportConfig(), null);
     assert.equal(getCachedSupportPhone().digits, '59175544332');
+
+    // Anti-spam cooldown skips redundant network requests within minIntervalMs
+    resetSupportConfigFetchStateForTests();
+    requestedUrls.length = 0;
+    mode = 'valid';
+    const firstCall = await fetchRemoteSupportConfig({ minIntervalMs: 5_000 });
+    const throttledCall = await fetchRemoteSupportConfig({ minIntervalMs: 5_000 });
+    assert.equal(requestedUrls.length, 1);
+    assert.equal(firstCall?.digits, '59175544332');
+    assert.equal(throttledCall?.digits, '59175544332');
   } finally {
+    resetSupportConfigFetchStateForTests();
     globalThis.fetch = originalFetch;
     if (originalStorage === undefined) {
       delete (globalThis as { localStorage?: Storage }).localStorage;
     } else {
       (globalThis as { localStorage?: Storage }).localStorage = originalStorage;
     }
+  }
+});
+
+test('isDeletedDriveHtml and probePublicSheetDeleted detect Drive trash and missing-file responses', async () => {
+  assert.equal(isDeletedDriveHtml('<p>Este archivo está en la papelera del propietario.</p>'), true);
+  assert.equal(isDeletedDriveHtml('<p>Sorry, this file is in owner\'s trash.</p>'), true);
+  assert.equal(isDeletedDriveHtml('<title>Grupo: Banda - Google Sheets</title>'), false);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response('<html><body>El archivo que solicitaste está en la papelera.</body></html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html' },
+    })) as typeof fetch;
+
+  try {
+    assert.equal(await probePublicSheetDeleted('sheet-in-trash'), true);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
 

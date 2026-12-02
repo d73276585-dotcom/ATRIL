@@ -8,6 +8,7 @@ import {
   type AppsScriptActivationResult,
 } from '../utils/activation';
 import {
+  getCachedSupportPhone,
   saveCachedSupportPhone,
   type CachedSupportPhone,
 } from '../utils/supportConfig';
@@ -64,6 +65,23 @@ export async function fetchPublicSheetTabCsv(
   }
 }
 
+export function isDeletedDriveHtml(html: string): boolean {
+  const lower = (html || '').toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.includes('file you have requested does not exist') ||
+    lower.includes('file you have requested has been deleted') ||
+    lower.includes('archivo que solicitaste no existe') ||
+    lower.includes('el archivo que has solicitado no existe') ||
+    lower.includes('archivo que has solicitado ha sido eliminado') ||
+    lower.includes('está en la papelera') ||
+    lower.includes('esta en la papelera') ||
+    lower.includes('moved to trash') ||
+    lower.includes("in owner's trash") ||
+    lower.includes('in the trash')
+  );
+}
+
 export async function probePublicSheetDeleted(spreadsheetId: string): Promise<boolean> {
   try {
     const res = await fetch(
@@ -75,12 +93,7 @@ export async function probePublicSheetDeleted(spreadsheetId: string): Promise<bo
     }
     if (res.ok) {
       const html = await res.text().catch(() => '');
-      const lower = html.toLowerCase();
-      if (
-        lower.includes('file you have requested does not exist') ||
-        lower.includes('archivo que solicitaste no existe') ||
-        lower.includes('el archivo que has solicitado no existe')
-      ) {
+      if (isDeletedDriveHtml(html)) {
         return true;
       }
     }
@@ -173,12 +186,20 @@ export function buildGroupInviteUrl(spreadsheetId: string, groupName?: string): 
 }
 
 let inFlightConfigPromise: Promise<CachedSupportPhone | null> | null = null;
+let lastConfigFetchAttemptAtMs = 0;
+
+export function resetSupportConfigFetchStateForTests(): void {
+  inFlightConfigPromise = null;
+  lastConfigFetchAttemptAtMs = 0;
+}
 
 /**
  * Consulta en segundo plano la acción pública ?action=getConfig del endpoint
  * de configuración/licencias para obtener supportPhone y respaldarlo en localStorage.
  */
-export async function fetchRemoteSupportConfig(): Promise<CachedSupportPhone | null> {
+export async function fetchRemoteSupportConfig(options?: {
+  minIntervalMs?: number;
+}): Promise<CachedSupportPhone | null> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return null;
   }
@@ -186,6 +207,17 @@ export async function fetchRemoteSupportConfig(): Promise<CachedSupportPhone | n
     return inFlightConfigPromise;
   }
 
+  const minIntervalMs = options?.minIntervalMs ?? 0;
+  if (
+    minIntervalMs > 0 &&
+    lastConfigFetchAttemptAtMs > 0 &&
+    Date.now() - lastConfigFetchAttemptAtMs < minIntervalMs
+  ) {
+    const cached = getCachedSupportPhone();
+    return cached.isCached ? cached : null;
+  }
+
+  lastConfigFetchAttemptAtMs = Date.now();
   inFlightConfigPromise = (async (): Promise<CachedSupportPhone | null> => {
     const controller =
       typeof AbortController !== 'undefined' ? new AbortController() : null;
