@@ -1,16 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ATRIL_ACTIVE_TAB_ID_KEY,
   ATRIL_ACTIVE_TABS_STORAGE_KEY,
   ATRIL_GROUP_NAV_ACK_STORAGE_KEY,
   ATRIL_GROUP_NAV_CHANNEL_NAME,
   ATRIL_GROUP_NAV_STORAGE_KEY,
+  ATRIL_SINGLE_TAB_CHANNEL_NAME,
+  ATRIL_TAB_ID_SESSION_KEY,
+  getOrCreateSessionTabId,
   handoffGroupNavigationToExistingTab,
   hasOtherActiveAtrilTab,
+  isCurrentTabActiveLock,
   isGroupNavStorageKey,
   parseGroupNavMessage,
   resetCurrentTabIdForTests,
   startGroupNavListener,
+  startSingleTabGuard,
   touchActiveTabHeartbeat,
   unregisterActiveTab,
 } from './groupNavChannel';
@@ -39,7 +45,8 @@ function createMemoryStorage(): Storage {
   };
 }
 
-test('isGroupNavStorageKey identifies nav and heartbeat keys without touching workspace keys', () => {
+test('isGroupNavStorageKey identifies nav and single-tab lock keys without touching workspace keys', () => {
+  assert.equal(isGroupNavStorageKey(ATRIL_ACTIVE_TAB_ID_KEY), true);
   assert.equal(isGroupNavStorageKey(ATRIL_GROUP_NAV_STORAGE_KEY), true);
   assert.equal(isGroupNavStorageKey(ATRIL_GROUP_NAV_ACK_STORAGE_KEY), true);
   assert.equal(isGroupNavStorageKey(ATRIL_ACTIVE_TABS_STORAGE_KEY), true);
@@ -159,6 +166,132 @@ test('BroadcastChannel handoff delivers OPEN_GROUP to existing listener tab and 
     resetCurrentTabIdForTests();
     globalThis.window = originalWindow;
     globalThis.localStorage = originalLocalStorage;
+    globalThis.BroadcastChannel = originalBroadcastChannel;
+  }
+});
+
+test('startSingleTabGuard uses sessionStorage.tabId, atril_active_tab_id, and BroadcastChannel(atril_single_tab) to lock older tab and allow reclaim', async () => {
+  const originalWindow = globalThis.window;
+  const originalLocalStorage = globalThis.localStorage;
+  const originalSessionStorage = globalThis.sessionStorage;
+  const originalBroadcastChannel = globalThis.BroadcastChannel;
+
+  const listenersByChannel = new Map<string, Set<(e: MessageEvent) => void>>();
+  const windowListeners = new Map<string, Set<(e: unknown) => void>>();
+
+  class MockBroadcastChannel {
+    name: string;
+    private handlers = new Set<(e: MessageEvent) => void>();
+    constructor(name: string) {
+      this.name = name;
+      if (!listenersByChannel.has(name)) {
+        listenersByChannel.set(name, new Set());
+      }
+    }
+    addEventListener(type: string, cb: (e: MessageEvent) => void) {
+      if (type === 'message') {
+        this.handlers.add(cb);
+        listenersByChannel.get(this.name)?.add(cb);
+      }
+    }
+    removeEventListener(type: string, cb: (e: MessageEvent) => void) {
+      if (type === 'message') {
+        this.handlers.delete(cb);
+        listenersByChannel.get(this.name)?.delete(cb);
+      }
+    }
+    postMessage(data: unknown) {
+      const channelSet = listenersByChannel.get(this.name);
+      if (!channelSet) return;
+      for (const cb of channelSet) {
+        if (!this.handlers.has(cb)) {
+          queueMicrotask(() => cb({ data } as MessageEvent));
+        }
+      }
+    }
+    close() {
+      const channelSet = listenersByChannel.get(this.name);
+      if (channelSet) {
+        for (const cb of this.handlers) {
+          channelSet.delete(cb);
+        }
+      }
+      this.handlers.clear();
+    }
+  }
+
+  const sharedLocal = createMemoryStorage();
+  const tab1Session = createMemoryStorage();
+  const tab2Session = createMemoryStorage();
+
+  globalThis.localStorage = sharedLocal;
+  globalThis.BroadcastChannel = MockBroadcastChannel as unknown as typeof BroadcastChannel;
+  globalThis.window = {
+    addEventListener: (type: string, cb: (e: unknown) => void) => {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type)?.add(cb);
+    },
+    removeEventListener: (type: string, cb: (e: unknown) => void) => {
+      windowListeners.get(type)?.delete(cb);
+    },
+  } as unknown as Window & typeof globalThis;
+
+  try {
+    assert.equal(ATRIL_SINGLE_TAB_CHANNEL_NAME, 'atril_single_tab');
+    assert.equal(ATRIL_ACTIVE_TAB_ID_KEY, 'atril_active_tab_id');
+    assert.equal(ATRIL_TAB_ID_SESSION_KEY, 'tabId');
+
+    // Tab 1 opens and claims active lock
+    resetCurrentTabIdForTests();
+    globalThis.sessionStorage = tab1Session;
+    const tab1Takeovers: string[] = [];
+    const guard1 = startSingleTabGuard({
+      onTakeover: (newId) => tab1Takeovers.push(newId),
+    });
+    const tab1Id = getOrCreateSessionTabId();
+    assert.equal(tab1Session.getItem('tabId'), tab1Id);
+    assert.equal(sharedLocal.getItem('atril_active_tab_id'), tab1Id);
+    assert.equal(isCurrentTabActiveLock(), true);
+
+    // Tab 2 opens in a separate sessionStorage and claims active lock
+    resetCurrentTabIdForTests();
+    globalThis.sessionStorage = tab2Session;
+    const tab2Takeovers: string[] = [];
+    const guard2 = startSingleTabGuard({
+      onTakeover: (newId) => tab2Takeovers.push(newId),
+    });
+    const tab2Id = getOrCreateSessionTabId();
+    assert.notEqual(tab2Id, tab1Id);
+    assert.equal(sharedLocal.getItem('atril_active_tab_id'), tab2Id);
+
+    // Allow BroadcastChannel microtask delivery
+    await Promise.resolve();
+    assert.deepEqual(tab1Takeovers, [tab2Id]);
+    assert.deepEqual(tab2Takeovers, []);
+
+    // Tab 1 user clicks "Usar aquí" -> reclaims lock and supersedes Tab 2
+    resetCurrentTabIdForTests();
+    globalThis.sessionStorage = tab1Session;
+    const reclaimedId = guard1.claim();
+    assert.equal(reclaimedId, tab1Id);
+    assert.equal(sharedLocal.getItem('atril_active_tab_id'), tab1Id);
+
+    await Promise.resolve();
+    assert.deepEqual(tab2Takeovers, [tab1Id]);
+
+    // Also verify localStorage 'storage' fallback triggers takeover cleanly
+    for (const listener of windowListeners.get('storage') ?? []) {
+      listener({ key: ATRIL_ACTIVE_TAB_ID_KEY, newValue: 'tab_external' });
+    }
+    assert.equal(tab1Takeovers.includes('tab_external'), true);
+
+    guard1.stop();
+    guard2.stop();
+  } finally {
+    resetCurrentTabIdForTests();
+    globalThis.window = originalWindow;
+    globalThis.localStorage = originalLocalStorage;
+    globalThis.sessionStorage = originalSessionStorage;
     globalThis.BroadcastChannel = originalBroadcastChannel;
   }
 });

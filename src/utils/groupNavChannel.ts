@@ -1,3 +1,7 @@
+export const ATRIL_SINGLE_TAB_CHANNEL_NAME = 'atril_single_tab';
+export const ATRIL_ACTIVE_TAB_ID_KEY = 'atril_active_tab_id';
+export const ATRIL_TAB_ID_SESSION_KEY = 'tabId';
+
 export const ATRIL_GROUP_NAV_CHANNEL_NAME = 'atril_group_nav';
 export const ATRIL_GROUP_NAV_STORAGE_KEY = 'atril_group_nav_v1';
 export const ATRIL_GROUP_NAV_ACK_STORAGE_KEY = 'atril_group_nav_ack_v1';
@@ -6,6 +10,13 @@ export const ATRIL_ACTIVE_TABS_STORAGE_KEY = 'atril_active_tabs_v1';
 const ACTIVE_TAB_TTL_MS = 15_000;
 const HEARTBEAT_INTERVAL_MS = 4_000;
 const MAX_TRACKED_NONCES = 50;
+
+export interface SingleTabClaimMessage {
+  type: 'CLAIM_ACTIVE_TAB';
+  tabId: string;
+  instanceId: string;
+  ts: number;
+}
 
 export interface GroupNavOpenMessage {
   type: 'OPEN_GROUP';
@@ -32,6 +43,7 @@ interface ActiveTabEntry {
 }
 
 let inMemoryTabId: string | null = null;
+let inMemoryInstanceId: string | null = null;
 
 function createUniqueId(prefix: string): string {
   try {
@@ -45,22 +57,57 @@ function createUniqueId(prefix: string): string {
 }
 
 /**
- * Generates an in-memory per-window tab identifier so two open tabs never collide,
- * even if the browser duplicates sessionStorage across tabs.
+ * Reads or creates the per-tab ID stored in sessionStorage.tabId (preserving ID across same-tab reloads
+ * while giving every new tab a distinct identifier).
  */
-export function getCurrentTabId(): string {
+export function getOrCreateSessionTabId(): string {
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const existing = sessionStorage.getItem(ATRIL_TAB_ID_SESSION_KEY);
+      if (existing && existing.trim()) {
+        inMemoryTabId = existing;
+        return existing;
+      }
+      const next = createUniqueId('tab');
+      sessionStorage.setItem(ATRIL_TAB_ID_SESSION_KEY, next);
+      inMemoryTabId = next;
+      return next;
+    } catch {
+      // ignore storage errors
+    }
+  }
   if (!inMemoryTabId) {
     inMemoryTabId = createUniqueId('tab');
   }
   return inMemoryTabId;
 }
 
+function getCurrentInstanceId(): string {
+  if (!inMemoryInstanceId) {
+    inMemoryInstanceId = createUniqueId('inst');
+  }
+  return inMemoryInstanceId;
+}
+
+/**
+ * Generates an in-memory per-window tab identifier so two open tabs never collide,
+ * even if the browser duplicates sessionStorage across tabs.
+ */
+export function getCurrentTabId(): string {
+  if (!inMemoryTabId) {
+    inMemoryTabId = getOrCreateSessionTabId();
+  }
+  return inMemoryTabId;
+}
+
 export function resetCurrentTabIdForTests(): void {
   inMemoryTabId = null;
+  inMemoryInstanceId = null;
 }
 
 export function isGroupNavStorageKey(key: string | null | undefined): boolean {
   return (
+    key === ATRIL_ACTIVE_TAB_ID_KEY ||
     key === ATRIL_GROUP_NAV_STORAGE_KEY ||
     key === ATRIL_GROUP_NAV_ACK_STORAGE_KEY ||
     key === ATRIL_ACTIVE_TABS_STORAGE_KEY
@@ -357,3 +404,138 @@ export async function handoffGroupNavigationToExistingTab(params: {
     postViaChannelAndStorage(channel, ATRIL_GROUP_NAV_STORAGE_KEY, openMsg);
   });
 }
+
+function createSingleTabBroadcastChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === 'undefined') return null;
+  try {
+    return new BroadcastChannel(ATRIL_SINGLE_TAB_CHANNEL_NAME);
+  } catch {
+    return null;
+  }
+}
+
+export function parseSingleTabClaimMessage(raw: unknown): SingleTabClaimMessage | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    rec.type === 'CLAIM_ACTIVE_TAB' &&
+    typeof rec.tabId === 'string' &&
+    rec.tabId.trim() &&
+    typeof rec.instanceId === 'string'
+  ) {
+    return {
+      type: 'CLAIM_ACTIVE_TAB',
+      tabId: rec.tabId,
+      instanceId: rec.instanceId,
+      ts: typeof rec.ts === 'number' ? rec.ts : Date.now(),
+    };
+  }
+  return null;
+}
+
+export function claimActiveTabLock(existingChannel?: BroadcastChannel | null): string {
+  const myTabId = getOrCreateSessionTabId();
+  const myInstanceId = getCurrentInstanceId();
+
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(ATRIL_ACTIVE_TAB_ID_KEY, myTabId);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  const msg: SingleTabClaimMessage = {
+    type: 'CLAIM_ACTIVE_TAB',
+    tabId: myTabId,
+    instanceId: myInstanceId,
+    ts: Date.now(),
+  };
+
+  const ch = existingChannel ?? createSingleTabBroadcastChannel();
+  if (ch) {
+    try {
+      ch.postMessage(msg);
+    } catch {
+      // ignore
+    }
+    if (!existingChannel) {
+      try {
+        ch.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return myTabId;
+}
+
+export function isCurrentTabActiveLock(): boolean {
+  if (typeof localStorage === 'undefined') return true;
+  const myTabId = getOrCreateSessionTabId();
+  try {
+    const activeId = localStorage.getItem(ATRIL_ACTIVE_TAB_ID_KEY);
+    return !activeId || activeId === myTabId;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * WhatsApp Web-style single-tab coordinator:
+ * - Stores a per-tab identifier in `sessionStorage.tabId`
+ * - Claims `localStorage.atril_active_tab_id` immediately on start and when reclaiming
+ * - Broadcasts `CLAIM_ACTIVE_TAB` over `BroadcastChannel('atril_single_tab')`
+ * - Notifies `onTakeover` immediately whenever another tab claims active control
+ */
+export function startSingleTabGuard(params: {
+  onTakeover: (newActiveTabId: string) => void;
+}): { claim: () => string; stop: () => void } {
+  if (typeof window === 'undefined') {
+    return {
+      claim: () => getOrCreateSessionTabId(),
+      stop: () => {},
+    };
+  }
+
+  const myTabId = getOrCreateSessionTabId();
+  const myInstanceId = getCurrentInstanceId();
+  const channel = createSingleTabBroadcastChannel();
+
+  const onChannelMessage = (event: MessageEvent) => {
+    const msg = parseSingleTabClaimMessage(event.data);
+    if (!msg) return;
+    if (msg.tabId === myTabId && msg.instanceId === myInstanceId) return;
+    params.onTakeover(msg.tabId);
+  };
+
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== ATRIL_ACTIVE_TAB_ID_KEY || !event.newValue) return;
+    if (event.newValue !== myTabId) {
+      params.onTakeover(event.newValue);
+    }
+  };
+
+  channel?.addEventListener('message', onChannelMessage);
+  window.addEventListener('storage', onStorage);
+
+  const claim = (): string => {
+    return claimActiveTabLock(channel);
+  };
+
+  claim();
+
+  const stop = () => {
+    channel?.removeEventListener('message', onChannelMessage);
+    try {
+      channel?.close();
+    } catch {
+      // ignore
+    }
+    window.removeEventListener('storage', onStorage);
+  };
+
+  return { claim, stop };
+}
+
