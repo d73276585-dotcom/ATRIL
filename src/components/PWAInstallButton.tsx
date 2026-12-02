@@ -7,10 +7,12 @@ interface PWAInstallButtonProps {
 }
 
 export function PWAInstallButton({ compact = false }: PWAInstallButtonProps) {
-  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const { isInstallable, isInstalled, isIOS, isMobileOrTablet, install } =
+    usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  if (isInstalled) {
+  // Show only on mobile/tablet devices and hide permanently once installed
+  if (isInstalled || !isMobileOrTablet) {
     return null;
   }
 
@@ -19,16 +21,16 @@ export function PWAInstallButton({ compact = false }: PWAInstallButtonProps) {
       <button
         type="button"
         onClick={() => void install()}
-        aria-label="Instalar aplicación Atril"
+        aria-label="Instalar App Atril"
         title="Instalar Atril en este dispositivo"
         className={
           compact
-            ? 'bg-blue-600 hover:bg-blue-500 border border-blue-500/60 text-white h-8 sm:h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition shadow-sm flex items-center justify-center gap-1 shrink-0 cursor-pointer'
-            : 'inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500/60 px-3 py-2 text-xs font-bold text-white shadow transition-colors shrink-0 cursor-pointer'
+            ? 'bg-blue-600 hover:bg-blue-500 border border-blue-500/60 text-white h-8 sm:h-9 px-2 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold transition shadow-sm flex items-center justify-center gap-1 sm:gap-1.5 shrink-0 cursor-pointer whitespace-nowrap'
+            : 'inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 border border-blue-500/60 px-3 py-2 text-xs font-bold text-white shadow transition-colors shrink-0 cursor-pointer whitespace-nowrap'
         }
       >
         <Download className="h-3.5 w-3.5 shrink-0" />
-        <span className={compact ? 'hidden sm:inline' : ''}>Instalar</span>
+        <span>Instalar App</span>
       </button>
     );
   }
@@ -39,16 +41,16 @@ export function PWAInstallButton({ compact = false }: PWAInstallButtonProps) {
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          aria-label="Instalar Atril en iPhone o iPad"
+          aria-label="Instalar App Atril en iPhone o iPad"
           title="Instalar Atril en iOS"
           className={
             compact
-              ? 'bg-blue-50 dark:bg-blue-600/20 hover:bg-blue-100 dark:hover:bg-blue-600/35 border border-blue-200 dark:border-blue-500/40 text-blue-700 dark:text-blue-300 h-8 sm:h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition shadow-sm flex items-center justify-center gap-1 shrink-0 cursor-pointer'
-              : 'inline-flex items-center justify-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-500/40 bg-blue-50 dark:bg-blue-600/20 px-3 py-2 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-600/35 transition-colors shrink-0 cursor-pointer'
+              ? 'bg-blue-50 dark:bg-blue-600/20 hover:bg-blue-100 dark:hover:bg-blue-600/35 border border-blue-200 dark:border-blue-500/40 text-blue-700 dark:text-blue-300 h-8 sm:h-9 px-2 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold transition shadow-sm flex items-center justify-center gap-1 sm:gap-1.5 shrink-0 cursor-pointer whitespace-nowrap'
+              : 'inline-flex items-center justify-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-500/40 bg-blue-50 dark:bg-blue-600/20 px-3 py-2 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-600/35 transition-colors shrink-0 cursor-pointer whitespace-nowrap'
           }
         >
           <Download className="h-3.5 w-3.5 shrink-0" />
-          <span className={compact ? 'hidden sm:inline' : ''}>Instalar</span>
+          <span>Instalar App</span>
         </button>
 
         {showIOSGuide && (

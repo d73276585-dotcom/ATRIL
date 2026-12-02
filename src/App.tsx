@@ -5527,6 +5527,10 @@ export default function App() {
           onReconnectGoogle={() => {
             void handleGoogleSignIn({ allowRedirect: true });
           }}
+          onClearError={() => {
+            setHubError(null);
+            setAuthError(null);
+          }}
         />
       )}
 

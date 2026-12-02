@@ -1,5 +1,4 @@
 import { Moon, Music2, ShieldCheck, Sun } from 'lucide-react';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface GoogleConnectScreenProps {
   isConnecting: boolean;
@@ -97,7 +96,6 @@ export function GoogleConnectScreen({
               </span>
             </div>
           </button>
-          <PWAInstallButton />
         </div>
 
         <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800/80">

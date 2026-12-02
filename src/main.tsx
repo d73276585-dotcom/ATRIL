@@ -2,7 +2,10 @@ import {createRoot} from 'react-dom/client';
 import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import {ErrorBoundary} from './components/ErrorBoundary.tsx';
+import {initGlobalPWAInstallListeners} from './hooks/usePWAInstall.ts';
 import './index.css';
+
+initGlobalPWAInstallListeners();
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   try {

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowRight,
   FolderPlus,
@@ -43,6 +43,7 @@ interface ModeHubScreenProps {
   onConnectGoogle: () => void;
   needsGoogleReconnect?: boolean;
   onReconnectGoogle?: () => void;
+  onClearError?: () => void;
 }
 
 export function ModeHubScreen({
@@ -69,6 +70,7 @@ export function ModeHubScreen({
   onConnectGoogle,
   needsGoogleReconnect = false,
   onReconnectGoogle,
+  onClearError,
 }: ModeHubScreenProps) {
   const shortUserName = formatShortPersonName(userName) || userEmail || '';
   const [activeModal, setActiveModal] = useState<'none' | 'create' | 'join'>('none');
@@ -76,31 +78,50 @@ export function ModeHubScreen({
   const [joinLink, setJoinLink] = useState('');
   const [joinName, setJoinName] = useState(defaultMemberName || shortUserName || '');
 
+  useEffect(() => {
+    if (activeModal !== 'join') {
+      setJoinLink('');
+    }
+  }, [activeModal]);
+
+  const openJoinModal = () => {
+    setJoinLink('');
+    setJoinName(defaultMemberName || shortUserName || '');
+    onClearError?.();
+    setActiveModal('join');
+  };
+
+  const closeJoinModal = () => {
+    setJoinLink('');
+    onClearError?.();
+    setActiveModal('none');
+  };
+
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors">
       <div className="mx-auto w-full max-w-5xl p-3 sm:p-5 flex-1 flex flex-col">
         {/* Unified ATRIL Header (Music Note here opens License & Activation Info) */}
-        <header className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3.5 rounded-2xl shadow-lg flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-2.5 sm:p-3.5 rounded-2xl shadow-lg flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={onOpenLicenseInfo}
               aria-label="Ver estado de activación y soporte"
               title="Estado de activación y contacto"
-              className="p-2.5 bg-blue-600 hover:bg-blue-500 rounded-xl shadow text-white shrink-0 transition-transform hover:scale-105 cursor-pointer"
+              className="p-2 sm:p-2.5 bg-blue-600 hover:bg-blue-500 rounded-xl shadow text-white shrink-0 transition-transform hover:scale-105 cursor-pointer"
             >
               <Music2 className="h-4 w-4" />
             </button>
             <div className="min-w-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate">
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                <span className="font-display text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 shrink-0 whitespace-nowrap">
                   ATRIL
                 </span>
                 <span
                   role="status"
                   aria-label={isOnline ? 'Conectado' : 'Modo Offline'}
                   title={isOnline ? 'Conectado a internet' : 'Modo Offline'}
-                  className={`inline-block w-2.5 h-2.5 rounded-full shrink-0 ${
+                  className={`inline-block w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full shrink-0 ${
                     isOnline
                       ? 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.75)]'
                       : 'bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.75)]'
@@ -108,14 +129,14 @@ export function ModeHubScreen({
                 />
               </div>
               {shortUserName && (
-                <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 block truncate max-w-[200px] sm:max-w-[280px] uppercase">
+                <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 block truncate max-w-[120px] sm:max-w-[280px] uppercase">
                   {shortUserName}
                 </span>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
             <PWAInstallButton compact />
             <button
               type="button"
@@ -127,7 +148,7 @@ export function ModeHubScreen({
                   ? `Sincronizar con Google Drive (${userEmail})`
                   : 'Sincronizar con Google Drive'
               }
-              className={`flex h-9 w-9 items-center justify-center rounded-xl border transition-colors shrink-0 disabled:opacity-60 ${
+              className={`flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl border transition-colors shrink-0 disabled:opacity-60 ${
                 !hasLiveToken || hasPendingSync
                   ? 'border-blue-500/60 bg-blue-600 text-white hover:bg-blue-500 shadow'
                   : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sky-600 dark:text-sky-400 hover:bg-slate-100 dark:hover:bg-slate-700'
@@ -141,7 +162,7 @@ export function ModeHubScreen({
               onClick={onToggleFullscreen}
               aria-label={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
               title={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
-              className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors shrink-0"
+              className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors shrink-0"
             >
               {isFullscreen ? (
                 <Minimize2 className="h-4 w-4" />
@@ -155,7 +176,7 @@ export function ModeHubScreen({
               onClick={onToggleTheme}
               aria-label={isDark ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
               title={isDark ? 'Modo Día' : 'Modo Nocturno'}
-              className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors shrink-0"
+              className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors shrink-0"
             >
               {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
@@ -278,7 +299,7 @@ export function ModeHubScreen({
                 <button
                   type="button"
                   disabled={isLoadingAction}
-                  onClick={() => setActiveModal('join')}
+                  onClick={openJoinModal}
                   className="group text-left rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-500 p-5 transition-all flex flex-col justify-between min-h-[185px] shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-60"
                 >
                   <div>
@@ -456,7 +477,7 @@ export function ModeHubScreen({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setActiveModal('none')}
+                      onClick={closeJoinModal}
                       aria-label="Cerrar ventana"
                       className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
                     >
@@ -470,11 +491,16 @@ export function ModeHubScreen({
 
                   <form
                     className="mt-4 space-y-3.5"
+                    autoComplete="off"
                     onSubmit={(e) => {
                       e.preventDefault();
-                      if (joinLink.trim()) {
+                      const cleanedLink = joinLink.trim();
+                      const cleanedName = joinName.trim() || undefined;
+                      if (cleanedLink) {
+                        setJoinLink('');
+                        onClearError?.();
                         setActiveModal('none');
-                        onJoinGroup(joinLink.trim(), joinName.trim() || undefined);
+                        onJoinGroup(cleanedLink, cleanedName);
                       }
                     }}
                   >
@@ -489,7 +515,17 @@ export function ModeHubScreen({
                         <User className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
                         <input
                           id="join-member-name"
+                          name="atril_join_member_nohist"
                           type="text"
+                          autoComplete="off"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          aria-autocomplete="none"
+                          data-lpignore="true"
+                          data-1p-ignore="true"
+                          data-bwignore="true"
+                          data-form-type="other"
                           value={joinName}
                           onChange={(e) => setJoinName(e.target.value)}
                           placeholder="Ej. Carlos (Guitarra)"
@@ -509,9 +545,19 @@ export function ModeHubScreen({
                         <Link2 className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
                         <input
                           id="join-group-link"
+                          name="atril_join_link_nohist"
                           type="text"
                           required
                           autoFocus
+                          autoComplete="off"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          aria-autocomplete="none"
+                          data-lpignore="true"
+                          data-1p-ignore="true"
+                          data-bwignore="true"
+                          data-form-type="other"
                           value={joinLink}
                           onChange={(e) => setJoinLink(e.target.value)}
                           placeholder="Pega el enlace compartido o ID de hoja..."
@@ -523,7 +569,7 @@ export function ModeHubScreen({
                     <div className="flex items-center justify-end gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => setActiveModal('none')}
+                        onClick={closeJoinModal}
                         className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 py-2 text-xs font-bold text-slate-700 dark:text-slate-200"
                       >
                         Cancelar

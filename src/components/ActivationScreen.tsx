@@ -16,7 +16,6 @@ import {
 } from '../utils/activation';
 import { activateDeviceViaAppsScript } from '../services/googleSheetsPublic';
 import { buildWhatsAppActivationUrl } from '../utils/correlativeOrder';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface ActivationScreenProps {
   deviceId: string;
@@ -124,7 +123,6 @@ export function ActivationScreen({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <PWAInstallButton compact />
             <button
               type="button"
               onClick={onToggleTheme}
