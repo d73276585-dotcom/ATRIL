@@ -13,6 +13,7 @@ import {
 import {
   buildGroupInviteUrl,
   fetchRemoteSupportConfig,
+  verifyLicenseViaAppsScript,
 } from './services/googleSheetsPublic';
 import {
   listGroupJoinsFromSharedStore,
@@ -100,6 +101,7 @@ import {
   isLocalPendingGroupId,
   isUserOwnerOfGroup,
   mergeJoinedDeviceLists,
+  normalizeActivationCode,
   removeSingerFromWorkspaceLocalStorage,
   upsertJoinedDeviceEntry,
   verifyDeviceCodeForAccountAndDevice,
@@ -177,6 +179,7 @@ export default function App() {
   const [supportPhone, setSupportPhone] = useState<string>(() =>
     getCachedSupportPhone().digits
   );
+  const [activationNotice, setActivationNotice] = useState<string | null>(null);
 
   // Google Auth + permanent account binding per device (token kept strictly in memory via firebaseAuth.ts)
   const [boundAccount, setBoundAccount] = useState<BoundGoogleAccount | null>(() =>
@@ -361,6 +364,87 @@ export default function App() {
       .catch(() => {});
   }, []);
 
+  const revalidateLocalLicenseInBackground = useCallback(
+    async (trigger: 'startup' | 'visibility' | 'online') => {
+      if (isTabSupersededRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+      const saved = loadSavedActivation();
+      if (!saved?.activated) return;
+
+      const storedCode = normalizeActivationCode(saved.codigo || saved.requestCode || '');
+      if (!storedCode) return;
+      if (deviceIdRef.current && saved.deviceId !== deviceIdRef.current) return;
+
+      const result = await verifyLicenseViaAppsScript({
+        code: storedCode,
+        minIntervalMs: trigger === 'visibility' ? 2_000 : 0,
+      });
+
+      if (isTabSupersededRef.current) return;
+      if (result.outcome !== 'revoked') return;
+
+      // Ensure local activation still corresponds to the checked code before revoking
+      const latestSaved = loadSavedActivation();
+      if (!latestSaved?.activated) return;
+      const latestCode = normalizeActivationCode(
+        latestSaved.codigo || latestSaved.requestCode || ''
+      );
+      if (latestCode !== storedCode) return;
+
+      clearActivationRecord();
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      latestPendingSnapshotRef.current = null;
+      activeWorkspaceKeyRef.current = '';
+
+      const targetEmail = (
+        boundAccountRef.current?.email ||
+        latestSaved.email ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+      const serverReason =
+        result.reason ||
+        'Tu código de activación fue eliminado o revocado por el administrador.';
+
+      setIsActivated(false);
+      setIsSyncing(false);
+      setLicenseModalOpen(false);
+      setShareModalOpen(false);
+      setImportPersonalModalOpen(false);
+      setConfirmDialog((prev) => ({ ...prev, isOpen: false }));
+      setSession(null);
+      setWorkspaceSyncNotice(null);
+      setHubError(null);
+      setGeneratedCode((prev) => prev || storedCode);
+
+      if (targetEmail) {
+        setPendingEmail(targetEmail);
+        if (deviceIdRef.current) {
+          void deriveDeviceCode(targetEmail, deviceIdRef.current)
+            .then((derived) => {
+              if (!isTabSupersededRef.current) {
+                setGeneratedCode(derived);
+                saveLastRequestCode(derived);
+              }
+            })
+            .catch(() => {});
+        }
+        setActivationNotice(serverReason);
+        setStage('activation');
+      } else {
+        setActivationNotice(serverReason);
+        setAuthError(serverReason);
+        setStage('google-connect');
+      }
+    },
+    []
+  );
+
   const evictDeletedGroupForMember = useCallback(
     (sheetId: string, customMessage?: string) => {
       const cleanId = sheetId.trim();
@@ -397,13 +481,14 @@ export default function App() {
     [cleanSharedGroupUrlInSameTab]
   );
 
-  // Track online / offline connectivity live and trigger background upload + support config refresh on reconnect
+  // Track online / offline connectivity live and trigger background upload + support config + license revalidation on reconnect
   useEffect(() => {
     const onOnline = () => {
       setIsOnline(true);
       if (isTabSupersededRef.current) return;
       reconnectRetryAttemptRef.current = 0;
       refreshSupportPhoneInBackground(1_000);
+      void revalidateLocalLicenseInBackground('online');
       if (stageRef.current === 'hub' || stageRef.current === 'workspace') {
         void runAutoBackgroundSyncRef.current(false);
       }
@@ -417,7 +502,21 @@ export default function App() {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [refreshSupportPhoneInBackground]);
+  }, [refreshSupportPhoneInBackground, revalidateLocalLicenseInBackground]);
+
+  // Background license revalidation when returning to the app/tab via visibilitychange
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (isTabSupersededRef.current) return;
+      if (document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void revalidateLocalLicenseInBackground('visibility');
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [revalidateLocalLicenseInBackground]);
 
   // Single-tab lock (WhatsApp Web style): new tab or link claim supersedes older open tabs & pauses all background sync/queries
   useEffect(() => {
@@ -1643,6 +1742,7 @@ export default function App() {
           hydrateStorageFromIdb().catch(() => {}),
         ]);
         if (!mounted) return;
+        deviceIdRef.current = devId;
         setDeviceId(devId);
         setBoundAccount(loadedBound);
         setExistingGroups(loadOwnedGroupsCache());
@@ -1770,9 +1870,11 @@ export default function App() {
               sharedGroupParam &&
               (await tryOpenPendingSharedGroup(sharedGroupParam, devId, activeBound, tok))
             ) {
+              void revalidateLocalLicenseInBackground('startup');
               return;
             }
             if (mounted) setStage('hub');
+            void revalidateLocalLicenseInBackground('startup');
             return;
           }
 
@@ -1802,9 +1904,11 @@ export default function App() {
           sharedGroupParam &&
           (await tryOpenPendingSharedGroup(sharedGroupParam, devId, loadedBound, tok))
         ) {
+          void revalidateLocalLicenseInBackground('startup');
           return;
         }
         if (mounted) setStage('hub');
+        void revalidateLocalLicenseInBackground('startup');
         return;
       }
 
@@ -2622,15 +2726,19 @@ export default function App() {
       .trim()
       .toLowerCase();
 
+    const normalizedCode = normalizeActivationCode(deviceCode);
+    setActivationNotice(null);
+
     saveActivationRecord({
       deviceId,
-      requestCode: deviceCode,
+      requestCode: normalizedCode,
+      codigo: normalizedCode,
       email: activeEmail || undefined,
       activated: true,
       activatedAt: usedAt || new Date().toISOString(),
     });
-    saveLastRequestCode(deviceCode);
-    setGeneratedCode(deviceCode);
+    saveLastRequestCode(normalizedCode);
+    setGeneratedCode(normalizedCode);
 
     if (activeEmail && (!boundAccount || boundAccount.email.toLowerCase() !== activeEmail)) {
       const lockedAccount: BoundGoogleAccount = {
@@ -5456,6 +5564,8 @@ export default function App() {
           userEmail={pendingEmail || boundAccount?.email || googleUser?.email || ''}
           generatedCode={generatedCode}
           supportPhone={supportPhone}
+          externalError={activationNotice}
+          onClearExternalError={() => setActivationNotice(null)}
           isDark={isDark}
           onToggleTheme={() => setIsDark((d) => !d)}
           onActivated={(payload) => {

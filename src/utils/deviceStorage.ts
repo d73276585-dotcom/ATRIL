@@ -5,7 +5,7 @@ import type {
   SavedJoinedGroup,
 } from '../types/repertoire';
 import type { DriveSheetSummary } from '../services/googleWorkspace';
-import { dedupeGroupSummaries } from './activation';
+import { dedupeGroupSummaries, normalizeActivationCode } from './activation';
 
 const DEVICE_ID_KEY = 'acordecloud_device_id_v1';
 const REQUEST_CODE_KEY = 'acordecloud_request_code_v1';
@@ -358,13 +358,25 @@ export function saveLastRequestCode(requestCode: string): void {
   void writeIdbStore(META_STORE_NAME, REQUEST_CODE_KEY, requestCode);
 }
 
+function normalizeActivationRecord(record: ActivationRecord): ActivationRecord {
+  const normalizedCodigo = normalizeActivationCode(
+    record.codigo || record.requestCode || ''
+  );
+  return {
+    ...record,
+    requestCode: normalizedCodigo,
+    codigo: normalizedCodigo,
+  };
+}
+
 export function loadSavedActivation(): ActivationRecord | null {
   try {
     const raw = localStorage.getItem(ACTIVATION_RECORD_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as ActivationRecord;
-    if (parsed && parsed.activated && parsed.deviceId && parsed.requestCode) {
-      return parsed;
+    const rawCode = parsed?.codigo || parsed?.requestCode;
+    if (parsed && parsed.activated && parsed.deviceId && rawCode) {
+      return normalizeActivationRecord(parsed);
     }
     return null;
   } catch {
@@ -382,13 +394,16 @@ export async function loadSavedActivationAsync(): Promise<ActivationRecord | nul
     const rawIdb = await readIdbStore(META_STORE_NAME, ACTIVATION_RECORD_KEY);
     if (!rawIdb) return null;
     const parsed = JSON.parse(rawIdb) as ActivationRecord;
-    if (parsed && parsed.activated && parsed.deviceId && parsed.requestCode) {
+    const rawCode = parsed?.codigo || parsed?.requestCode;
+    if (parsed && parsed.activated && parsed.deviceId && rawCode) {
+      const normalized = normalizeActivationRecord(parsed);
+      const serialized = JSON.stringify(normalized);
       try {
-        localStorage.setItem(ACTIVATION_RECORD_KEY, rawIdb);
+        localStorage.setItem(ACTIVATION_RECORD_KEY, serialized);
       } catch {
         // ignore
       }
-      return parsed;
+      return normalized;
     }
     return null;
   } catch {
@@ -397,7 +412,7 @@ export async function loadSavedActivationAsync(): Promise<ActivationRecord | nul
 }
 
 export function saveActivationRecord(record: ActivationRecord): void {
-  const serialized = JSON.stringify(record);
+  const serialized = JSON.stringify(normalizeActivationRecord(record));
   try {
     localStorage.setItem(ACTIVATION_RECORD_KEY, serialized);
   } catch {

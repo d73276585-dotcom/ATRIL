@@ -22,6 +22,8 @@ interface ActivationScreenProps {
   userEmail: string;
   generatedCode: string;
   supportPhone?: string;
+  externalError?: string | null;
+  onClearExternalError?: () => void;
   isDark: boolean;
   onToggleTheme: () => void;
   onActivated: (payload: {
@@ -36,6 +38,8 @@ export function ActivationScreen({
   userEmail,
   generatedCode,
   supportPhone,
+  externalError,
+  onClearExternalError,
   isDark,
   onToggleTheme,
   onActivated,
@@ -45,6 +49,7 @@ export function ActivationScreen({
   const [copied, setCopied] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const visibleError = errorMsg || externalError || null;
 
   const handleCopy = async () => {
     try {
@@ -60,6 +65,7 @@ export function ActivationScreen({
 
   const handleVerify = async () => {
     setErrorMsg(null);
+    onClearExternalError?.();
     const cleanedCode = normalizeActivationCode(inputCode);
 
     setIsVerifying(true);
@@ -233,12 +239,12 @@ export function ActivationScreen({
             </div>
           </div>
 
-          {errorMsg && (
+          {visibleError && (
             <div
               role="alert"
               className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/50 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-200"
             >
-              {errorMsg}
+              {visibleError}
             </div>
           )}
         </div>

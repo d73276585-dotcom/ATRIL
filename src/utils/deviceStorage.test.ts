@@ -2,14 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addPendingTrashGroupId,
+  clearActivationRecord,
   clearCachedDriveToken,
   getPendingSyncGroupIds,
   hasPendingCloudSync,
   loadCachedDriveToken,
   loadOwnedGroupsCache,
   loadPendingTrashGroupIds,
+  loadSavedActivation,
   removeGroupCache,
   removePendingTrashGroupId,
+  saveActivationRecord,
   saveCachedDriveToken,
   saveGroupCache,
   saveOwnedGroupsCache,
@@ -172,5 +175,60 @@ test('getPendingSyncGroupIds detects dirty cached group IDs even outside ownedGr
   removeGroupCache('grp_offline_created_1');
   removeGroupCache('demo-group-sheet-999');
   assert.equal(hasPendingCloudSync(), false);
+});
+
+test('saveActivationRecord normalizes codigo in localStorage alongside activated state and clearActivationRecord removes it', () => {
+  const originalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const store = new Map<string, string>();
+  (globalThis as { localStorage?: Storage }).localStorage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+
+  try {
+    clearActivationRecord();
+    saveActivationRecord({
+      deviceId: 'DEV-TEST-0001',
+      email: 'user@gmail.com',
+      requestCode: '  atr-k7m2-p9x4  ',
+      activated: true,
+      activatedAt: '2026-12-02T10:00:00.000Z',
+    });
+
+    const rawStored = store.get(WORKSPACE_STORAGE_KEYS.ACTIVATION_RECORD_KEY);
+    assert.ok(rawStored);
+    const parsedStored = JSON.parse(rawStored) as {
+      codigo?: string;
+      activated?: boolean;
+    };
+    assert.equal(parsedStored.activated, true);
+    assert.equal(parsedStored.codigo, 'ATR-K7M2-P9X4');
+
+    const loaded = loadSavedActivation();
+    assert.ok(loaded);
+    assert.equal(loaded.activated, true);
+    assert.equal(loaded.codigo, 'ATR-K7M2-P9X4');
+    assert.equal(loaded.requestCode, 'ATR-K7M2-P9X4');
+
+    clearActivationRecord();
+    assert.equal(loadSavedActivation(), null);
+    assert.equal(store.get(WORKSPACE_STORAGE_KEYS.ACTIVATION_RECORD_KEY), undefined);
+  } finally {
+    if (originalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = originalStorage;
+    }
+  }
 });
 

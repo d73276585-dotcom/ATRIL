@@ -79,6 +79,7 @@ export interface ActivationRecord {
   deviceId: string;
   email?: string;
   requestCode: string;
+  codigo?: string;
   activated: boolean;
   activatedAt?: string;
   sheetRowInfo?: string;

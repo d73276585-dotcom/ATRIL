@@ -24,6 +24,7 @@ import {
   deriveDeviceCode,
   verifyDeviceCodeForAccountAndDevice,
   evaluateAppsScriptActivationResponse,
+  evaluateVerifyLicenseResponse,
   getLockedAccountMessage,
   isUserOwnerOfGroup,
   excludeOwnerEntriesFromJoinedDevices,
@@ -558,5 +559,39 @@ test('isUserOwnerOfGroup and excludeOwnerEntriesFromJoinedDevices prevent counti
   );
   assert.equal(filtered.length, 1);
   assert.equal(filtered[0].deviceId, 'DEV-GUEST-1');
+});
+
+test('evaluateVerifyLicenseResponse distinguishes explicit revocation from inconclusive/network responses', () => {
+  assert.deepEqual(
+    evaluateVerifyLicenseResponse({ authorized: true, status: 'USADO' }),
+    { outcome: 'authorized', status: 'USADO', reason: undefined }
+  );
+
+  assert.deepEqual(
+    evaluateVerifyLicenseResponse({
+      authorized: false,
+      status: 'REVOKED',
+      reason: 'El código fue eliminado de la hoja de licencias.',
+    }),
+    {
+      outcome: 'revoked',
+      status: 'REVOKED',
+      reason: 'El código fue eliminado de la hoja de licencias.',
+    }
+  );
+
+  const fallbackRevoked = evaluateVerifyLicenseResponse({ authorized: false });
+  assert.equal(fallbackRevoked.outcome, 'revoked');
+  assert.equal(fallbackRevoked.status, 'REVOKED');
+  assert.ok((fallbackRevoked.reason || '').length > 10);
+
+  // Ambiguous or malformed responses must never trigger revocation
+  assert.deepEqual(evaluateVerifyLicenseResponse(null), { outcome: 'inconclusive' });
+  assert.deepEqual(evaluateVerifyLicenseResponse('<html>Error</html>'), {
+    outcome: 'inconclusive',
+  });
+  assert.deepEqual(evaluateVerifyLicenseResponse({ ok: true }), {
+    outcome: 'inconclusive',
+  });
 });
 

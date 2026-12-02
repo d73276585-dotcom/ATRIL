@@ -2,10 +2,12 @@ import {
   ACTIVATION_SPREADSHEET_ID,
   encodeGroupShareToken,
   evaluateAppsScriptActivationResponse,
+  evaluateVerifyLicenseResponse,
   formatGroupDisplayName,
   GAS_WEB_APP_URL,
   normalizeActivationCode,
   type AppsScriptActivationResult,
+  type LicenseRevalidationResult,
 } from '../utils/activation';
 import {
   getCachedSupportPhone,
@@ -268,4 +270,116 @@ export async function fetchRemoteSupportConfig(options?: {
   })();
 
   return inFlightConfigPromise;
+}
+
+let inFlightVerifyLicensePromise: Promise<LicenseRevalidationResult> | null = null;
+let inFlightVerifyLicenseCode: string | null = null;
+let inFlightVerifyLicenseToken: symbol | null = null;
+let lastVerifyLicenseAtMs = 0;
+let lastVerifyLicenseCode: string | null = null;
+let lastVerifyLicenseResult: LicenseRevalidationResult | null = null;
+
+export function resetLicenseVerifyStateForTests(): void {
+  inFlightVerifyLicensePromise = null;
+  inFlightVerifyLicenseCode = null;
+  inFlightVerifyLicenseToken = null;
+  lastVerifyLicenseAtMs = 0;
+  lastVerifyLicenseCode = null;
+  lastVerifyLicenseResult = null;
+}
+
+/**
+ * Revalida en segundo plano la licencia guardada consultando
+ * ?action=verifyLicense&codigo=CODIGO_GUARDADO.
+ * Nunca lanza excepciones ni revoca la licencia si falla la red o está sin conexión.
+ */
+export async function verifyLicenseViaAppsScript(params: {
+  code: string;
+  minIntervalMs?: number;
+}): Promise<LicenseRevalidationResult> {
+  const cleanCode = normalizeActivationCode(params.code || '');
+  if (!cleanCode) {
+    return { outcome: 'inconclusive' };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { outcome: 'inconclusive' };
+  }
+
+  if (inFlightVerifyLicensePromise && inFlightVerifyLicenseCode === cleanCode) {
+    return inFlightVerifyLicensePromise;
+  }
+
+  const minIntervalMs = params.minIntervalMs ?? 0;
+  if (
+    minIntervalMs > 0 &&
+    lastVerifyLicenseCode === cleanCode &&
+    lastVerifyLicenseResult &&
+    lastVerifyLicenseResult.outcome !== 'inconclusive' &&
+    lastVerifyLicenseAtMs > 0 &&
+    Date.now() - lastVerifyLicenseAtMs < minIntervalMs
+  ) {
+    return lastVerifyLicenseResult;
+  }
+
+  const requestToken = Symbol('verifyLicense');
+  inFlightVerifyLicenseCode = cleanCode;
+  inFlightVerifyLicenseToken = requestToken;
+  const runPromise = (async (): Promise<LicenseRevalidationResult> => {
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => {
+          controller.abort();
+        }, 6_000)
+      : null;
+
+    try {
+      const verifyUrl = new URL(GAS_WEB_APP_URL);
+      verifyUrl.searchParams.set('action', 'verifyLicense');
+      verifyUrl.searchParams.set('codigo', cleanCode);
+
+      const res = await fetch(verifyUrl.toString(), {
+        method: 'GET',
+        mode: 'cors',
+        redirect: 'follow',
+        cache: 'no-store',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!res.ok) {
+        return { outcome: 'inconclusive' };
+      }
+
+      const rawText = await res.text();
+      if (!rawText || !rawText.trim()) {
+        return { outcome: 'inconclusive' };
+      }
+
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return { outcome: 'inconclusive' };
+      }
+
+      const evaluated = evaluateVerifyLicenseResponse(parsed);
+      if (evaluated.outcome !== 'inconclusive') {
+        lastVerifyLicenseAtMs = Date.now();
+        lastVerifyLicenseCode = cleanCode;
+        lastVerifyLicenseResult = evaluated;
+      }
+      return evaluated;
+    } catch {
+      return { outcome: 'inconclusive' };
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (inFlightVerifyLicenseToken === requestToken) {
+        inFlightVerifyLicensePromise = null;
+        inFlightVerifyLicenseCode = null;
+        inFlightVerifyLicenseToken = null;
+      }
+    }
+  })();
+
+  inFlightVerifyLicensePromise = runPromise;
+  return runPromise;
 }

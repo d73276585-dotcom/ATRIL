@@ -207,6 +207,57 @@ export function evaluateAppsScriptActivationResponse(
   };
 }
 
+export interface LicenseRevalidationResult {
+  outcome: 'authorized' | 'revoked' | 'inconclusive';
+  status?: string;
+  reason?: string;
+}
+
+/**
+ * Evalúa en segundo plano la respuesta JSON de ?action=verifyLicense&codigo=...:
+ * - Solo si el servidor responde explícitamente authorized: false se revoca la licencia local.
+ * - Respuestas vacías, HTML o malformadas retornan inconclusive para no afectar uso offline.
+ */
+export function evaluateVerifyLicenseResponse(
+  payload: unknown
+): LicenseRevalidationResult {
+  if (!payload || typeof payload !== 'object') {
+    return { outcome: 'inconclusive' };
+  }
+
+  const obj = payload as Record<string, unknown>;
+  const rawStatus =
+    typeof obj.status === 'string' ? obj.status.trim().toUpperCase() : '';
+  const reasonFromServer =
+    typeof obj.reason === 'string' && obj.reason.trim()
+      ? obj.reason.trim()
+      : typeof obj.message === 'string' && obj.message.trim()
+        ? obj.message.trim()
+        : '';
+
+  if (obj.authorized === true) {
+    return {
+      outcome: 'authorized',
+      status: rawStatus || 'USADO',
+      reason: reasonFromServer || undefined,
+    };
+  }
+
+  if (obj.authorized === false) {
+    return {
+      outcome: 'revoked',
+      status: rawStatus || 'REVOKED',
+      reason:
+        reasonFromServer ||
+        (rawStatus === 'REVOKED'
+          ? 'Tu código de activación fue eliminado o revocado por el administrador.'
+          : 'Tu licencia ya no se encuentra autorizada en la hoja de cálculo. Solicita una nueva activación.'),
+    };
+  }
+
+  return { outcome: 'inconclusive' };
+}
+
 // Legacy synchronous helpers retained for device-bound codes & CSV evaluation tests
 function fnv1aHash(input: string): number {
   let hash = 0x811c9dc5;

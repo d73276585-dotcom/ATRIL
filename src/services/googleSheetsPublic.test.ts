@@ -9,7 +9,9 @@ import {
   isDeletedDriveHtml,
   isInvalidSheetCsvResponse,
   probePublicSheetDeleted,
+  resetLicenseVerifyStateForTests,
   resetSupportConfigFetchStateForTests,
+  verifyLicenseViaAppsScript,
 } from './googleSheetsPublic';
 import { extractShareGroupPayload } from '../utils/activation';
 import { getCachedSupportPhone } from '../utils/supportConfig';
@@ -179,6 +181,79 @@ test('isDeletedDriveHtml and probePublicSheetDeleted detect Drive trash and miss
   try {
     assert.equal(await probePublicSheetDeleted('sheet-in-trash'), true);
   } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('verifyLicenseViaAppsScript queries ?action=verifyLicense&codigo=..., detects REVOKED, and stays inconclusive on network/HTTP failures', async () => {
+  const originalFetch = globalThis.fetch;
+  const requestedUrls: string[] = [];
+  let mode: 'authorized' | 'revoked' | 'http500' | 'networkError' | 'invalidJson' =
+    'authorized';
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    requestedUrls.push(String(input));
+    if (mode === 'networkError') {
+      throw new Error('Failed to fetch');
+    }
+    if (mode === 'http500') {
+      return new Response('Server Error', { status: 500 });
+    }
+    if (mode === 'invalidJson') {
+      return new Response('<html>Sign in</html>', { status: 200 });
+    }
+    if (mode === 'revoked') {
+      return new Response(
+        JSON.stringify({
+          authorized: false,
+          status: 'REVOKED',
+          reason: 'Código eliminado por el administrador.',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ authorized: true, status: 'USADO' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    resetLicenseVerifyStateForTests();
+    const okRes = await verifyLicenseViaAppsScript({ code: '  atr-abcd-efgh ' });
+    assert.equal(requestedUrls.length, 1);
+    const parsedUrl = new URL(requestedUrls[0]);
+    assert.equal(parsedUrl.searchParams.get('action'), 'verifyLicense');
+    assert.equal(parsedUrl.searchParams.get('codigo'), 'ATR-ABCD-EFGH');
+    assert.equal(okRes.outcome, 'authorized');
+
+    mode = 'networkError';
+    assert.deepEqual(
+      await verifyLicenseViaAppsScript({ code: 'ATR-ABCD-EFGH' }),
+      { outcome: 'inconclusive' }
+    );
+
+    mode = 'http500';
+    assert.deepEqual(
+      await verifyLicenseViaAppsScript({ code: 'ATR-ABCD-EFGH' }),
+      { outcome: 'inconclusive' }
+    );
+
+    mode = 'invalidJson';
+    assert.deepEqual(
+      await verifyLicenseViaAppsScript({ code: 'ATR-ABCD-EFGH' }),
+      { outcome: 'inconclusive' }
+    );
+
+    mode = 'revoked';
+    const revokedRes = await verifyLicenseViaAppsScript({ code: 'ATR-ABCD-EFGH' });
+    assert.deepEqual(revokedRes, {
+      outcome: 'revoked',
+      status: 'REVOKED',
+      reason: 'Código eliminado por el administrador.',
+    });
+  } finally {
+    resetLicenseVerifyStateForTests();
     globalThis.fetch = originalFetch;
   }
 });
