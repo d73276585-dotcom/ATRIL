@@ -618,9 +618,6 @@ export function AtrilWorkspace({
   };
 
   const closeWorkspaceModal = (fallbackClose: () => void) => {
-    if (activeWorkspaceModal !== 'none' && onRequestBack && onRequestBack()) {
-      return;
-    }
     fallbackClose();
   };
 

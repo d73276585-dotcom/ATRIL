@@ -330,6 +330,7 @@ export default function App() {
   const workspaceNavRef = useRef<WorkspaceNavigationState>(defaultWorkspaceNavState());
   const lastPushedHistoryRef = useRef<AtrilHistoryState | null>(null);
   const isApplyingPopstateRef = useRef(false);
+  const dismissingModalPopRef = useRef(false);
   const externalCommandSeqRef = useRef(0);
   const openPersonalRef = useRef<() => Promise<void>>(async () => {});
   const openExistingGroupRef = useRef<(sheet: DriveSheetSummary) => Promise<void>>(
@@ -699,28 +700,44 @@ export default function App() {
     };
 
     const handlePopOrHashState = (event?: Event) => {
-      const params = new URLSearchParams(window.location.search);
-      const sharedParam =
-        params.get('g') ||
-        params.get('grupo') ||
-        params.get('sheetId') ||
-        params.get('d') ||
-        params.get('token');
-      if (sharedParam) {
-        routeUrlInSameTab(window.location.href);
-        return;
-      }
-
       const popEvt = event as PopStateEvent | undefined;
       const navState = popEvt?.state;
-      if (!isAtrilHistoryState(navState)) return;
 
-      isApplyingPopstateRef.current = true;
-      lastPushedHistoryRef.current = navState;
+      if (isAtrilHistoryState(navState)) {
+        if (dismissingModalPopRef.current) {
+          dismissingModalPopRef.current = false;
+          lastPushedHistoryRef.current = navState;
+          if (navState.modal !== 'share') {
+            setShareModalOpen(false);
+          }
+          if (navState.modal !== 'import') {
+            setImportPersonalModalOpen(false);
+          }
+          if (navState.modal !== 'license') {
+            setLicenseModalOpen(false);
+          }
+          return;
+        }
 
-      setShareModalOpen(navState.modal === 'share');
-      setImportPersonalModalOpen(navState.modal === 'import');
-      setLicenseModalOpen(navState.modal === 'license');
+        isApplyingPopstateRef.current = true;
+        lastPushedHistoryRef.current = navState;
+
+        setShareModalOpen(navState.modal === 'share');
+        setImportPersonalModalOpen(navState.modal === 'import');
+        setLicenseModalOpen(navState.modal === 'license');
+      } else {
+        const params = new URLSearchParams(window.location.search);
+        const sharedParam =
+          params.get('g') ||
+          params.get('grupo') ||
+          params.get('sheetId') ||
+          params.get('d') ||
+          params.get('token');
+        if (sharedParam) {
+          routeUrlInSameTab(window.location.href);
+        }
+        return;
+      }
 
       if (navState.stage === 'hub') {
         setHubModal(
@@ -5886,15 +5903,6 @@ export default function App() {
   }, []);
 
   const closeModalViaHistory = useCallback((fallbackClose: () => void) => {
-    if (
-      typeof window !== 'undefined' &&
-      lastPushedHistoryRef.current &&
-      lastPushedHistoryRef.current.depth > 0 &&
-      lastPushedHistoryRef.current.modal !== 'none'
-    ) {
-      window.history.back();
-      return;
-    }
     fallbackClose();
   }, []);
 
@@ -5957,41 +5965,55 @@ export default function App() {
       return;
     }
 
-    // Canceling a Hub modal cleanly pops its history entry without ghost duplicates
-    let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+    // Closing any modal cleanly in-app (X / Cancel) pops its single history entry without re-opening or pushing duplicates
     if (
-      prevState.stage === 'hub' &&
+      prevState.stage === payload.stage &&
       prevState.modal !== 'none' &&
-      payload.stage === 'hub' &&
       payload.modal === 'none'
     ) {
-      cancelTimer = setTimeout(() => {
-        if (
-          !isApplyingPopstateRef.current &&
-          stageRef.current === 'hub' &&
-          hubModalRef.current === 'none' &&
-          !isLoadingWorkspaceRef.current &&
-          lastPushedHistoryRef.current?.stage === 'hub' &&
-          lastPushedHistoryRef.current.modal !== 'none' &&
-          lastPushedHistoryRef.current.depth > 0
-        ) {
-          try {
-            window.history.back();
-          } catch {
-            // ignore
-          }
+      const currentHist = window.history.state;
+      if (
+        isAtrilHistoryState(currentHist) &&
+        currentHist.modal !== 'none' &&
+        currentHist.depth > 0
+      ) {
+        dismissingModalPopRef.current = true;
+        lastPushedHistoryRef.current = buildAtrilHistoryState(
+          payload,
+          Math.max(0, currentHist.depth - 1)
+        );
+        try {
+          window.history.back();
+        } catch {
+          dismissingModalPopRef.current = false;
         }
-      }, 60);
-      return () => {
-        if (cancelTimer) clearTimeout(cancelTimer);
-      };
+        const resetTimer = setTimeout(() => {
+          dismissingModalPopRef.current = false;
+        }, 250);
+        return () => clearTimeout(resetTimer);
+      }
+
+      const replaced = buildAtrilHistoryState(payload, prevState.depth);
+      lastPushedHistoryRef.current = replaced;
+      try {
+        window.history.replaceState(replaced, '', window.location.href);
+      } catch {
+        // ignore
+      }
+      return;
     }
 
     if (areAtrilHistoryPayloadsEquivalent(prevState, payload)) {
       return;
     }
 
-    if (shouldReplaceHistoryEntry(prevState, payload)) {
+    const currentHistState = window.history.state;
+    const hasActiveModalSlot =
+      payload.modal !== 'none' &&
+      isAtrilHistoryState(currentHistState) &&
+      currentHistState.modal !== 'none';
+
+    if (hasActiveModalSlot || shouldReplaceHistoryEntry(prevState, payload)) {
       const replaced = buildAtrilHistoryState(payload, prevState.depth);
       lastPushedHistoryRef.current = replaced;
       try {
@@ -6287,7 +6309,7 @@ export default function App() {
         }}
         onBlockDevice={handleBlockGroupDevice}
         onUnblockDevice={handleUnblockGroupDevice}
-        onClose={() => closeModalViaHistory(() => setShareModalOpen(false))}
+        onClose={() => setShareModalOpen(false)}
       />
 
       <ImportFromPersonalModal

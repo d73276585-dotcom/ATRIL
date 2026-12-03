@@ -83,6 +83,26 @@ test('shouldReplaceHistoryEntry replaces prev/next visor hops and modal submissi
     false
   );
 
+  // Updating workspace state while Share modal stays open replaces instead of pushing duplicate modal entries
+  const shareOpenState = buildAtrilHistoryState(
+    {
+      stage: 'workspace',
+      workspaceKey: 'create-group:grp_123',
+      view: 'generos',
+      modal: 'share',
+    },
+    2
+  );
+  assert.equal(
+    shouldReplaceHistoryEntry(shareOpenState, {
+      stage: 'workspace',
+      workspaceKey: 'create-group:drive_real_id',
+      view: 'generos',
+      modal: 'share',
+    }),
+    true
+  );
+
   // Submitting hub join modal directly into workspace replaces the modal entry
   const joinModal = buildAtrilHistoryState(
     { stage: 'hub', modal: 'join-group' },

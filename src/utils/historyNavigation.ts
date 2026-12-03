@@ -89,6 +89,11 @@ export function shouldReplaceHistoryEntry(
   if (!prev) return true;
   if (areAtrilHistoryPayloadsEquivalent(prev, next)) return true;
 
+  // Never push duplicate history entries while a modal state is already active
+  if (prev.modal !== 'none' && next.modal !== 'none') {
+    return true;
+  }
+
   if (
     prev.stage === 'workspace' &&
     next.stage === 'workspace' &&
