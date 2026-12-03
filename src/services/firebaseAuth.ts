@@ -571,58 +571,104 @@ export const googleSignIn = async (
 
       const tokenResponse = await new Promise<GisTokenResponse>((resolve, reject) => {
         let settled = false;
+        const safetyTimer = setTimeout(() => {
+          finishError(
+            new Error(
+              'No se recibió respuesta de Google a tiempo. Intenta conectar nuevamente.'
+            )
+          );
+        }, 60_000);
+
+        const finishSuccess = (resp: GisTokenResponse) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(safetyTimer);
+          resolve(resp);
+        };
+
         const finishError = (err: Error) => {
           if (settled) return;
           settled = true;
+          clearTimeout(safetyTimer);
           reject(err);
         };
 
-        const client = oauth2.initTokenClient({
-          client_id: GOOGLE_CLIENT_ID,
-          scope: [...WORKSPACE_SCOPES, 'openid', 'email', 'profile'].join(' '),
-          ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
-          callback: (resp) => {
-            if (settled) return;
-            settled = true;
-            if (resp.error || !resp.access_token) {
-              finishError(
-                new Error(
-                  resp.error_description ||
-                    'No se pudo obtener el token de acceso de Google Drive.'
-                )
-              );
-              return;
-            }
-            resolve(resp);
-          },
-          error_callback: (err) => {
-            const type = String(err?.type || '').toLowerCase();
-            if (type === 'popup_closed') {
-              finishError(
-                new Error('Se cerró la ventana de acceso de Google antes de completar la conexión.')
-              );
-              return;
-            }
-            if (type === 'popup_failed_to_open') {
-              finishError(
-                new Error(
-                  'El navegador bloqueó la ventana de inicio de sesión de Google. Permite las ventanas emergentes e intenta de nuevo.'
-                )
-              );
-              return;
-            }
-            finishError(
-              new Error(err?.message || 'No se pudo completar la conexión con Google.')
-            );
-          },
-        });
+        try {
+          const client = oauth2.initTokenClient({
+            client_id: GOOGLE_CLIENT_ID,
+            scope: [...WORKSPACE_SCOPES, 'openid', 'email', 'profile'].join(' '),
+            ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
+            callback: (resp) => {
+              try {
+                if (resp?.error || !resp?.access_token) {
+                  finishError(
+                    new Error(
+                      resp?.error_description ||
+                        'No se pudo obtener el token de acceso de Google Drive.'
+                    )
+                  );
+                  return;
+                }
+                finishSuccess(resp);
+              } catch {
+                finishError(new Error('No se pudo obtener el token de acceso de Google Drive.'));
+              }
+            },
+            error_callback: (err) => {
+              try {
+                const type = String(err?.type || '').toLowerCase();
+                const rawMsg = String(err?.message || '').toLowerCase();
+                if (type === 'popup_closed') {
+                  finishError(
+                    new Error(
+                      'Se cerró la ventana de acceso de Google antes de completar la conexión.'
+                    )
+                  );
+                  return;
+                }
+                if (
+                  type === 'popup_failed_to_open' ||
+                  rawMsg.includes('window.closed') ||
+                  rawMsg.includes('cross-origin-opener-policy')
+                ) {
+                  finishError(
+                    new Error(
+                      'No se pudo abrir o mantener la ventana de Google. Permite las ventanas emergentes e intenta de nuevo.'
+                    )
+                  );
+                  return;
+                }
+                finishError(
+                  new Error(err?.message || 'No se pudo completar la conexión con Google.')
+                );
+              } catch {
+                finishError(new Error('No se pudo completar la conexión con Google.'));
+              }
+            },
+          });
 
-        const needsExplicitConsent =
-          forcePrompt || silentRenewalState.requiresInteraction || !loginHint?.trim();
-        client.requestAccessToken({
-          prompt: needsExplicitConsent ? 'select_account' : '',
-          ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
-        });
+          const needsExplicitConsent =
+            forcePrompt || silentRenewalState.requiresInteraction || !loginHint?.trim();
+          client.requestAccessToken({
+            prompt: needsExplicitConsent ? 'select_account' : '',
+            ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message.toLowerCase() : '';
+          if (msg.includes('window.closed') || msg.includes('cross-origin-opener-policy')) {
+            finishError(
+              new Error(
+                'El navegador restringió la ventana emergente de Google. Intenta de nuevo.'
+              )
+            );
+          } else {
+            finishError(
+              err instanceof Error
+                ? err
+                : new Error('No se pudo abrir la ventana de acceso de Google.')
+            );
+          }
+        }
       });
 
       const token = tokenResponse.access_token;
@@ -773,32 +819,40 @@ export const ensureDriveTokenSilently = async (
             scope: [...WORKSPACE_SCOPES, 'openid', 'email', 'profile'].join(' '),
             ...(hintEmail ? { hint: hintEmail } : {}),
             callback: (tokenResp) => {
-              if (tokenResp.error || !tokenResp.access_token) {
-                const errCode = (tokenResp.error || '').trim().toLowerCase();
-                if (isInteractiveAuthRequiredCode(errCode)) {
-                  silentRenewalState = {
-                    requiresInteraction: true,
-                    errorCode: errCode,
-                    errorMessage:
-                      tokenResp.error_description ||
-                      'Se requiere autorizar nuevamente tu cuenta de Google.',
-                  };
+              try {
+                if (tokenResp?.error || !tokenResp?.access_token) {
+                  const errCode = (tokenResp?.error || '').trim().toLowerCase();
+                  if (isInteractiveAuthRequiredCode(errCode)) {
+                    silentRenewalState = {
+                      requiresInteraction: true,
+                      errorCode: errCode,
+                      errorMessage:
+                        tokenResp?.error_description ||
+                        'Se requiere autorizar nuevamente tu cuenta de Google.',
+                    };
+                  }
+                  finish(null);
+                  return;
                 }
+                finish(tokenResp);
+              } catch {
                 finish(null);
-                return;
               }
-              finish(tokenResp);
             },
             error_callback: (err) => {
-              const errType = String(err?.type || '').trim().toLowerCase();
-              if (isInteractiveAuthRequiredCode(errType)) {
-                silentRenewalState = {
-                  requiresInteraction: true,
-                  errorCode: errType,
-                  errorMessage:
-                    err?.message ||
-                    'Se requiere confirmar el acceso con Google para sincronizar.',
-                };
+              try {
+                const errType = String(err?.type || '').trim().toLowerCase();
+                if (isInteractiveAuthRequiredCode(errType)) {
+                  silentRenewalState = {
+                    requiresInteraction: true,
+                    errorCode: errType,
+                    errorMessage:
+                      err?.message ||
+                      'Se requiere confirmar el acceso con Google para sincronizar.',
+                  };
+                }
+              } catch {
+                // ignore unexpected COOP/window property read error
               }
               finish(null);
             },

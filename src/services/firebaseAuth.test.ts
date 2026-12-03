@@ -4,6 +4,7 @@ import {
   ensureDriveTokenSilently,
   getAccessToken,
   getSilentDriveRenewalState,
+  googleSignIn,
   isDriveTokenRequestInFlight,
   logoutGoogle,
   resetDriveTokenRequestGuardForTests,
@@ -194,6 +195,49 @@ test('ensureDriveTokenSilently sets isRequestingDriveToken lock while in flight 
     assert.equal(getSilentDriveRenewalState().requiresInteraction, true);
     assert.equal(getSilentDriveRenewalState().errorCode, 'interaction_required');
     assert.equal(isDriveLinkedFlag(), true);
+  } finally {
+    await logoutGoogle();
+    resetDriveTokenRequestGuardForTests();
+    (globalThis as { localStorage?: Storage }).localStorage = origLocal;
+    (globalThis as { sessionStorage?: Storage }).sessionStorage = origSession;
+    (globalThis as { window?: unknown }).window = origWindow;
+  }
+});
+
+test('googleSignIn wraps popup/COOP errors cleanly without polling window.closed', async () => {
+  const origLocal = (globalThis as { localStorage?: Storage }).localStorage;
+  const origSession = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+  const origWindow = (globalThis as { window?: unknown }).window;
+
+  const localStore = createMemoryStorage();
+  const sessionStore = createMemoryStorage();
+
+  (globalThis as { localStorage?: Storage }).localStorage = localStore;
+  (globalThis as { sessionStorage?: Storage }).sessionStorage = sessionStore;
+  (globalThis as { window?: unknown }).window = {
+    google: {
+      accounts: {
+        oauth2: {
+          initTokenClient: () => ({
+            requestAccessToken: () => {
+              throw new Error('Cross-Origin-Opener-Policy policy would block the window.closed call.');
+            },
+          }),
+        },
+      },
+    },
+  };
+
+  try {
+    clearCachedDriveToken();
+    resetSilentDriveRenewalState();
+    resetDriveTokenRequestGuardForTests();
+
+    await assert.rejects(
+      () => googleSignIn({ forcePrompt: true }),
+      /restringió la ventana emergente de Google/i
+    );
+    assert.equal(isDriveTokenRequestInFlight(), false);
   } finally {
     await logoutGoogle();
     resetDriveTokenRequestGuardForTests();
