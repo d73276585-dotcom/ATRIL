@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import type {
   AtrilView,
@@ -23,12 +23,37 @@ import {
   mergeCorrelativeSingersOrder,
   sortSongsCorrelative,
 } from '../utils/correlativeOrder';
+import {
+  clearSongTransposition,
+  getSavedSongTransposition,
+  getWorkspacePreferenceKey,
+  loadMusicianViewPref,
+  loadRepHeaderPref,
+  saveMusicianViewPref,
+  saveRepHeaderPref,
+  saveSongTransposition,
+} from '../utils/userPreferences';
 import { AtrilHeader } from './AtrilHeader';
 import { AtrilHomeView } from './AtrilHomeView';
 import { RepertorioDetailView } from './RepertorioDetailView';
 import { SongVisorView } from './SongVisorView';
 import { SongCreatorView } from './SongCreatorView';
 import { SingerKeysModal, SingerSelectModal } from './SingerModals';
+
+export interface WorkspaceNavigationState {
+  view: AtrilView;
+  activeContextMode: ContextMode;
+  activeGenero: string;
+  activeRitmo: string;
+  activeRepertorio: string;
+  activeSongId: string;
+  currentPlayingIndex: number;
+  modal: 'none' | 'singer-select' | 'singer-keys';
+}
+
+export interface ExternalWorkspaceNavCommand extends WorkspaceNavigationState {
+  seq: number;
+}
 
 interface AtrilWorkspaceProps {
   session: WorkspaceSession;
@@ -66,6 +91,10 @@ interface AtrilWorkspaceProps {
   syncNotice?: { message: string; needsReconnect?: boolean } | null;
   onDismissSyncNotice?: () => void;
   onReconnectGoogle?: () => void;
+  initialNavigation?: Partial<WorkspaceNavigationState> | null;
+  externalNavCommand?: ExternalWorkspaceNavCommand | null;
+  onNavigationChange?: (nav: WorkspaceNavigationState) => void;
+  onRequestBack?: () => boolean;
 }
 
 export function AtrilWorkspace({
@@ -96,21 +125,40 @@ export function AtrilWorkspace({
   syncNotice,
   onDismissSyncNotice,
   onReconnectGoogle,
+  initialNavigation,
+  externalNavCommand,
+  onNavigationChange,
+  onRequestBack,
 }: AtrilWorkspaceProps) {
-  const [currentView, setCurrentView] = useState<AtrilView>('generos');
-  const [activeContextMode, setActiveContextMode] = useState<ContextMode>('generos');
-  const [activeGenero, setActiveGenero] = useState('');
-  const [activeRitmo, setActiveRitmo] = useState('');
-  const [activeRepertorio, setActiveRepertorio] = useState('rep1');
-  const [currentPlayingIndex, setCurrentPlayingIndex] = useState(-1);
+  const [currentView, setCurrentView] = useState<AtrilView>(() =>
+    initialNavigation?.view && initialNavigation.view !== 'creador'
+      ? initialNavigation.view
+      : 'generos'
+  );
+  const [activeContextMode, setActiveContextMode] = useState<ContextMode>(
+    () => initialNavigation?.activeContextMode || 'generos'
+  );
+  const [activeGenero, setActiveGenero] = useState(() => initialNavigation?.activeGenero || '');
+  const [activeRitmo, setActiveRitmo] = useState(() => initialNavigation?.activeRitmo || '');
+  const [activeRepertorio, setActiveRepertorio] = useState(
+    () => initialNavigation?.activeRepertorio || 'rep1'
+  );
+  const [currentPlayingIndex, setCurrentPlayingIndex] = useState(
+    () => initialNavigation?.currentPlayingIndex ?? -1
+  );
 
-  const [musicianViewMode, setMusicianViewMode] = useState(false);
+  const [musicianViewMode, setMusicianViewMode] = useState<boolean>(() => loadMusicianViewPref());
   const canAdmin = session.isAdmin;
   const isAdminActive = canAdmin && !musicianViewMode;
   const isContentProtected = !session.isAdmin;
 
+  const workspacePrefKey = useMemo(
+    () => getWorkspacePreferenceKey(session),
+    [session.mode, session.spreadsheetId, session.clientKey, session.workspaceName]
+  );
+
   const [searchTerm, setSearchTerm] = useState('');
-  const [showHeaderInRep, setShowHeaderInRep] = useState(true);
+  const [showHeaderInRep, setShowHeaderInRep] = useState<boolean>(() => loadRepHeaderPref());
   const [useSpanishNomenclature, setUseSpanishNomenclature] = useState<boolean>(() => {
     return localStorage.getItem('atril_nomenclatura') === 'es';
   });
@@ -153,7 +201,9 @@ export function AtrilWorkspace({
     return localStorage.getItem('atril_show_chords') === 'true';
   });
 
-  const [activeSongId, setActiveSongId] = useState<string>('');
+  const [activeSongId, setActiveSongId] = useState<string>(
+    () => initialNavigation?.activeSongId || ''
+  );
   const [currentSongKey, setCurrentSongKey] = useState<string>('C');
   const [editingSong, setEditingSong] = useState<Song | null>(null);
 
@@ -164,6 +214,10 @@ export function AtrilWorkspace({
     currentValue: '',
   });
   const [showSingerKeysModal, setShowSingerKeysModal] = useState(false);
+
+  const lastAppliedCommandSeqRef = useRef<number>(0);
+  const skipNextNavEmitRef = useRef<boolean>(false);
+  const didInitRestoredSongKeyRef = useRef<boolean>(false);
 
   const orderedSongs = useMemo(() => sortSongsCorrelative(songs), [songs]);
 
@@ -179,6 +233,112 @@ export function AtrilWorkspace({
       setCurrentView('generos');
     }
   }, [currentView, activeSongId, activeSong]);
+
+  const resolveKeyForSong = useCallback(
+    (song: Song, mode: ContextMode, repId: string): string => {
+      const savedTransposition = getSavedSongTransposition(workspacePrefKey, song.id);
+      if (savedTransposition) {
+        return normalizeKey(savedTransposition);
+      }
+      let singer = globalActiveSinger;
+      if (mode === 'repertorio') {
+        const rep = repertorios[repId];
+        singer = rep?.cantantesCanciones?.[song.id] || rep?.cantante || '';
+      }
+      const singerKey = singer ? song.tonosCantantes?.[singer.toUpperCase()] : undefined;
+      return normalizeKey(singerKey || song.tonoOriginal);
+    },
+    [workspacePrefKey, globalActiveSinger, repertorios]
+  );
+
+  useEffect(() => {
+    if (didInitRestoredSongKeyRef.current) return;
+    if (currentView === 'visor' && activeSong) {
+      didInitRestoredSongKeyRef.current = true;
+      setCurrentSongKey(resolveKeyForSong(activeSong, activeContextMode, activeRepertorio));
+    }
+  }, [currentView, activeSong, activeContextMode, activeRepertorio, resolveKeyForSong]);
+
+  // Apply popstate / external navigation commands from App.tsx
+  useEffect(() => {
+    if (!externalNavCommand || externalNavCommand.seq === lastAppliedCommandSeqRef.current) {
+      return;
+    }
+    lastAppliedCommandSeqRef.current = externalNavCommand.seq;
+    skipNextNavEmitRef.current = true;
+
+    const targetView =
+      externalNavCommand.view === 'creador' && !editingSong
+        ? 'generos'
+        : externalNavCommand.view;
+
+    setCurrentView(targetView);
+    setActiveContextMode(externalNavCommand.activeContextMode);
+    setActiveGenero(externalNavCommand.activeGenero);
+    setActiveRitmo(externalNavCommand.activeRitmo);
+    setActiveRepertorio(externalNavCommand.activeRepertorio || 'rep1');
+    setActiveSongId(externalNavCommand.activeSongId || '');
+    setCurrentPlayingIndex(externalNavCommand.currentPlayingIndex ?? -1);
+
+    if (externalNavCommand.modal === 'singer-keys') {
+      setShowSingerKeysModal(true);
+      setSingerSelectModal((s) => ({ ...s, isOpen: false }));
+    } else if (externalNavCommand.modal === 'singer-select') {
+      setShowSingerKeysModal(false);
+    } else {
+      setShowSingerKeysModal(false);
+      setSingerSelectModal((s) => (s.isOpen ? { ...s, isOpen: false } : s));
+    }
+
+    if (targetView === 'visor' && externalNavCommand.activeSongId) {
+      const targetSong = orderedSongs.find(
+        (s) => String(s.id) === String(externalNavCommand.activeSongId)
+      );
+      if (targetSong) {
+        setCurrentSongKey(
+          resolveKeyForSong(
+            targetSong,
+            externalNavCommand.activeContextMode,
+            externalNavCommand.activeRepertorio || 'rep1'
+          )
+        );
+      }
+    }
+  }, [externalNavCommand, editingSong, orderedSongs, resolveKeyForSong]);
+
+  const activeWorkspaceModal: WorkspaceNavigationState['modal'] = showSingerKeysModal
+    ? 'singer-keys'
+    : singerSelectModal.isOpen
+      ? 'singer-select'
+      : 'none';
+
+  useEffect(() => {
+    if (!onNavigationChange) return;
+    if (skipNextNavEmitRef.current) {
+      skipNextNavEmitRef.current = false;
+      return;
+    }
+    onNavigationChange({
+      view: currentView,
+      activeContextMode,
+      activeGenero,
+      activeRitmo,
+      activeRepertorio,
+      activeSongId,
+      currentPlayingIndex,
+      modal: activeWorkspaceModal,
+    });
+  }, [
+    onNavigationChange,
+    currentView,
+    activeContextMode,
+    activeGenero,
+    activeRitmo,
+    activeRepertorio,
+    activeSongId,
+    currentPlayingIndex,
+    activeWorkspaceModal,
+  ]);
 
   // Strict read-only content protection for members (join-group / !session.isAdmin)
   useEffect(() => {
@@ -377,16 +537,11 @@ export function AtrilWorkspace({
       if (mode === 'repertorio') {
         setCurrentPlayingIndex(repIndex);
       }
-      let singer = globalActiveSinger;
-      if (mode === 'repertorio') {
-        const rep = repertorios[activeRepertorio];
-        singer = rep?.cantantesCanciones?.[song.id] || rep?.cantante || '';
-      }
-      const singerKey = singer ? song.tonosCantantes?.[singer.toUpperCase()] : undefined;
-      setCurrentSongKey(normalizeKey(singerKey || song.tonoOriginal));
+      didInitRestoredSongKeyRef.current = true;
+      setCurrentSongKey(resolveKeyForSong(song, mode, activeRepertorio));
       setCurrentView('visor');
     },
-    [globalActiveSinger, repertorios, activeRepertorio]
+    [resolveKeyForSong, activeRepertorio]
   );
 
   const contextListIds = useMemo(() => {
@@ -455,6 +610,20 @@ export function AtrilWorkspace({
     onBackToHub();
   };
 
+  const triggerBack = () => {
+    if (onRequestBack && onRequestBack()) {
+      return;
+    }
+    handleBackNavigation();
+  };
+
+  const closeWorkspaceModal = (fallbackClose: () => void) => {
+    if (activeWorkspaceModal !== 'none' && onRequestBack && onRequestBack()) {
+      return;
+    }
+    fallbackClose();
+  };
+
   const handleAddRepertorio = () => {
     if (!isAdminActive) return;
     const { nextKey, defaultName } = getNextRepertoireMeta(repertorios);
@@ -502,7 +671,7 @@ export function AtrilWorkspace({
         });
       }
     }
-    setSingerSelectModal((s) => ({ ...s, isOpen: false }));
+    closeWorkspaceModal(() => setSingerSelectModal((s) => ({ ...s, isOpen: false })));
   };
 
   const handleReorderRitmos = useCallback(
@@ -572,7 +741,7 @@ export function AtrilWorkspace({
             }
           : undefined
       }
-      className={`h-screen w-full bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden transition-colors ${
+      className={`h-[100dvh] w-full bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] transition-colors ${
         isContentProtected ? 'protected-print-hide select-none' : ''
       }`}
     >
@@ -588,7 +757,13 @@ export function AtrilWorkspace({
             canAdmin={canAdmin}
             isAdminActive={isAdminActive}
             musicianViewMode={musicianViewMode}
-            onToggleMusicianView={() => setMusicianViewMode((v) => !v)}
+            onToggleMusicianView={() =>
+              setMusicianViewMode((v) => {
+                const next = !v;
+                saveMusicianViewPref(next);
+                return next;
+              })
+            }
             isDark={isDark}
             onToggleTheme={onToggleTheme}
             searchTerm={searchTerm}
@@ -623,8 +798,12 @@ export function AtrilWorkspace({
 
         {syncNotice && !hideMainHeader && (
           <div
-            role="alert"
-            className="mb-2.5 flex items-center justify-between gap-2 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/60 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex-shrink-0"
+            role="status"
+            className={`mb-2.5 flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs flex-shrink-0 ${
+              syncNotice.needsReconnect
+                ? 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 shadow-sm'
+                : 'border-sky-200 dark:border-sky-800/60 bg-sky-50 dark:bg-sky-950/60 text-sky-900 dark:text-sky-200'
+            }`}
           >
             <span className="min-w-0 flex-1 font-medium">{syncNotice.message}</span>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -642,7 +821,7 @@ export function AtrilWorkspace({
                   type="button"
                   onClick={onDismissSyncNotice}
                   aria-label="Cerrar aviso"
-                  className="p-1 rounded-lg hover:bg-amber-200/60 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300"
+                  className="p-1 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -667,7 +846,7 @@ export function AtrilWorkspace({
               prevSongKeyLabel={prevSong ? getContextKeyLabel(prevSong) : ''}
               nextSongKeyLabel={nextSong ? getContextKeyLabel(nextSong) : ''}
               hasContextNavigation={contextListIds.length > 1}
-              onBack={handleBackNavigation}
+              onBack={triggerBack}
               onToggleChords={() => {
                 const next = !showChords;
                 setShowChords(next);
@@ -686,10 +865,15 @@ export function AtrilWorkspace({
                 if (idx !== -1) {
                   let nextIdx = (idx + steps) % 12;
                   if (nextIdx < 0) nextIdx += 12;
-                  setCurrentSongKey(CHROMATICS_EN[nextIdx]);
+                  const nextKey = CHROMATICS_EN[nextIdx];
+                  setCurrentSongKey(nextKey);
+                  saveSongTransposition(workspacePrefKey, activeSong.id, nextKey);
                 }
               }}
-              onResetKey={() => setCurrentSongKey(normalizeKey(activeSong.tonoOriginal))}
+              onResetKey={() => {
+                clearSongTransposition(workspacePrefKey, activeSong.id);
+                setCurrentSongKey(normalizeKey(activeSong.tonoOriginal));
+              }}
               onNavigateContext={handleNavigateContext}
             />
           ) : currentView === 'creador' ? (
@@ -700,14 +884,16 @@ export function AtrilWorkspace({
               useSpanishNomenclature={useSpanishNomenclature}
               isDark={isDark}
               syncing={isSyncing}
-              onCancel={handleBackNavigation}
+              onCancel={triggerBack}
               onDelete={(song) => {
+                clearSongTransposition(workspacePrefKey, song.id);
                 onDeleteSong(song);
                 setCurrentView('generos');
               }}
               onSave={async (draft) => {
                 const saved = await onSaveSong(draft);
                 if (saved) {
+                  clearSongTransposition(workspacePrefKey, saved.id);
                   setActiveSongId(saved.id);
                   setCurrentSongKey(normalizeKey(saved.tonoOriginal));
                   setEditingSong(saved);
@@ -721,11 +907,17 @@ export function AtrilWorkspace({
               repertorio={activeRepObj}
               songs={orderedSongs}
               showHeaderInRep={showHeaderInRep}
-              onToggleHeaderInRep={() => setShowHeaderInRep((s) => !s)}
+              onToggleHeaderInRep={() =>
+                setShowHeaderInRep((s) => {
+                  const next = !s;
+                  saveRepHeaderPref(next);
+                  return next;
+                })
+              }
               isAdminActive={isAdminActive}
               canDeleteRepertorio={repKeysCount > 0}
               useSpanishNomenclature={useSpanishNomenclature}
-              onBack={() => setCurrentView('generos')}
+              onBack={triggerBack}
               onDeleteRepertorio={() =>
                 onDeleteRepertorio(activeRepertorio, () => setCurrentView('generos'))
               }
@@ -829,7 +1021,6 @@ export function AtrilWorkspace({
               }
               onOpenRepertorio={(repKey) => {
                 setActiveRepertorio(repKey);
-                setShowHeaderInRep(true);
                 setCurrentView('repertorio_detalle');
               }}
               onAddRepertorio={handleAddRepertorio}
@@ -848,7 +1039,7 @@ export function AtrilWorkspace({
               songsInActiveRitmo={songsInActiveRitmo}
               onPlayFromSearch={(song) => playSong(song, 'busqueda')}
               onPlayFromGenre={(song) => playSong(song, 'lista_genero')}
-              onBack={handleBackNavigation}
+              onBack={triggerBack}
               isAdminActive={isAdminActive}
               useSpanishNomenclature={useSpanishNomenclature}
               onReorderRitmos={handleReorderRitmos}
@@ -879,7 +1070,11 @@ export function AtrilWorkspace({
             }));
           })
         }
-        onClose={() => setSingerSelectModal((s) => ({ ...s, isOpen: false }))}
+        onClose={() =>
+          closeWorkspaceModal(() =>
+            setSingerSelectModal((s) => ({ ...s, isOpen: false }))
+          )
+        }
       />
 
       <SingerKeysModal
@@ -909,10 +1104,14 @@ export function AtrilWorkspace({
           if (activeSong) onUpdateSingerKey(activeSong.id, singerName, null);
         }}
         onUseKey={(tono) => {
-          setCurrentSongKey(normalizeKey(tono));
-          setShowSingerKeysModal(false);
+          const nextKey = normalizeKey(tono);
+          setCurrentSongKey(nextKey);
+          if (activeSong) {
+            saveSongTransposition(workspacePrefKey, activeSong.id, nextKey);
+          }
+          closeWorkspaceModal(() => setShowSingerKeysModal(false));
         }}
-        onClose={() => setShowSingerKeysModal(false)}
+        onClose={() => closeWorkspaceModal(() => setShowSingerKeysModal(false))}
       />
     </div>
   );

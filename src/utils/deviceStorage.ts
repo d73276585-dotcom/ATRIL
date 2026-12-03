@@ -18,9 +18,12 @@ const GROUP_CACHE_PREFIX = 'atril_group_cache_v1_';
 const PENDING_TRASH_GROUPS_KEY = 'atril_pending_trash_groups_v1';
 const MEMBER_NAME_KEY = 'atril_member_name_v1';
 const DRIVE_TOKEN_KEY = 'atril_drive_session_token_v1';
+const DRIVE_LINKED_KEY = 'atril_drive_linked';
+const DRIVE_USER_EMAIL_KEY = 'atril_drive_user_email';
 const SESSION_PULSE_KEY = 'atril_session_pulse_v1';
 const PENDING_GROUP_JOINS_KEY = 'atril_pending_group_joins_v1';
 const DEFAULT_DRIVE_TOKEN_TTL_MS = 50 * 60 * 1000;
+export const DRIVE_TOKEN_RENEWAL_MARGIN_MS = 5 * 60 * 1000;
 
 export const WORKSPACE_STORAGE_KEYS = {
   ACTIVATION_RECORD_KEY,
@@ -32,6 +35,9 @@ export const WORKSPACE_STORAGE_KEYS = {
   PENDING_TRASH_GROUPS_KEY,
   PENDING_GROUP_JOINS_KEY,
   SESSION_PULSE_KEY,
+  DRIVE_TOKEN_KEY,
+  DRIVE_LINKED_KEY,
+  DRIVE_USER_EMAIL_KEY,
 } as const;
 
 const DB_NAME = 'acordecloud_device_db';
@@ -739,7 +745,7 @@ export function hasPendingCloudSync(): boolean {
   return getPendingSyncGroupIds().length > 0;
 }
 
-interface StoredDriveTokenPayload {
+export interface StoredDriveTokenPayload {
   token: string;
   email: string;
   expiresAt: number;
@@ -777,6 +783,8 @@ function parseStoredDriveToken(
 }
 
 let memoryDriveTokenSerialized: string | null = null;
+let memoryDriveLinked = false;
+let memoryDriveUserEmail: string | null = null;
 
 function emitCrossTabSessionPulse(action: 'signed-in' | 'signed-out'): void {
   if (typeof localStorage === 'undefined') return;
@@ -790,6 +798,67 @@ function emitCrossTabSessionPulse(action: 'signed-in' | 'signed-out'): void {
   }
 }
 
+export function setDriveLinkedFlag(linked: boolean, email?: string | null): void {
+  memoryDriveLinked = linked;
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (linked && cleanEmail) {
+    memoryDriveUserEmail = cleanEmail;
+  } else if (!linked) {
+    memoryDriveUserEmail = null;
+  }
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (linked) {
+      localStorage.setItem(DRIVE_LINKED_KEY, 'true');
+      if (cleanEmail) {
+        localStorage.setItem(DRIVE_USER_EMAIL_KEY, cleanEmail);
+      }
+    } else {
+      localStorage.removeItem(DRIVE_LINKED_KEY);
+      localStorage.removeItem(DRIVE_USER_EMAIL_KEY);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function clearDriveLinkFlags(): void {
+  setDriveLinkedFlag(false);
+}
+
+export function isDriveLinkedFlag(): boolean {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(DRIVE_LINKED_KEY);
+      if (raw === 'true') return true;
+      if (raw === 'false') return false;
+    } catch {
+      // ignore
+    }
+  }
+  return memoryDriveLinked;
+}
+
+export function getStoredDriveUserEmail(): string | null {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(DRIVE_USER_EMAIL_KEY);
+      if (raw && raw.trim()) return raw.trim().toLowerCase();
+    } catch {
+      // ignore
+    }
+  }
+  return memoryDriveUserEmail || getBoundGoogleAccount()?.email || null;
+}
+
+export function isDriveTokenExpiringSoon(
+  expiresAt: number | null | undefined,
+  marginMs = DRIVE_TOKEN_RENEWAL_MARGIN_MS
+): boolean {
+  if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) return true;
+  return expiresAt - Date.now() <= marginMs;
+}
+
 export function saveCachedDriveToken(
   token: string,
   email?: string | null,
@@ -797,16 +866,27 @@ export function saveCachedDriveToken(
 ): void {
   const cleanToken = token.trim();
   if (!cleanToken) return;
+  const cleanEmail = (email || '').trim().toLowerCase();
   const payload: StoredDriveTokenPayload = {
     token: cleanToken,
-    email: (email || '').trim().toLowerCase(),
+    email: cleanEmail,
     expiresAt: Date.now() + ttlMs,
   };
   const serialized = JSON.stringify(payload);
   memoryDriveTokenSerialized = serialized;
+  if (payload.expiresAt > Date.now()) {
+    setDriveLinkedFlag(true, cleanEmail || undefined);
+  }
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.setItem(DRIVE_TOKEN_KEY, serialized);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(DRIVE_TOKEN_KEY, serialized);
     }
   } catch {
     // ignore storage quota errors
@@ -815,29 +895,53 @@ export function saveCachedDriveToken(
   emitCrossTabSessionPulse('signed-in');
 }
 
-export function loadCachedDriveToken(expectedEmail?: string | null): string | null {
+export function getCachedDriveTokenInfo(
+  expectedEmail?: string | null
+): StoredDriveTokenPayload | null {
   try {
     if (typeof sessionStorage !== 'undefined') {
       const parsed = parseStoredDriveToken(
         sessionStorage.getItem(DRIVE_TOKEN_KEY),
         expectedEmail
       );
-      if (parsed) return parsed.token;
+      if (parsed) return parsed;
     }
   } catch {
     // ignore
   }
-  const fromMemory = parseStoredDriveToken(memoryDriveTokenSerialized, expectedEmail);
-  return fromMemory ? fromMemory.token : null;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const rawLocal = localStorage.getItem(DRIVE_TOKEN_KEY);
+      const parsed = parseStoredDriveToken(rawLocal, expectedEmail);
+      if (parsed) {
+        memoryDriveTokenSerialized = rawLocal;
+        try {
+          if (typeof sessionStorage !== 'undefined' && rawLocal) {
+            sessionStorage.setItem(DRIVE_TOKEN_KEY, rawLocal);
+          }
+        } catch {
+          // ignore
+        }
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return parseStoredDriveToken(memoryDriveTokenSerialized, expectedEmail);
 }
 
-export async function loadCachedDriveTokenAsync(
+export function loadCachedDriveToken(expectedEmail?: string | null): string | null {
+  return getCachedDriveTokenInfo(expectedEmail)?.token ?? null;
+}
+
+export async function loadCachedDriveTokenInfoAsync(
   expectedEmail?: string | null,
   options?: { preferIdb?: boolean }
-): Promise<string | null> {
+): Promise<StoredDriveTokenPayload | null> {
   if (!options?.preferIdb) {
-    const fromSession = loadCachedDriveToken(expectedEmail);
-    if (fromSession) return fromSession;
+    const syncInfo = getCachedDriveTokenInfo(expectedEmail);
+    if (syncInfo) return syncInfo;
   }
   try {
     const rawIdb = await readIdbStore(META_STORE_NAME, DRIVE_TOKEN_KEY);
@@ -849,7 +953,7 @@ export async function loadCachedDriveTokenAsync(
       if (options?.preferIdb) {
         clearLocalTabDriveTokenCache();
       }
-      return null;
+      return getCachedDriveTokenInfo(expectedEmail);
     }
     const serialized = JSON.stringify(parsed);
     memoryDriveTokenSerialized = serialized;
@@ -860,10 +964,25 @@ export async function loadCachedDriveTokenAsync(
     } catch {
       // ignore
     }
-    return parsed.token;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(DRIVE_TOKEN_KEY, serialized);
+      }
+    } catch {
+      // ignore
+    }
+    return parsed;
   } catch {
-    return options?.preferIdb ? null : loadCachedDriveToken(expectedEmail);
+    return options?.preferIdb ? null : getCachedDriveTokenInfo(expectedEmail);
   }
+}
+
+export async function loadCachedDriveTokenAsync(
+  expectedEmail?: string | null,
+  options?: { preferIdb?: boolean }
+): Promise<string | null> {
+  const info = await loadCachedDriveTokenInfoAsync(expectedEmail, options);
+  return info ? info.token : null;
 }
 
 export function clearLocalTabDriveTokenCache(): void {
@@ -871,6 +990,13 @@ export function clearLocalTabDriveTokenCache(): void {
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem(DRIVE_TOKEN_KEY);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(DRIVE_TOKEN_KEY);
     }
   } catch {
     // ignore

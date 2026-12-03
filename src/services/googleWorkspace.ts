@@ -294,6 +294,16 @@ export async function findOrCreatePersonalSpreadsheet(
     if (data.files && data.files.length > 0) {
       return { sheet: data.files[0], createdNew: false };
     }
+  } else if (
+    searchRes.status === 401 ||
+    searchRes.status === 403 ||
+    searchRes.status === 429
+  ) {
+    const errText = await searchRes.text().catch(() => '');
+    throw new GoogleWorkspaceError(
+      errText || `Error de autenticación o límite de Google Drive (${searchRes.status}).`,
+      searchRes.status
+    );
   }
 
   const sheet = await createRepertoireSpreadsheet(accessToken, PERSONAL_SHEET_TITLE, {
@@ -379,7 +389,7 @@ export async function trashDriveSpreadsheet(
     );
     if (configReadRes.status === 401) {
       throw new GoogleWorkspaceError(
-        'La sesión de Google Drive expiró. Reconecta tu cuenta para eliminar el grupo.',
+        'No se pudo confirmar la conexión con Google Drive para eliminar el grupo.',
         401
       );
     }
@@ -462,7 +472,7 @@ export async function trashDriveSpreadsheet(
   if (!res.ok) {
     if (res.status === 401) {
       throw new GoogleWorkspaceError(
-        'La sesión de Google Drive expiró. Reconecta tu cuenta para eliminar el grupo.',
+        'No se pudo confirmar la conexión con Google Drive para eliminar el grupo.',
         401
       );
     }
@@ -847,7 +857,7 @@ export async function loadSpreadsheetSnapshot(
     if (!metaRes.ok) {
       if (metaRes.status === 401) {
         throw new GoogleWorkspaceError(
-          'La sesión de Google Drive expiró. Reconecta tu cuenta para sincronizar.',
+          'No se pudo sincronizar con Google Drive en este momento.',
           401
         );
       }
@@ -916,7 +926,7 @@ export async function loadSpreadsheetSnapshot(
       if (!batchRes.ok) {
         if (batchRes.status === 401) {
           throw new GoogleWorkspaceError(
-            'La sesión de Google Drive expiró. Reconecta tu cuenta para sincronizar.',
+            'No se pudo sincronizar con Google Drive en este momento.',
             401
           );
         }
@@ -984,7 +994,7 @@ export async function saveSpreadsheetSnapshot(
   if (!metaRes.ok) {
     throw new GoogleWorkspaceError(
       metaRes.status === 401
-        ? 'La sesión de Google Drive expiró. Reconecta tu cuenta para guardar.'
+        ? 'No se pudo guardar en Google Drive en este momento.'
         : 'No se pudo acceder a la hoja para guardar los cambios.',
       metaRes.status
     );
@@ -1086,7 +1096,7 @@ export async function saveSpreadsheetSnapshot(
   );
   if (!batchClearRes.ok && batchClearRes.status === 401) {
     throw new GoogleWorkspaceError(
-      'La sesión de Google Drive expiró. Reconecta tu cuenta para guardar.',
+      'No se pudo guardar en Google Drive en este momento.',
       401
     );
   }
@@ -1221,7 +1231,7 @@ export async function loadGroupAccessFromSheet(
     if (!res.ok) {
       if (res.status === 401) {
         throw new GoogleWorkspaceError(
-          'La sesión de Google Drive expiró. Reconecta tu cuenta para sincronizar.',
+          'No se pudo sincronizar con Google Drive en este momento.',
           401
         );
       }
@@ -1315,7 +1325,7 @@ export async function saveGroupAccessConfigToSheet(
   if (!putRes.ok) {
     if (putRes.status === 401) {
       throw new GoogleWorkspaceError(
-        'La sesión de Google Drive expiró. Reconecta tu cuenta para guardar.',
+        'No se pudo respaldar el acceso en Google Drive en este momento.',
         401
       );
     }

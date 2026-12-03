@@ -1,0 +1,204 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  ensureDriveTokenSilently,
+  getAccessToken,
+  getSilentDriveRenewalState,
+  isDriveTokenRequestInFlight,
+  logoutGoogle,
+  resetDriveTokenRequestGuardForTests,
+  resetSilentDriveRenewalState,
+} from './firebaseAuth';
+import {
+  clearCachedDriveToken,
+  clearDriveLinkFlags,
+  getCachedDriveTokenInfo,
+  getStoredDriveUserEmail,
+  isDriveLinkedFlag,
+  isDriveTokenExpiringSoon,
+  saveCachedDriveToken,
+  setDriveLinkedFlag,
+  WORKSPACE_STORAGE_KEYS,
+} from '../utils/deviceStorage';
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+}
+
+test('ensureDriveTokenSilently NEVER calls requestAccessToken automatically and renews only when userInitiated: true', async () => {
+  const origLocal = (globalThis as { localStorage?: Storage }).localStorage;
+  const origSession = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+  const origWindow = (globalThis as { window?: unknown }).window;
+
+  const localStore = createMemoryStorage();
+  const sessionStore = createMemoryStorage();
+  const requests: Array<{ prompt?: string; hint?: string }> = [];
+
+  (globalThis as { localStorage?: Storage }).localStorage = localStore;
+  (globalThis as { sessionStorage?: Storage }).sessionStorage = sessionStore;
+  (globalThis as { window?: unknown }).window = {
+    google: {
+      accounts: {
+        oauth2: {
+          initTokenClient: (config: {
+            hint?: string;
+            callback: (resp: { access_token?: string; expires_in?: number; error?: string }) => void;
+          }) => ({
+            requestAccessToken: (override?: { prompt?: string; hint?: string }) => {
+              requests.push({
+                prompt: override?.prompt,
+                hint: override?.hint ?? config.hint,
+              });
+              config.callback({
+                access_token: 'ya29.silent_renewed_token',
+                expires_in: 3600,
+              });
+            },
+          }),
+        },
+      },
+    },
+  };
+
+  try {
+    clearDriveLinkFlags();
+    clearCachedDriveToken();
+    resetSilentDriveRenewalState();
+    resetDriveTokenRequestGuardForTests();
+
+    // 1) Token with 20 minutes left -> reused with 0 GIS requests
+    saveCachedDriveToken('ya29.fresh_token', 'musico@gmail.com', 20 * 60 * 1000);
+    assert.equal(localStore.getItem(WORKSPACE_STORAGE_KEYS.DRIVE_LINKED_KEY), 'true');
+    assert.equal(getStoredDriveUserEmail(), 'musico@gmail.com');
+
+    const reused = await ensureDriveTokenSilently();
+    assert.equal(reused, 'ya29.fresh_token');
+    assert.equal(requests.length, 0);
+
+    // 2) Expiring token WITHOUT userInitiated -> NEVER calls requestAccessToken (prevents blocked popup warning)
+    saveCachedDriveToken('ya29.expiring_soon', 'musico@gmail.com', 3 * 60 * 1000);
+    assert.equal(
+      isDriveTokenExpiringSoon(getCachedDriveTokenInfo('musico@gmail.com')?.expiresAt),
+      true
+    );
+    const autoNoPopup = await ensureDriveTokenSilently();
+    assert.equal(autoNoPopup, 'ya29.expiring_soon');
+    assert.equal(requests.length, 0);
+
+    const autoCachedOnly = await getAccessToken('musico@gmail.com');
+    assert.equal(autoCachedOnly, 'ya29.expiring_soon');
+    assert.equal(requests.length, 0);
+
+    // 3) Token expiring in 3 minutes WITH userInitiated: true -> renews with prompt: '' and hint
+    const renewed = await ensureDriveTokenSilently({ userInitiated: true });
+    assert.equal(renewed, 'ya29.silent_renewed_token');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].prompt, '');
+    assert.equal(requests[0].hint, 'musico@gmail.com');
+    assert.equal(getSilentDriveRenewalState().requiresInteraction, false);
+
+    // 4) Immediate force retry within cooldown window -> blocked safely with 0 extra GIS calls
+    saveCachedDriveToken('ya29.expiring_again', 'musico@gmail.com', 3 * 60 * 1000);
+    const blockedByCooldown = await ensureDriveTokenSilently({
+      force: true,
+      userInitiated: true,
+    });
+    assert.equal(blockedByCooldown, null);
+    assert.equal(requests.length, 1);
+
+    // 5) Preserves atril_drive_linked on token invalidation/expiry, clears ONLY on logoutGoogle()
+    clearCachedDriveToken();
+    assert.equal(isDriveLinkedFlag(), true);
+
+    await logoutGoogle();
+    assert.equal(isDriveLinkedFlag(), false);
+    assert.equal(localStore.getItem(WORKSPACE_STORAGE_KEYS.DRIVE_LINKED_KEY), null);
+  } finally {
+    resetDriveTokenRequestGuardForTests();
+    (globalThis as { localStorage?: Storage }).localStorage = origLocal;
+    (globalThis as { sessionStorage?: Storage }).sessionStorage = origSession;
+    (globalThis as { window?: unknown }).window = origWindow;
+  }
+});
+
+test('ensureDriveTokenSilently sets isRequestingDriveToken lock while in flight and marks requiresInteraction safely', async () => {
+  const origLocal = (globalThis as { localStorage?: Storage }).localStorage;
+  const origSession = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+  const origWindow = (globalThis as { window?: unknown }).window;
+
+  const localStore = createMemoryStorage();
+  const sessionStore = createMemoryStorage();
+  let calls = 0;
+  const holder: {
+    cb: ((resp: { error?: string; error_description?: string }) => void) | null;
+  } = { cb: null };
+
+  (globalThis as { localStorage?: Storage }).localStorage = localStore;
+  (globalThis as { sessionStorage?: Storage }).sessionStorage = sessionStore;
+  (globalThis as { window?: unknown }).window = {
+    google: {
+      accounts: {
+        oauth2: {
+          initTokenClient: (config: {
+            callback: (resp: { error?: string; error_description?: string }) => void;
+          }) => ({
+            requestAccessToken: () => {
+              calls += 1;
+              holder.cb = config.callback;
+            },
+          }),
+        },
+      },
+    },
+  };
+
+  try {
+    clearCachedDriveToken();
+    resetSilentDriveRenewalState();
+    resetDriveTokenRequestGuardForTests();
+    setDriveLinkedFlag(true, 'banda@gmail.com');
+
+    const p1 = ensureDriveTokenSilently({ force: true, userInitiated: true });
+    // Yield microtasks so initTokenClient/requestAccessToken executes
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(isDriveTokenRequestInFlight(), true);
+
+    // Second concurrent call shares in-flight lock and never fires a duplicate requestAccessToken
+    const p2 = ensureDriveTokenSilently({ force: true, userInitiated: true });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls, 1);
+
+    holder.cb?.({
+      error: 'interaction_required',
+      error_description: 'User interaction is required',
+    });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1, null);
+    assert.equal(r2, null);
+    assert.equal(isDriveTokenRequestInFlight(), false);
+    assert.equal(getSilentDriveRenewalState().requiresInteraction, true);
+    assert.equal(getSilentDriveRenewalState().errorCode, 'interaction_required');
+    assert.equal(isDriveLinkedFlag(), true);
+  } finally {
+    await logoutGoogle();
+    resetDriveTokenRequestGuardForTests();
+    (globalThis as { localStorage?: Storage }).localStorage = origLocal;
+    (globalThis as { sessionStorage?: Storage }).sessionStorage = origSession;
+    (globalThis as { window?: unknown }).window = origWindow;
+  }
+});

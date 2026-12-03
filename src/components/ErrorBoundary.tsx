@@ -42,7 +42,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+        <div className="min-h-[100dvh] bg-slate-950 text-slate-100 flex items-center justify-center p-6">
           <div className="w-full max-w-md rounded-2xl border border-rose-800/60 bg-slate-900 p-6 shadow-2xl space-y-4">
             <h1 className="text-lg font-bold text-rose-400">
               Atril encontró un problema de sincronización

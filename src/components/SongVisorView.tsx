@@ -21,6 +21,10 @@ import {
   normalizeKey,
   translateChord,
 } from '../utils/chords';
+import {
+  loadStageControlsPref,
+  saveStageControlsPref,
+} from '../utils/userPreferences';
 
 interface SongVisorViewProps {
   song: Song;
@@ -76,8 +80,8 @@ export function SongVisorView({
 
   // On PC (>= 640px), transpose + font row is enabled by default for quick editing/comfort;
   // on mobile (< 640px), collapsed by default to maximize vertical lyrics space.
-  const [showStageControls, setShowStageControls] = useState<boolean>(
-    typeof window !== 'undefined' ? window.innerWidth >= 640 : false
+  const [showStageControls, setShowStageControls] = useState<boolean>(() =>
+    loadStageControlsPref(typeof window !== 'undefined' ? window.innerWidth >= 640 : false)
   );
 
   const [songFontSizes, setSongFontSizes] = useState<Record<string, number>>(() => {
@@ -315,7 +319,13 @@ export function SongVisorView({
 
           <button
             type="button"
-            onClick={() => setShowStageControls((s) => !s)}
+            onClick={() =>
+              setShowStageControls((s) => {
+                const next = !s;
+                saveStageControlsPref(next);
+                return next;
+              })
+            }
             aria-label="Ajustar tono y fuente"
             aria-expanded={showStageControls}
             title="Mostrar u ocultar controles de tono y fuente"

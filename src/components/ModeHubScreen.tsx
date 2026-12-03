@@ -44,6 +44,8 @@ interface ModeHubScreenProps {
   needsGoogleReconnect?: boolean;
   onReconnectGoogle?: () => void;
   onClearError?: () => void;
+  activeModal?: 'none' | 'create' | 'join';
+  onActiveModalChange?: (modal: 'none' | 'create' | 'join') => void;
 }
 
 export function ModeHubScreen({
@@ -71,9 +73,16 @@ export function ModeHubScreen({
   needsGoogleReconnect = false,
   onReconnectGoogle,
   onClearError,
+  activeModal: controlledModal,
+  onActiveModalChange,
 }: ModeHubScreenProps) {
   const shortUserName = formatShortPersonName(userName) || userEmail || '';
-  const [activeModal, setActiveModal] = useState<'none' | 'create' | 'join'>('none');
+  const [internalModal, setInternalModal] = useState<'none' | 'create' | 'join'>('none');
+  const activeModal = controlledModal ?? internalModal;
+  const setActiveModal = (next: 'none' | 'create' | 'join') => {
+    setInternalModal(next);
+    onActiveModalChange?.(next);
+  };
   const [groupName, setGroupName] = useState('');
   const [joinLink, setJoinLink] = useState('');
   const [joinName, setJoinName] = useState(defaultMemberName || shortUserName || '');
@@ -98,7 +107,7 @@ export function ModeHubScreen({
   };
 
   return (
-    <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors">
+    <div className="min-h-[100dvh] bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] transition-colors">
       <div className="mx-auto w-full max-w-5xl p-3 sm:p-5 flex-1 flex flex-col">
         {/* Unified ATRIL Header (Music Note here opens License & Activation Info) */}
         <header className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-2.5 sm:p-3.5 rounded-2xl shadow-lg flex items-center justify-between gap-2 sm:gap-3">
@@ -200,16 +209,25 @@ export function ModeHubScreen({
                 className="mt-6 mx-auto max-w-2xl rounded-2xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/50 px-4 py-3 text-xs sm:text-sm font-medium text-rose-700 dark:text-rose-200 flex items-center justify-between gap-3 flex-wrap"
               >
                 <span className="min-w-0 flex-1">{errorMsg}</span>
-                {needsGoogleReconnect && onReconnectGoogle && (
-                  <button
-                    type="button"
-                    disabled={isLoadingAction}
-                    onClick={onReconnectGoogle}
-                    className="rounded-xl bg-blue-600 hover:bg-blue-500 px-3.5 py-1.5 text-xs font-bold text-white transition-colors shadow shrink-0 disabled:opacity-60"
-                  >
-                    Reconectar Drive
-                  </button>
-                )}
+              </div>
+            )}
+
+            {needsGoogleReconnect && onReconnectGoogle && (
+              <div
+                role="status"
+                className="mt-4 mx-auto max-w-xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 shadow-sm flex items-center justify-between gap-3 flex-wrap"
+              >
+                <span className="min-w-0 flex-1 font-medium">
+                  Tus cambios locales están guardados. Conecta Google Drive para sincronizar en la nube.
+                </span>
+                <button
+                  type="button"
+                  disabled={isLoadingAction}
+                  onClick={onReconnectGoogle}
+                  className="rounded-xl bg-blue-600 hover:bg-blue-500 px-3.5 py-1.5 text-xs font-bold text-white transition-colors shadow-sm shrink-0 disabled:opacity-60"
+                >
+                  Reconectar Drive
+                </button>
               </div>
             )}
 

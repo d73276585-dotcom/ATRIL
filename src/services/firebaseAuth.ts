@@ -1,10 +1,18 @@
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   clearCachedDriveToken,
+  clearDriveLinkFlags,
+  DRIVE_TOKEN_RENEWAL_MARGIN_MS,
   getBoundGoogleAccount,
+  getCachedDriveTokenInfo,
+  getStoredDriveUserEmail,
+  isDriveLinkedFlag,
+  isDriveTokenExpiringSoon,
   loadCachedDriveToken,
   loadCachedDriveTokenAsync,
+  loadCachedDriveTokenInfoAsync,
   saveCachedDriveToken,
+  setDriveLinkedFlag,
 } from '../utils/deviceStorage';
 
 /**
@@ -69,8 +77,64 @@ interface GoogleAccountsWindow {
   };
 }
 
+const DRIVE_TOKEN_REQUEST_COOLDOWN_MS = 3_000;
+
 let inFlightSignInPromise: Promise<GoogleSignInOutcome | null> | null = null;
+let inFlightSilentRenewalPromise: Promise<string | null> | null = null;
 let gisScriptLoadPromise: Promise<void> | null = null;
+let isRequestingDriveToken = false;
+let lastDriveTokenRequestAt = 0;
+let lastInteractiveSignInAt = 0;
+
+export function isDriveTokenRequestInFlight(): boolean {
+  return isRequestingDriveToken;
+}
+
+export function resetDriveTokenRequestGuardForTests(): void {
+  isRequestingDriveToken = false;
+  lastDriveTokenRequestAt = 0;
+  lastInteractiveSignInAt = 0;
+  inFlightSignInPromise = null;
+  inFlightSilentRenewalPromise = null;
+}
+
+export interface SilentDriveRenewalState {
+  requiresInteraction: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
+let silentRenewalState: SilentDriveRenewalState = {
+  requiresInteraction: false,
+  errorCode: null,
+  errorMessage: null,
+};
+
+export function getSilentDriveRenewalState(): SilentDriveRenewalState {
+  return { ...silentRenewalState };
+}
+
+export function resetSilentDriveRenewalState(): void {
+  silentRenewalState = {
+    requiresInteraction: false,
+    errorCode: null,
+    errorMessage: null,
+  };
+}
+
+export function isInteractiveAuthRequiredCode(code: string | null | undefined): boolean {
+  const norm = (code || '').trim().toLowerCase();
+  return (
+    norm === 'interaction_required' ||
+    norm === 'login_required' ||
+    norm === 'consent_required' ||
+    norm === 'access_denied' ||
+    norm === 'popup_failed_to_open' ||
+    norm === 'popup_closed' ||
+    norm === 'auth/popup-blocked' ||
+    norm === 'auth/popup-closed-by-user'
+  );
+}
 
 function loadStoredAuthUser(): AtrilGoogleUser | null {
   if (typeof window === 'undefined') return null;
@@ -120,10 +184,15 @@ function saveStoredAuthUser(user: AtrilGoogleUser | null): void {
 let cachedAccessToken: string | null = loadCachedDriveToken();
 let currentAuthUser: AtrilGoogleUser | null = loadStoredAuthUser();
 
-function setCachedAccessToken(token: string | null, email?: string | null): void {
+function setCachedAccessToken(
+  token: string | null,
+  email?: string | null,
+  ttlMs?: number
+): void {
   cachedAccessToken = token;
   if (token) {
-    saveCachedDriveToken(token, email);
+    saveCachedDriveToken(token, email, ttlMs);
+    resetSilentDriveRenewalState();
   } else {
     clearCachedDriveToken();
   }
@@ -300,13 +369,17 @@ export const consumeRedirectAuthResult = async (): Promise<{
 };
 
 async function ensureGisLoaded(): Promise<NonNullable<GoogleAccountsWindow['google']>> {
-  if (typeof window === 'undefined' || typeof document === 'undefined') {
+  if (typeof window === 'undefined') {
     throw new Error('Google Sign-In solo está disponible en el navegador.');
   }
 
   const win = window as unknown as GoogleAccountsWindow;
   if (win.google?.accounts?.oauth2?.initTokenClient) {
     return win.google;
+  }
+
+  if (typeof document === 'undefined') {
+    throw new Error('Google Sign-In solo está disponible en el navegador.');
   }
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -469,7 +542,22 @@ export const googleSignIn = async (
     return inFlightSignInPromise;
   }
 
+  if (isRequestingDriveToken) {
+    if (inFlightSilentRenewalPromise) {
+      await inFlightSilentRenewalPromise.catch(() => null);
+    }
+    if (isRequestingDriveToken) {
+      return null;
+    }
+  }
+
+  if (Date.now() - lastInteractiveSignInAt < DRIVE_TOKEN_REQUEST_COOLDOWN_MS) {
+    return null;
+  }
+
   inFlightSignInPromise = (async (): Promise<GoogleSignInOutcome | null> => {
+    isRequestingDriveToken = true;
+    lastInteractiveSignInAt = Date.now();
     try {
       if (!GOOGLE_CLIENT_ID) {
         throw new Error('Falta configurar el ID de cliente OAuth de Google.');
@@ -529,8 +617,10 @@ export const googleSignIn = async (
           },
         });
 
+        const needsExplicitConsent =
+          forcePrompt || silentRenewalState.requiresInteraction || !loginHint?.trim();
         client.requestAccessToken({
-          prompt: forcePrompt ? 'select_account' : loginHint?.trim() ? '' : 'select_account',
+          prompt: needsExplicitConsent ? 'select_account' : '',
           ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
         });
       });
@@ -540,10 +630,17 @@ export const googleSignIn = async (
         throw new Error('No se recibió el token de Google Drive.');
       }
 
+      const ttlMs =
+        typeof tokenResponse.expires_in === 'number' && tokenResponse.expires_in > 0
+          ? tokenResponse.expires_in * 1000
+          : undefined;
+
       const user = await fetchGoogleUserProfile(token, loginHint);
       currentAuthUser = user;
       saveStoredAuthUser(user);
-      setCachedAccessToken(token, user.email);
+      setDriveLinkedFlag(true, user.email || loginHint);
+      setCachedAccessToken(token, user.email || loginHint, ttlMs);
+      resetSilentDriveRenewalState();
 
       return {
         status: 'success',
@@ -551,6 +648,8 @@ export const googleSignIn = async (
         accessToken: token,
       };
     } finally {
+      isRequestingDriveToken = false;
+      lastInteractiveSignInAt = Date.now();
       inFlightSignInPromise = null;
     }
   })();
@@ -558,12 +657,210 @@ export const googleSignIn = async (
   return inFlightSignInPromise;
 };
 
+export interface EnsureSilentTokenOptions {
+  force?: boolean;
+  expectedEmail?: string | null;
+  marginMs?: number;
+  /** Must be true (direct user button click) to allow GIS requestAccessToken */
+  userInitiated?: boolean;
+}
+
+/**
+ * Returns an unexpired cached Google Drive token safely, and ONLY invokes GIS
+ * `requestAccessToken` when `userInitiated: true` (explicit user click on sync/connect),
+ * guarded by `isRequestingDriveToken` and a minimum cooldown to avoid blocked popups or loops.
+ */
+export const ensureDriveTokenSilently = async (
+  options?: EnsureSilentTokenOptions
+): Promise<string | null> => {
+  const marginMs = options?.marginMs ?? DRIVE_TOKEN_RENEWAL_MARGIN_MS;
+  const force = Boolean(options?.force);
+  const userInitiated = Boolean(options?.userInitiated);
+  const effectiveEmail = (
+    options?.expectedEmail ??
+    getStoredDriveUserEmail() ??
+    currentAuthUser?.email ??
+    getBoundGoogleAccount()?.email ??
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  let tokenInfo = getCachedDriveTokenInfo(effectiveEmail || null);
+  if (!tokenInfo && !force) {
+    tokenInfo = await loadCachedDriveTokenInfoAsync(effectiveEmail || null);
+  }
+
+  if (!force && tokenInfo && !isDriveTokenExpiringSoon(tokenInfo.expiresAt, marginMs)) {
+    cachedAccessToken = tokenInfo.token;
+    resetSilentDriveRenewalState();
+    return tokenInfo.token;
+  }
+
+  const fallbackValidToken =
+    !force && tokenInfo && tokenInfo.expiresAt > Date.now() ? tokenInfo.token : null;
+
+  // Never call tokenClient.requestAccessToken automatically outside explicit user clicks
+  if (!userInitiated) {
+    return fallbackValidToken;
+  }
+
+  if (!isDriveLinkedFlag()) {
+    return fallbackValidToken;
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return fallbackValidToken;
+  }
+
+  if (!GOOGLE_CLIENT_ID || typeof window === 'undefined') {
+    return fallbackValidToken;
+  }
+
+  if (inFlightSignInPromise) {
+    try {
+      const outcome = await inFlightSignInPromise;
+      if (outcome?.accessToken) {
+        return outcome.accessToken;
+      }
+    } catch {
+      // Fall through to check cache/silent state
+    }
+  }
+
+  if (inFlightSilentRenewalPromise) {
+    return inFlightSilentRenewalPromise;
+  }
+
+  if (isRequestingDriveToken) {
+    return fallbackValidToken;
+  }
+
+  if (Date.now() - lastDriveTokenRequestAt < DRIVE_TOKEN_REQUEST_COOLDOWN_MS) {
+    return fallbackValidToken;
+  }
+
+  inFlightSilentRenewalPromise = (async (): Promise<string | null> => {
+    isRequestingDriveToken = true;
+    lastDriveTokenRequestAt = Date.now();
+    try {
+      const g = await ensureGisLoaded();
+      const oauth2 = g.accounts?.oauth2;
+      if (!oauth2?.initTokenClient) {
+        return fallbackValidToken;
+      }
+
+      const hintEmail = effectiveEmail || getStoredDriveUserEmail() || '';
+
+      const resp = await new Promise<GisTokenResponse | null>((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          resolve(null);
+        }, 12_000);
+
+        const finish = (value: GisTokenResponse | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        };
+
+        try {
+          const client = oauth2.initTokenClient({
+            client_id: GOOGLE_CLIENT_ID,
+            scope: [...WORKSPACE_SCOPES, 'openid', 'email', 'profile'].join(' '),
+            ...(hintEmail ? { hint: hintEmail } : {}),
+            callback: (tokenResp) => {
+              if (tokenResp.error || !tokenResp.access_token) {
+                const errCode = (tokenResp.error || '').trim().toLowerCase();
+                if (isInteractiveAuthRequiredCode(errCode)) {
+                  silentRenewalState = {
+                    requiresInteraction: true,
+                    errorCode: errCode,
+                    errorMessage:
+                      tokenResp.error_description ||
+                      'Se requiere autorizar nuevamente tu cuenta de Google.',
+                  };
+                }
+                finish(null);
+                return;
+              }
+              finish(tokenResp);
+            },
+            error_callback: (err) => {
+              const errType = String(err?.type || '').trim().toLowerCase();
+              if (isInteractiveAuthRequiredCode(errType)) {
+                silentRenewalState = {
+                  requiresInteraction: true,
+                  errorCode: errType,
+                  errorMessage:
+                    err?.message ||
+                    'Se requiere confirmar el acceso con Google para sincronizar.',
+                };
+              }
+              finish(null);
+            },
+          });
+
+          client.requestAccessToken({
+            prompt: '',
+            ...(hintEmail ? { hint: hintEmail } : {}),
+          });
+        } catch {
+          finish(null);
+        }
+      });
+
+      if (!resp?.access_token) {
+        return fallbackValidToken;
+      }
+
+      const ttlMs =
+        typeof resp.expires_in === 'number' && resp.expires_in > 0
+          ? resp.expires_in * 1000
+          : undefined;
+      const emailToSave = hintEmail || currentAuthUser?.email || '';
+      setCachedAccessToken(resp.access_token, emailToSave || null, ttlMs);
+      if (emailToSave) {
+        setDriveLinkedFlag(true, emailToSave);
+      }
+
+      if (!currentAuthUser && emailToSave) {
+        currentAuthUser = {
+          uid: emailToSave,
+          email: emailToSave,
+          displayName: getBoundGoogleAccount()?.displayName ?? emailToSave,
+        };
+        saveStoredAuthUser(currentAuthUser);
+      }
+
+      resetSilentDriveRenewalState();
+      return resp.access_token;
+    } catch {
+      // Never propagate uncaught network/script-loading errors during renewal
+      return fallbackValidToken;
+    } finally {
+      isRequestingDriveToken = false;
+      lastDriveTokenRequestAt = Date.now();
+      inFlightSilentRenewalPromise = null;
+    }
+  })();
+
+  return inFlightSilentRenewalPromise;
+};
+
 export const getAccessToken = async (expectedEmail?: string | null): Promise<string | null> => {
-  if (cachedAccessToken) return cachedAccessToken;
-  const boundEmail = getBoundGoogleAccount()?.email ?? null;
-  const restored = await loadCachedDriveTokenAsync(
-    expectedEmail ?? currentAuthUser?.email ?? boundEmail
-  );
+  const emailHint = expectedEmail ?? currentAuthUser?.email ?? getBoundGoogleAccount()?.email ?? null;
+  const info =
+    getCachedDriveTokenInfo(emailHint) ||
+    (await loadCachedDriveTokenInfoAsync(emailHint));
+  if (info && info.expiresAt > Date.now()) {
+    cachedAccessToken = info.token;
+    return info.token;
+  }
+  const restored = await loadCachedDriveTokenAsync(emailHint);
   if (restored) {
     cachedAccessToken = restored;
   }
@@ -574,6 +871,11 @@ export const logoutGoogle = async (): Promise<void> => {
   const tokenToRevoke = cachedAccessToken;
   currentAuthUser = null;
   saveStoredAuthUser(null);
+  clearDriveLinkFlags();
+  resetSilentDriveRenewalState();
+  isRequestingDriveToken = false;
+  lastDriveTokenRequestAt = 0;
+  lastInteractiveSignInAt = 0;
   setCachedAccessToken(null);
 
   if (tokenToRevoke && typeof window !== 'undefined') {
