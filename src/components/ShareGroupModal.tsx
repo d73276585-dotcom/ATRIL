@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { GroupDeviceEntry } from '../types/repertoire';
 import { buildGroupInviteUrl } from '../services/googleSheetsPublic';
+import { buildDriveFileViewUrl } from '../services/googleWorkspace';
 import { formatGroupDisplayName, isLocalPendingGroupId } from '../utils/activation';
 
 interface ShareGroupModalProps {
@@ -146,7 +147,7 @@ export function ShareGroupModal({
   const cleanName = formatGroupDisplayName(groupName) || 'GRUPO';
   const inviteUrl = buildGroupInviteUrl(spreadsheetId, cleanName);
   const sheetLink =
-    spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit?usp=sharing`;
+    spreadsheetUrl || buildDriveFileViewUrl(spreadsheetId);
 
   const copyText = async (text: string, type: 'invite' | 'sheet') => {
     try {
@@ -312,7 +313,7 @@ export function ShareGroupModal({
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline"
                   >
-                    Ver hoja en Sheets
+                    Ver archivo en Drive
                     <ExternalLink className="h-3.5 w-3.5" />
                   </a>
                 )}

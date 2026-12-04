@@ -1,6 +1,6 @@
 {
   "name": "AcordeCloud — Repertorio y Acordes",
-  "description": "Cancionero adaptable con letras, acordes, transposición y almacenamiento personal o grupal en Google Drive y Google Sheets.",
+  "description": "Cancionero adaptable con letras, acordes, transposición y almacenamiento personal o grupal en archivos JSON dentro de Google Drive.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

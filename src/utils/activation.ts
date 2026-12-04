@@ -622,7 +622,7 @@ export function extractShareGroupPayload(input: string): GroupSharePayload | nul
     // Fallback to regex matching
   }
 
-  const sheetsMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]{20,80})/);
+  const sheetsMatch = trimmed.match(/\/(?:spreadsheets|file)\/d\/([a-zA-Z0-9_-]{20,80})/);
   if (sheetsMatch) {
     return { spreadsheetId: sheetsMatch[1] };
   }
@@ -789,6 +789,7 @@ export function formatGroupHeaderName(rawName?: string | null): string {
   while (current !== prev) {
     prev = current;
     current = current
+      .replace(/\.json$/i, '')
       .replace(/^Grupo:\s*/i, '')
       .replace(
         /\s*[-–—]\s*(Atril|AcordeCloud|Google Drive|Google Sheets|Hojas de c[aá]lculo de Google)\s*$/i,

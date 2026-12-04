@@ -6,7 +6,6 @@ import {
   Maximize2,
   Minimize2,
   Moon,
-  Music2,
   RefreshCw,
   Sun,
   Trash2,
@@ -17,6 +16,7 @@ import {
 import type { DriveSheetSummary } from '../services/googleWorkspace';
 import type { SavedJoinedGroup } from '../types/repertoire';
 import { formatGroupDisplayName, formatShortPersonName } from '../utils/activation';
+import { AtrilBrandIcon } from './AtrilBrandIcon';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface ModeHubScreenProps {
@@ -109,7 +109,7 @@ export function ModeHubScreen({
   return (
     <div className="min-h-[100dvh] bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] transition-colors">
       <div className="mx-auto w-full max-w-5xl p-3 sm:p-5 flex-1 flex flex-col">
-        {/* Unified ATRIL Header (Music Note here opens License & Activation Info) */}
+        {/* Unified ATRIL Header (Lyre emblem opens License & Activation Info) */}
         <header className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-2.5 sm:p-3.5 rounded-2xl shadow-lg flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
@@ -117,9 +117,9 @@ export function ModeHubScreen({
               onClick={onOpenLicenseInfo}
               aria-label="Ver estado de activación y soporte"
               title="Estado de activación y contacto"
-              className="p-2 sm:p-2.5 bg-blue-600 hover:bg-blue-500 rounded-xl shadow text-white shrink-0 transition-transform hover:scale-105 cursor-pointer"
+              className="rounded-xl shadow shrink-0 transition-transform hover:scale-105 cursor-pointer overflow-hidden"
             >
-              <Music2 className="h-4 w-4" />
+              <AtrilBrandIcon alt="" className="h-9 w-9 sm:h-10 sm:w-10 rounded-xl" />
             </button>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
@@ -151,7 +151,7 @@ export function ModeHubScreen({
               type="button"
               disabled={isLoadingAction}
               onClick={onConnectGoogle}
-              aria-label="Sincronizar app y hoja de cálculo"
+              aria-label="Sincronizar app y Google Drive"
               title={
                 userEmail
                   ? `Sincronizar con Google Drive (${userEmail})`
@@ -242,9 +242,7 @@ export function ModeHubScreen({
                   className="group text-left rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 hover:border-blue-500 dark:hover:border-blue-500 transition-all flex flex-col justify-between min-h-[185px] shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-60"
                 >
                   <div>
-                    <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-950/70 dark:text-blue-400 border border-blue-200 dark:border-blue-800/60">
-                      <Music2 className="h-5 w-5" />
-                    </div>
+                    <AtrilBrandIcon alt="" className="h-11 w-11 rounded-xl shadow" />
                     <h2 className="mt-4 text-lg font-bold text-slate-900 dark:text-slate-100">
                       Mi Repertorio
                     </h2>
@@ -578,7 +576,7 @@ export function ModeHubScreen({
                           data-form-type="other"
                           value={joinLink}
                           onChange={(e) => setJoinLink(e.target.value)}
-                          placeholder="Pega el enlace compartido o ID de hoja..."
+                          placeholder="Pega el enlace compartido o ID del grupo..."
                           className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-9 pr-3.5 py-2 text-sm text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
                         />
                       </div>
@@ -606,6 +604,20 @@ export function ModeHubScreen({
             )}
           </div>
         </main>
+
+        <footer className="pt-2 pb-1 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <AtrilBrandIcon alt="" className="h-5 w-5 rounded-md" />
+          <span className="font-semibold text-slate-600 dark:text-slate-300">ATRIL</span>
+          <span aria-hidden="true">·</span>
+          <a
+            href="./privacy.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-slate-800 dark:hover:text-slate-200 underline underline-offset-4 transition-colors"
+          >
+            Política de Privacidad
+          </a>
+        </footer>
       </div>
     </div>
   );

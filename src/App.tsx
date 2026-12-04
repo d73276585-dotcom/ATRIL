@@ -31,6 +31,7 @@ import {
   SUPPORT_PHONE_STORAGE_KEY,
 } from './utils/supportConfig';
 import {
+  buildDriveFileViewUrl,
   enableGroupLinkSharing,
   findOrCreateGroupSpreadsheet,
   findOrCreatePersonalSpreadsheet,
@@ -163,6 +164,7 @@ import { ShareGroupModal } from './components/ShareGroupModal';
 import { ImportFromPersonalModal } from './components/ImportFromPersonalModal';
 import { LicenseInfoModal } from './components/LicenseInfoModal';
 import { ConfirmActionDialog } from './components/ConfirmActionDialog';
+import { AtrilBrandIcon } from './components/AtrilBrandIcon';
 
 type AppStage =
   | 'loading'
@@ -1051,7 +1053,7 @@ export default function App() {
                     spreadsheetId: resolvedId,
                     spreadsheetUrl:
                       resolvedCache?.spreadsheetUrl ??
-                      `https://docs.google.com/spreadsheets/d/${resolvedId}/edit`,
+                      buildDriveFileViewUrl(resolvedId),
                     shareInviteUrl: isLocalPendingGroupId(resolvedId)
                       ? null
                       : buildGroupInviteUrl(resolvedId, resolvedCache?.title || prev.workspaceName),
@@ -1335,7 +1337,7 @@ export default function App() {
           title: latestCached?.title || 'GRUPO COMPARTIDO',
           spreadsheetId: sheetId,
           spreadsheetUrl:
-            latestCached?.spreadsheetUrl ?? `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+            latestCached?.spreadsheetUrl ?? buildDriveFileViewUrl(sheetId),
           isPublicReadOnly: true,
           snapshot: {
             ...baseSnap,
@@ -1515,7 +1517,7 @@ export default function App() {
                 cleanGroupTitle(loaded.title) ||
                 cleanGroupTitle(sharePayload?.groupName || '') ||
                 'GRUPO';
-              const ownedSheetUrl = `https://docs.google.com/spreadsheets/d/${targetSheetId}/edit`;
+              const ownedSheetUrl = buildDriveFileViewUrl(targetSheetId);
               const ownedSummary: DriveSheetSummary = {
                 id: targetSheetId,
                 name: `Grupo: ${cleanOwnedName}`,
@@ -1631,7 +1633,7 @@ export default function App() {
             saveGroupCache(targetSheetId, {
               title: cleanName,
               spreadsheetId: targetSheetId,
-              spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${targetSheetId}/edit`,
+              spreadsheetUrl: buildDriveFileViewUrl(targetSheetId),
               isPublicReadOnly: true,
               snapshot: snapshotWithJoin,
               updatedAt: new Date().toISOString(),
@@ -1659,7 +1661,7 @@ export default function App() {
                 userName: shortMemberName.toUpperCase(),
                 workspaceName: cleanName,
                 spreadsheetId: targetSheetId,
-                spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${targetSheetId}/edit`,
+                spreadsheetUrl: buildDriveFileViewUrl(targetSheetId),
                 shareInviteUrl: cleanInviteUrl,
                 isPublicReadOnly: true,
               });
@@ -1676,7 +1678,7 @@ export default function App() {
                 message:
                   err instanceof Error
                     ? err.message
-                    : 'No se pudo cargar el repertorio del grupo desde Google Sheets.',
+                    : 'No se pudo cargar el repertorio del grupo desde Google Drive.',
               });
             }
           } finally {
@@ -1719,7 +1721,7 @@ export default function App() {
           ? null
           : ownedMatch?.webViewLink ??
             cached?.spreadsheetUrl ??
-            `https://docs.google.com/spreadsheets/d/${ownedId}/edit`;
+            buildDriveFileViewUrl(ownedId);
 
         const initialSnap: AtrilRepertoireSnapshot = cached?.snapshot ?? {
           songs: [],
@@ -1846,7 +1848,7 @@ export default function App() {
           userName: shortMemberName.toUpperCase(),
           workspaceName: cleanCachedName,
           spreadsheetId: groupSheetId,
-          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${groupSheetId}/edit`,
+          spreadsheetUrl: buildDriveFileViewUrl(groupSheetId),
           shareInviteUrl: cleanInviteUrl,
           isPublicReadOnly: true,
         });
@@ -1878,7 +1880,7 @@ export default function App() {
         userName: shortMemberName.toUpperCase(),
         workspaceName: optimisticTitle,
         spreadsheetId: groupSheetId,
-        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${groupSheetId}/edit`,
+        spreadsheetUrl: buildDriveFileViewUrl(groupSheetId),
         shareInviteUrl: optimisticInviteUrl,
         isPublicReadOnly: true,
       });
@@ -2299,7 +2301,7 @@ export default function App() {
         const existingSheet = loadOwnedGroupsCache().find((g) => g.id === mappedId) ?? {
           id: mappedId,
           name: `Grupo: ${cleanName}`,
-          webViewLink: `https://docs.google.com/spreadsheets/d/${mappedId}/edit`,
+          webViewLink: buildDriveFileViewUrl(mappedId),
         };
         const existingCache = loadGroupCache(mappedId);
         const isPublic = Boolean(existingCache?.isPublicReadOnly);
@@ -2307,7 +2309,7 @@ export default function App() {
           title: cleanName,
           spreadsheetId: mappedId,
           spreadsheetUrl:
-            existingSheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${mappedId}/edit`,
+            existingSheet.webViewLink ?? buildDriveFileViewUrl(mappedId),
           isPublicReadOnly: isPublic,
           snapshot: params.snapshot,
           syncedSnapshot: params.snapshot,
@@ -2337,7 +2339,7 @@ export default function App() {
           title: cleanName,
           spreadsheetId: sheet.id,
           spreadsheetUrl:
-            sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`,
+            sheet.webViewLink ?? buildDriveFileViewUrl(sheet.id),
           isPublicReadOnly: isPublic,
           snapshot: params.snapshot,
           syncedSnapshot: params.snapshot,
@@ -2357,7 +2359,7 @@ export default function App() {
           params.snapshot
         );
         const sheetUrl =
-          sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+          sheet.webViewLink ?? buildDriveFileViewUrl(sheet.id);
 
         if (createdNew) {
           if (params.deletedSongBackup) {
@@ -2557,7 +2559,7 @@ export default function App() {
             const { sheet, createdNew } = await findOrCreatePersonalSpreadsheet(token);
             targetSheetId = sheet.id;
             targetSheetUrl =
-              sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+              sheet.webViewLink ?? buildDriveFileViewUrl(sheet.id);
             if (createdNew) {
               await saveSpreadsheetSnapshot(token, sheet.id, personalCached.snapshot);
               mergedPersonal = personalCached.snapshot;
@@ -3078,7 +3080,7 @@ export default function App() {
         if (token) {
           const { sheet, createdNew } = await findOrCreatePersonalSpreadsheet(token);
           const sheetUrl =
-            sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+            sheet.webViewLink ?? buildDriveFileViewUrl(sheet.id);
           const latestCached = loadPersonalCache();
 
           if (createdNew) {
@@ -3433,7 +3435,7 @@ export default function App() {
     const isPendingDrive = isLocalPendingGroupId(sheet.id);
     const defaultSheetUrl = isPendingDrive
       ? null
-      : sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+      : sheet.webViewLink ?? buildDriveFileViewUrl(sheet.id);
 
     const enterGroupWorkspace = (
       snap: AtrilRepertoireSnapshot,
@@ -3763,7 +3765,7 @@ export default function App() {
         cleanGroupTitle(rawTitle || '') ||
         cleanGroupTitle(sharePayload?.groupName || '') ||
         'GRUPO';
-      const ownedSheetUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/edit`;
+      const ownedSheetUrl = buildDriveFileViewUrl(sheetId);
       const ownedSummary: DriveSheetSummary = {
         id: sheetId,
         name: `Grupo: ${cleanOwnedName}`,
@@ -3893,7 +3895,7 @@ export default function App() {
           saveGroupCache(sheetId, {
             title: cleanTitle,
             spreadsheetId: sheetId,
-            spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+            spreadsheetUrl: buildDriveFileViewUrl(sheetId),
             isPublicReadOnly: true,
             snapshot: snapshotWithJoin,
             updatedAt: new Date().toISOString(),
@@ -3916,7 +3918,7 @@ export default function App() {
               userName: effectiveName.toUpperCase(),
               workspaceName: cleanTitle,
               spreadsheetId: sheetId,
-              spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+              spreadsheetUrl: buildDriveFileViewUrl(sheetId),
               shareInviteUrl: cleanInviteUrl,
               isPublicReadOnly: true,
             });
@@ -3997,7 +3999,7 @@ export default function App() {
         userName: effectiveName.toUpperCase(),
         workspaceName: cleanGroupTitle(cached.title),
         spreadsheetId: sheetId,
-        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+        spreadsheetUrl: buildDriveFileViewUrl(sheetId),
         shareInviteUrl: buildGroupInviteUrl(sheetId, cleanGroupTitle(cached.title)),
         isPublicReadOnly: true,
       });
@@ -4027,7 +4029,7 @@ export default function App() {
       userName: effectiveName.toUpperCase(),
       workspaceName: optimisticTitle,
       spreadsheetId: sheetId,
-      spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+      spreadsheetUrl: buildDriveFileViewUrl(sheetId),
       shareInviteUrl: optimisticInviteUrl,
       isPublicReadOnly: true,
     });
@@ -4081,7 +4083,7 @@ export default function App() {
           const { sheet, createdNew } = await findOrCreatePersonalSpreadsheet(tok);
           sheetId = sheet.id;
           sheetUrl =
-            sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+            sheet.webViewLink ?? buildDriveFileViewUrl(sheet.id);
           if (!createdNew) {
             const loaded = await loadSpreadsheetSnapshot(tok, sheetId);
             const personalCached = loadPersonalCache();
@@ -4129,7 +4131,7 @@ export default function App() {
               deletedSongBackup,
             });
           const sheetUrl =
-            sheet.webViewLink ?? `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
+            sheet.webViewLink ?? buildDriveFileViewUrl(sheet.id);
           const resolvedSession: WorkspaceSession = {
             ...targetSession,
             spreadsheetId: sheet.id,
@@ -4161,7 +4163,7 @@ export default function App() {
             spreadsheetId: effectiveId,
             spreadsheetUrl:
               targetSession.spreadsheetUrl ??
-              `https://docs.google.com/spreadsheets/d/${effectiveId}/edit`,
+              buildDriveFileViewUrl(effectiveId),
             shareInviteUrl:
               targetSession.shareInviteUrl ??
               buildGroupInviteUrl(effectiveId, targetSession.workspaceName),
@@ -4205,7 +4207,7 @@ export default function App() {
         ? {
             ...rawSession,
             spreadsheetId: mappedId,
-            spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${mappedId}/edit`,
+            spreadsheetUrl: buildDriveFileViewUrl(mappedId),
             shareInviteUrl: buildGroupInviteUrl(mappedId, rawSession.workspaceName),
           }
         : rawSession;
@@ -4582,7 +4584,7 @@ export default function App() {
             spreadsheetId: sheetId,
             spreadsheetUrl:
               existingCache?.spreadsheetUrl ??
-              `https://docs.google.com/spreadsheets/d/${sheetId}/edit`,
+              buildDriveFileViewUrl(sheetId),
             isPublicReadOnly: true,
             snapshot: loaded.snapshot,
             updatedAt: new Date().toISOString(),
@@ -4880,7 +4882,7 @@ export default function App() {
               spreadsheetId: activeId,
               spreadsheetUrl:
                 latestGroupCache?.spreadsheetUrl ??
-                `https://docs.google.com/spreadsheets/d/${activeId}/edit`,
+                buildDriveFileViewUrl(activeId),
               isPublicReadOnly: isPublic,
               snapshot: merged,
               syncedSnapshot: merged,
@@ -4946,7 +4948,7 @@ export default function App() {
         return;
       }
       const message =
-        err instanceof Error ? err.message : 'No se pudo sincronizar con Google Sheets.';
+        err instanceof Error ? err.message : 'No se pudo sincronizar con Google Drive.';
       setWorkspaceSyncNotice({
         message,
         needsReconnect: false,
@@ -5074,7 +5076,7 @@ export default function App() {
       title: `Eliminar "${song.titulo}"`,
       message:
         accessToken && session.spreadsheetId && !session.isDemo
-          ? `Se moverá "${song.titulo}" a PAPELERA_ELIMINADAS y se actualizará tu hoja de Google Sheets.`
+          ? `Se moverá "${song.titulo}" al respaldo de eliminadas y se actualizará tu archivo en Google Drive.`
           : `¿Estás seguro que deseas eliminar "${song.titulo}"?`,
       confirmLabel: 'Sí, Eliminar',
       tone: 'danger',
@@ -6079,22 +6081,7 @@ export default function App() {
     return (
       <div className="min-h-[100dvh] bg-slate-100 dark:bg-slate-950 flex items-center justify-center p-6 pt-[calc(1.5rem+env(safe-area-inset-top))] pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
         <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl p-8 text-center">
-          <div className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/60 text-blue-600 dark:text-blue-400">
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="h-7 w-7"
-              aria-hidden="true"
-            >
-              <rect x="3" y="4" width="18" height="14" rx="2" />
-              <path d="M8 20h8" />
-              <path d="M12 18v2" />
-            </svg>
-          </div>
+          <AtrilBrandIcon alt="ATRIL" className="mx-auto mb-5 h-16 w-16 rounded-2xl shadow-lg" />
           <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 mb-2">
             Atril está abierto en otra pestaña
           </h1>
@@ -6115,8 +6102,16 @@ export default function App() {
 
   if (stage === 'loading') {
     return (
-      <div className="min-h-[100dvh] bg-slate-100 dark:bg-slate-950 flex items-center justify-center text-sm text-slate-600 dark:text-slate-400">
-        Cargando ATRIL...
+      <div className="min-h-[100dvh] bg-slate-100 dark:bg-slate-950 flex flex-col items-center justify-center gap-4 p-6 text-center">
+        <AtrilBrandIcon alt="ATRIL" className="h-20 w-20 rounded-2xl shadow-2xl" />
+        <div className="space-y-1">
+          <p className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100">
+            ATRIL
+          </p>
+          <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
+            Cargando repertorio...
+          </p>
+        </div>
       </div>
     );
   }

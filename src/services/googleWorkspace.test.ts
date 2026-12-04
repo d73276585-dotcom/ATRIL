@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildAtrilDriveJsonPayload,
+  buildDriveFileViewUrl,
   compute429BackoffMs,
+  createRepertoireSpreadsheet,
+  findOrCreateGroupSpreadsheet,
+  findOrCreatePersonalSpreadsheet,
   getSheetsRateLimitState,
   GoogleWorkspaceError,
   GroupDeletedError,
@@ -10,8 +15,10 @@ import {
   loadGroupAccessFromSheet,
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
+  parseAtrilSnapshotFromJson,
   resetSheetsRateLimitState,
   saveGroupAccessConfigToSheet,
+  saveSpreadsheetSnapshot,
   trashDriveSpreadsheet,
 } from './googleWorkspace';
 
@@ -24,7 +31,154 @@ test('compute429BackoffMs increases progressively and honors Retry-After headers
   assert.equal(compute429BackoffMs(1, '12'), 12_000);
 });
 
-test('loadSpreadsheetSnapshot uses batchGet, caches by spreadsheetId, and pauses without retrying immediately on 429', async () => {
+test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create JSON files via Drive v3, auto-grant anyone/reader permissions, and never call sheets.googleapis.com', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ method: string; url: string; body?: string }> = [];
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    requests.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
+
+    if (url.includes('drive/v3/files?q=') && method === 'GET') {
+      return new Response(JSON.stringify({ files: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          id: 'drv-group-101',
+          name: 'Grupo: BANDA SUR.json',
+          webViewLink: 'https://drive.google.com/file/d/drv-group-101/view',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/drv-group-101/permissions') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'reader' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const { sheet, createdNew } = await findOrCreateGroupSpreadsheet('tok-admin', 'Banda Sur', {
+      songs: [
+        {
+          id: '1',
+          orden: 1,
+          titulo: 'CLAVELES',
+          tonoOriginal: 'Am',
+          modalidad: 'MENOR',
+          genero: 'FOLKLORE',
+          ritmo: 'CUMBIA',
+          letraConAcordes: '[Am]Claveles',
+          tonosCantantes: { ANA: 'Cm' },
+        },
+      ],
+      repertorios: {},
+      ritmosOrder: ['CUMBIA'],
+      groupAccess: {
+        ownerEmail: 'admin@banda.com',
+        restrictedToMembers: false,
+        members: [],
+        blockedEmails: [],
+        joinedDevices: [],
+        blockedDevices: [],
+      },
+    });
+
+    assert.equal(createdNew, true);
+    assert.equal(sheet.id, 'drv-group-101');
+    assert.equal(
+      requests.some((r) => r.url.includes('sheets.googleapis.com')),
+      false
+    );
+
+    const uploadReq = requests.find((r) => r.url.includes('uploadType=multipart'));
+    assert.ok(uploadReq?.body?.includes('"mimeType":"application/json"'));
+    assert.ok(uploadReq?.body?.includes('"format":"atril-json-v1"'));
+    assert.ok(uploadReq?.body?.includes('"titulo":"CLAVELES"'));
+
+    const permReq = requests.find((r) => r.url.includes('/permissions'));
+    assert.ok(permReq);
+    assert.equal(permReq.method, 'POST');
+    assert.deepEqual(JSON.parse(permReq.body || '{}'), {
+      role: 'reader',
+      type: 'anyone',
+    });
+
+    assert.equal(
+      buildDriveFileViewUrl('drv-group-101'),
+      'https://drive.google.com/file/d/drv-group-101/view'
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
+test('findOrCreatePersonalSpreadsheet queries and creates personal JSON file in Drive without Google Sheets', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ method: string; url: string; body?: string }> = [];
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    requests.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
+
+    if (url.includes('drive/v3/files?q=') && method === 'GET') {
+      return new Response(JSON.stringify({ files: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          id: 'drv-personal-1',
+          name: 'Mi Repertorio - Atril.json',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res = await findOrCreatePersonalSpreadsheet('tok-user');
+    assert.equal(res.createdNew, true);
+    assert.equal(res.sheet.id, 'drv-personal-1');
+    assert.equal(
+      requests.some((r) => r.url.includes('sheets.googleapis.com')),
+      false
+    );
+    assert.equal(
+      requests.some((r) => r.url.includes('/permissions')),
+      false
+    );
+    const searchUrl = decodeURIComponent(requests[0].url);
+    assert.ok(searchUrl.includes("mimeType = 'application/json'"));
+    assert.ok(searchUrl.includes('Mi Repertorio - Atril.json'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
+test('loadSpreadsheetSnapshot reads JSON via Drive v3, caches by fileId, and pauses without retrying immediately on 429', async () => {
   const originalFetch = globalThis.fetch;
   let fetchCount = 0;
   let inFlightNow = 0;
@@ -40,31 +194,47 @@ test('loadSpreadsheetSnapshot uses batchGet, caches by spreadsheetId, and pauses
 
     const url = String(input);
     try {
-      if (url.includes('sheet-rate-limited')) {
+      assert.equal(url.includes('sheets.googleapis.com'), false);
+      if (url.includes('file-rate-limited')) {
         return new Response('Rate limit exceeded', {
           status: 429,
           headers: { 'Retry-After': '10' },
         });
       }
-      if (url.includes('/values:batchGet')) {
+      if (url.includes('alt=media')) {
         return new Response(
-          JSON.stringify({
-            valueRanges: [
-              {
-                values: [
-                  ['ID', 'ORDEN', 'TITULO', 'TONO_ORIGINAL', 'MODALIDAD', 'GENERO', 'RITMO', 'ESTRUCTURA'],
-                  ['1', '1', 'CANCION UNO', 'C', 'MAYOR', 'BALADA', 'BALADA', '[C]Hola'],
+          JSON.stringify(
+            buildAtrilDriveJsonPayload({
+              type: 'group',
+              name: 'Grupo: Banda Norte.json',
+              snapshot: {
+                songs: [
+                  {
+                    id: '1',
+                    orden: 1,
+                    titulo: 'CANCION UNO',
+                    tonoOriginal: 'C',
+                    modalidad: 'MAYOR',
+                    genero: 'BALADA',
+                    ritmo: 'BALADA',
+                    letraConAcordes: '[C]Hola',
+                    tonosCantantes: {},
+                  },
                 ],
+                repertorios: {},
+                ritmosOrder: ['BALADA'],
               },
-            ],
-          }),
+            })
+          ),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
       return new Response(
         JSON.stringify({
-          properties: { title: 'Grupo: Banda Norte' },
-          sheets: [{ properties: { title: 'CANCIONERO' } }],
+          id: 'file-cache-test',
+          name: 'Grupo: Banda Norte.json',
+          mimeType: 'application/json',
+          trashed: false,
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
@@ -74,29 +244,29 @@ test('loadSpreadsheetSnapshot uses batchGet, caches by spreadsheetId, and pauses
   }) as typeof fetch;
 
   try {
-    // 1) First load uses 2 sequential calls (metadata + batchGet), never parallel burst
-    const first = await loadSpreadsheetSnapshot('tok-1', 'sheet-cache-test');
-    assert.equal(first.title, 'Grupo: Banda Norte');
+    // 1) First load uses 2 sequential Drive API calls (metadata + alt=media), never parallel burst
+    const first = await loadSpreadsheetSnapshot('tok-1', 'file-cache-test');
+    assert.equal(first.title, 'Grupo: Banda Norte.json');
     assert.equal(first.snapshot.songs.length, 1);
     assert.equal(fetchCount, 2);
     assert.equal(maxConcurrentFetches, 1);
 
-    // 2) Second load within TTL reuses per-spreadsheetId cache (0 additional fetch calls)
-    const second = await loadSpreadsheetSnapshot('tok-1', 'sheet-cache-test');
+    // 2) Second load within TTL reuses per-fileId cache (0 additional fetch calls)
+    const second = await loadSpreadsheetSnapshot('tok-1', 'file-cache-test');
     assert.equal(second.snapshot.songs[0].titulo, 'CANCION UNO');
     assert.equal(fetchCount, 2);
 
-    // 3) Parallel requests for different sheets execute sequentially through the queue
+    // 3) Parallel requests for different files execute sequentially through the queue
     await Promise.all([
-      loadSpreadsheetSnapshot('tok-1', 'sheet-seq-a'),
-      loadSpreadsheetSnapshot('tok-1', 'sheet-seq-b'),
+      loadSpreadsheetSnapshot('tok-1', 'file-seq-a'),
+      loadSpreadsheetSnapshot('tok-1', 'file-seq-b'),
     ]);
     assert.equal(maxConcurrentFetches, 1);
     assert.equal(fetchCount, 6);
 
     // 4) 429 pauses immediately instead of looping retries, and blocks subsequent calls locally during cooldown
     await assert.rejects(
-      () => loadSpreadsheetSnapshot('tok-1', 'sheet-rate-limited'),
+      () => loadSpreadsheetSnapshot('tok-1', 'file-rate-limited'),
       (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 429
     );
     const after429FetchCount = fetchCount;
@@ -104,10 +274,9 @@ test('loadSpreadsheetSnapshot uses batchGet, caches by spreadsheetId, and pauses
     assert.ok(getSheetsRateLimitState().remainingMs > 1_000);
 
     await assert.rejects(
-      () => loadSpreadsheetSnapshot('tok-1', 'sheet-another-id'),
+      () => loadSpreadsheetSnapshot('tok-1', 'file-another-id'),
       (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 429
     );
-    // Zero network requests fired during active 429 cooldown
     assert.equal(fetchCount, after429FetchCount);
   } finally {
     globalThis.fetch = originalFetch;
@@ -116,11 +285,115 @@ test('loadSpreadsheetSnapshot uses batchGet, caches by spreadsheetId, and pauses
   }
 });
 
-test('loadPublicGroupSpreadsheet deduplicates concurrent polls, respects minIntervalMs/skipTitleProbe, and backs off on 429', async () => {
+test('saveSpreadsheetSnapshot patches JSON content with songs, groupAccess, and deletedSongsBackup via uploadType=media', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ method: string; url: string; body?: string }> = [];
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    requests.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
+
+    if (url.includes('alt=media') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: Demo.json',
+          songs: [],
+          repertorios: {},
+          ritmosOrder: ['CUMBIA'],
+          deletedSongsBackup: [
+            {
+              id: '9',
+              orden: 9,
+              titulo: 'ANTERIOR BORRADA',
+              tonoOriginal: 'G',
+              modalidad: 'MAYOR',
+              genero: 'CUMBIA',
+              ritmo: 'CUMBIA',
+              letraConAcordes: '[G]Old',
+              tonosCantantes: {},
+              deletedAt: '2026-12-01T00:00:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('uploadType=media') && method === 'PATCH') {
+      return new Response(JSON.stringify({ id: 'drv-save-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await saveSpreadsheetSnapshot(
+      'tok-admin',
+      'drv-save-1',
+      {
+        songs: [
+          {
+            id: '1',
+            orden: 1,
+            titulo: 'NUEVA',
+            tonoOriginal: 'C',
+            modalidad: 'MAYOR',
+            genero: 'CUMBIA',
+            ritmo: 'CUMBIA',
+            letraConAcordes: '[C]Nueva',
+            tonosCantantes: {},
+          },
+        ],
+        repertorios: {},
+        ritmosOrder: ['CUMBIA'],
+      },
+      {
+        id: '2',
+        orden: 2,
+        titulo: 'ELIMINADA AHORA',
+        tonoOriginal: 'D',
+        modalidad: 'MAYOR',
+        genero: 'CUMBIA',
+        ritmo: 'CUMBIA',
+        letraConAcordes: '[D]Bye',
+        tonosCantantes: {},
+      }
+    );
+
+    const patchReq = requests.find((r) => r.method === 'PATCH');
+    assert.ok(patchReq);
+    assert.ok(patchReq.url.includes('/upload/drive/v3/files/drv-save-1?uploadType=media'));
+    const bodyJson = JSON.parse(patchReq.body || '{}');
+    assert.equal(bodyJson.songs.length, 1);
+    assert.equal(bodyJson.deletedSongsBackup.length, 2);
+    assert.equal(bodyJson.deletedSongsBackup[0].titulo, 'ELIMINADA AHORA');
+    assert.equal(bodyJson.deletedSongsBackup[1].titulo, 'ANTERIOR BORRADA');
+    assert.equal(
+      requests.some((r) => r.url.includes('sheets.googleapis.com')),
+      false
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
+test('loadPublicGroupSpreadsheet reads public Drive JSON without login, deduplicates polls, respects minIntervalMs, and backs off on 429', async () => {
   const originalFetch = globalThis.fetch;
   let fetchCount = 0;
-  let htmlTitleFetchCount = 0;
+  let metaProbeCount = 0;
   let currentSongTitle = 'CANCION INICIAL';
+  const requestedUrls: string[] = [];
 
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
@@ -128,41 +401,70 @@ test('loadPublicGroupSpreadsheet deduplicates concurrent polls, respects minInte
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     fetchCount += 1;
     const url = String(input);
+    requestedUrls.push(url);
 
     if (url.includes('pub-429')) {
       return new Response('Too Many Requests', { status: 429 });
     }
-    if (url.includes('/htmlview')) {
-      htmlTitleFetchCount += 1;
-      return new Response('<html><head><title>Grupo: Orquesta Live - Google Drive</title></head></html>', {
-        status: 200,
-        headers: { 'Content-Type': 'text/html' },
-      });
-    }
-    if (url.includes('sheet=CANCIONERO')) {
+    if (url.includes('fields=')) {
+      metaProbeCount += 1;
       return new Response(
-        `ID,ORDEN,TITULO,TONO_ORIGINAL,MODALIDAD,GENERO,RITMO,ESTRUCTURA\n1,1,${currentSongTitle},C,MAYOR,CUMBIA,CUMBIA,[C]Letra`,
-        { status: 200, headers: { 'Content-Type': 'text/csv' } }
+        JSON.stringify({
+          id: 'pub-1',
+          name: 'Grupo: Orquesta Live.json',
+          mimeType: 'application/json',
+          trashed: false,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('alt=media')) {
+      return new Response(
+        JSON.stringify({
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: Orquesta Live.json',
+          songs: [
+            {
+              id: '1',
+              orden: 1,
+              titulo: currentSongTitle,
+              tonoOriginal: 'C',
+              modalidad: 'MAYOR',
+              genero: 'CUMBIA',
+              ritmo: 'CUMBIA',
+              letraConAcordes: '[C]Letra',
+              tonosCantantes: {},
+            },
+          ],
+          repertorios: {},
+          ritmosOrder: ['CUMBIA'],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
     return new Response('', { status: 404 });
   }) as typeof fetch;
 
   try {
-    // Concurrent initial calls share a single set of 4 CSV + 1 htmlview fetch (5 total)
+    // Concurrent initial calls share a single alt=media + meta fetch (2 total)
     const [a, b] = await Promise.all([
       loadPublicGroupSpreadsheet('pub-1', null),
       loadPublicGroupSpreadsheet('pub-1', null),
     ]);
-    assert.equal(a.title, 'Grupo: Orquesta Live');
+    assert.equal(a.title, 'Grupo: Orquesta Live.json');
     assert.equal(b.snapshot.songs[0].titulo, 'CANCION INICIAL');
-    assert.equal(fetchCount, 5);
-    assert.equal(htmlTitleFetchCount, 1);
+    assert.equal(fetchCount, 2);
+    assert.equal(metaProbeCount, 1);
+    assert.equal(
+      requestedUrls.some((u) => u.includes('docs.google.com/spreadsheets')),
+      false
+    );
 
     // Non-forced call hits cache (0 fetches)
     const cached = await loadPublicGroupSpreadsheet('pub-1', null);
     assert.equal(cached.snapshot.songs[0].titulo, 'CANCION INICIAL');
-    assert.equal(fetchCount, 5);
+    assert.equal(fetchCount, 2);
 
     // Forced call gated by minIntervalMs reuses cache
     await loadPublicGroupSpreadsheet('pub-1', null, {
@@ -170,18 +472,18 @@ test('loadPublicGroupSpreadsheet deduplicates concurrent polls, respects minInte
       skipTitleProbe: true,
       minIntervalMs: 60_000,
     });
-    assert.equal(fetchCount, 5);
+    assert.equal(fetchCount, 2);
 
-    // Forced background poll with skipTitleProbe fetches new CSV without hitting /htmlview
+    // Forced background poll with skipTitleProbe fetches new JSON in 1 call without hitting meta
     currentSongTitle = 'CANCION EDITADA ADMIN';
     const updated = await loadPublicGroupSpreadsheet('pub-1', null, {
       forceRefresh: true,
       skipTitleProbe: true,
     });
-    assert.equal(updated.title, 'Grupo: Orquesta Live');
+    assert.equal(updated.title, 'Grupo: Orquesta Live.json');
     assert.equal(updated.snapshot.songs[0].titulo, 'CANCION EDITADA ADMIN');
-    assert.equal(htmlTitleFetchCount, 1);
-    assert.equal(fetchCount, 9);
+    assert.equal(metaProbeCount, 1);
+    assert.equal(fetchCount, 3);
 
     // 429 enters cooldown and prevents subsequent fetch calls
     await assert.rejects(
@@ -203,7 +505,7 @@ test('loadPublicGroupSpreadsheet deduplicates concurrent polls, respects minInte
   }
 });
 
-test('loadPublicGroupSpreadsheet with preferPublicFirst queries public CSV with _ts first even when member has accessToken', async () => {
+test('loadPublicGroupSpreadsheet with preferPublicFirst queries Drive API public endpoint first even when member has accessToken', async () => {
   const originalFetch = globalThis.fetch;
   const calledUrls: string[] = [];
 
@@ -214,17 +516,40 @@ test('loadPublicGroupSpreadsheet with preferPublicFirst queries public CSV with 
     const url = String(input);
     calledUrls.push(url);
 
-    if (url.includes('docs.google.com') && url.includes('sheet=CANCIONERO')) {
+    if (url.includes('alt=media') && url.includes('key=')) {
       return new Response(
-        'ID,ORDEN,TITULO,TONO_ORIGINAL,MODALIDAD,GENERO,RITMO,ESTRUCTURA\n1,1,CAMBIO ADMIN VIVO,D,MAYOR,CUMBIA,CUMBIA,[D]Vivo',
-        { status: 200, headers: { 'Content-Type': 'text/csv' } }
+        JSON.stringify({
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: Orquesta Viva.json',
+          songs: [
+            {
+              id: '1',
+              orden: 1,
+              titulo: 'CAMBIO ADMIN VIVO',
+              tonoOriginal: 'D',
+              modalidad: 'MAYOR',
+              genero: 'CUMBIA',
+              ritmo: 'CUMBIA',
+              letraConAcordes: '[D]Vivo',
+              tonosCantantes: {},
+            },
+          ],
+          repertorios: {},
+          ritmosOrder: ['CUMBIA'],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('/htmlview')) {
-      return new Response('<html><head><title>Grupo: Orquesta Viva - Google Sheets</title></head></html>', {
-        status: 200,
-        headers: { 'Content-Type': 'text/html' },
-      });
+    if (url.includes('fields=') && url.includes('key=')) {
+      return new Response(
+        JSON.stringify({
+          id: 'pub-pref',
+          name: 'Grupo: Orquesta Viva.json',
+          trashed: false,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
     }
     return new Response('', { status: 404 });
   }) as typeof fetch;
@@ -240,7 +565,7 @@ test('loadPublicGroupSpreadsheet with preferPublicFirst queries public CSV with 
       false
     );
     assert.equal(
-      calledUrls.some((u) => u.includes('gviz/tq') && u.includes('&_ts=')),
+      calledUrls.some((u) => u.includes('drive/v3/files/pub-pref') && u.includes('alt=media') && u.includes('_ts=')),
       true
     );
   } finally {
@@ -250,7 +575,7 @@ test('loadPublicGroupSpreadsheet with preferPublicFirst queries public CSV with 
   }
 });
 
-test('trashDriveSpreadsheet writes deleted/DELETED CONFIG marker before trashing Drive file, and reads detect GroupDeletedError', async () => {
+test('trashDriveSpreadsheet writes deleted/DELETED marker in JSON before trashing Drive file, and reads detect GroupDeletedError', async () => {
   const originalFetch = globalThis.fetch;
   const sequence: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -262,62 +587,80 @@ test('trashDriveSpreadsheet writes deleted/DELETED CONFIG marker before trashing
     const method = (init?.method || 'GET').toUpperCase();
     sequence.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
 
-    if (url.includes('/values/CONFIG!A1:B100') && method === 'GET') {
+    if (url.includes('/drive/v3/files/drv-del-1?alt=media') && method === 'GET') {
       return new Response(
         JSON.stringify({
-          values: [
-            ['CLAVE', 'VALOR'],
-            ['ritmo_order', '["CUMBIA"]'],
-            ['group_access', '{"restrictedToMembers":false,"members":[],"blockedEmails":[]}'],
-          ],
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: Demo.json',
+          songs: [],
+          repertorios: {},
+          ritmosOrder: ['CUMBIA'],
+          groupAccess: { restrictedToMembers: false, members: [], blockedEmails: [] },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('/values/CONFIG!A1') && method === 'PUT') {
-      return new Response(JSON.stringify({ updatedRange: 'CONFIG!A1:B4' }), {
+    if (url.includes('/upload/drive/v3/files/drv-del-1?uploadType=media') && method === 'PATCH') {
+      return new Response(JSON.stringify({ id: 'drv-del-1' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.includes('/drive/v3/files/sheet-del-1') && method === 'PATCH') {
-      return new Response(JSON.stringify({ id: 'sheet-del-1', trashed: true }), {
+    if (url.endsWith('/drive/v3/files/drv-del-1') && method === 'PATCH') {
+      return new Response(JSON.stringify({ id: 'drv-del-1', trashed: true }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.includes('sheet=CONFIG') && url.includes('sheet-del-marked')) {
+    if (url.includes('drv-del-marked') && url.includes('alt=media')) {
       return new Response(
-        'CLAVE,VALOR\ngroup_access,"{""restrictedToMembers"":false,""deleted"":true,""status"":""DELETED""}"\ngroup_status,DELETED',
-        { status: 200, headers: { 'Content-Type': 'text/csv' } }
+        JSON.stringify({
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: Marked.json',
+          deleted: true,
+          status: 'DELETED',
+          songs: [{ id: '1', orden: 1, titulo: 'TEMA', tonoOriginal: 'C', modalidad: 'MAYOR', genero: 'CUMBIA', ritmo: 'CUMBIA', letraConAcordes: '', tonosCantantes: {} }],
+          repertorios: {},
+          ritmosOrder: ['CUMBIA'],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('sheet-del-404')) {
-      return new Response('Not Found', { status: 404 });
-    }
-    if (url.includes('docs.google.com') && url.includes('sheet-del-marked')) {
-      return new Response('ID,ORDEN,TITULO\n1,1,TEMA', {
+    if (url.includes('drv-del-trashed') && url.includes('fields=')) {
+      return new Response(JSON.stringify({ id: 'drv-del-trashed', trashed: true }), {
         status: 200,
-        headers: { 'Content-Type': 'text/csv' },
+        headers: { 'Content-Type': 'application/json' },
       });
+    }
+    if (url.includes('drv-del-trashed') && url.includes('alt=media')) {
+      return new Response(
+        JSON.stringify({ format: 'atril-json-v1', type: 'group', name: 'Grupo: Old.json', songs: [], repertorios: {}, ritmosOrder: ['CUMBIA'] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('drv-del-404')) {
+      return new Response('Not Found', { status: 404 });
     }
     return new Response('', { status: 404 });
   }) as typeof fetch;
 
   try {
-    await trashDriveSpreadsheet('tok-admin', 'sheet-del-1');
+    await trashDriveSpreadsheet('tok-admin', 'drv-del-1');
     assert.equal(sequence.length, 3);
     assert.equal(sequence[0].method, 'GET');
-    assert.equal(sequence[1].method, 'PUT');
-    assert.ok(sequence[1].body?.includes('\\"deleted\\":true'));
-    assert.ok(sequence[1].body?.includes('DELETED'));
+    assert.equal(sequence[1].method, 'PATCH');
+    assert.ok(sequence[1].url.includes('uploadType=media'));
+    assert.ok(sequence[1].body?.includes('"deleted":true'));
+    assert.ok(sequence[1].body?.includes('"status":"DELETED"'));
     assert.equal(sequence[2].method, 'PATCH');
     assert.ok(sequence[2].body?.includes('"trashed":true'));
     assert.ok(sequence[2].body?.includes('"atrilDeleted":"true"'));
 
     await assert.rejects(
       () =>
-        loadPublicGroupSpreadsheet('sheet-del-marked', null, {
+        loadPublicGroupSpreadsheet('drv-del-marked', null, {
           forceRefresh: true,
           preferPublicFirst: true,
         }),
@@ -326,34 +669,16 @@ test('trashDriveSpreadsheet writes deleted/DELETED CONFIG marker before trashing
 
     await assert.rejects(
       () =>
-        loadPublicGroupSpreadsheet('sheet-del-404', null, {
+        loadPublicGroupSpreadsheet('drv-del-404', null, {
           forceRefresh: true,
           preferPublicFirst: true,
         }),
       (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
     );
 
-    // Even if public gviz CDN briefly serves stale CSV, trashed htmlview triggers GroupDeletedError
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('/htmlview')) {
-        return new Response('<html><body>Este archivo está en la papelera.</body></html>', {
-          status: 200,
-          headers: { 'Content-Type': 'text/html' },
-        });
-      }
-      if (url.includes('sheet=CANCIONERO')) {
-        return new Response('ID,ORDEN,TITULO\n1,1,TEMA VIEJO', {
-          status: 200,
-          headers: { 'Content-Type': 'text/csv' },
-        });
-      }
-      return new Response('', { status: 404 });
-    }) as typeof fetch;
-
     await assert.rejects(
       () =>
-        loadPublicGroupSpreadsheet('sheet-del-trash-html', null, {
+        loadPublicGroupSpreadsheet('drv-del-trashed', null, {
           forceRefresh: true,
           preferPublicFirst: true,
           skipTitleProbe: false,
@@ -367,7 +692,7 @@ test('trashDriveSpreadsheet writes deleted/DELETED CONFIG marker before trashing
   }
 });
 
-test('loadGroupAccessFromSheet and saveGroupAccessConfigToSheet perform single-request CONFIG sync with ownerEmail', async () => {
+test('loadGroupAccessFromSheet and saveGroupAccessConfigToSheet preserve songs while backing up joinedDevices & ownerEmail in Drive JSON', async () => {
   const originalFetch = globalThis.fetch;
   const requests: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -379,38 +704,49 @@ test('loadGroupAccessFromSheet and saveGroupAccessConfigToSheet perform single-r
     const method = (init?.method || 'GET').toUpperCase();
     requests.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
 
-    if (url.includes('sheet-cfg-1/values/CONFIG!A1:B100') && method === 'GET') {
+    if (url.includes('drv-cfg-1?alt=media') && method === 'GET') {
       return new Response(
         JSON.stringify({
-          values: [
-            ['CLAVE', 'VALOR'],
-            ['ritmo_order', '["CUMBIA"]'],
-            [
-              'group_access',
-              JSON.stringify({
-                ownerUid: 'admin@banda.com',
-                ownerEmail: 'admin@banda.com',
-                restrictedToMembers: false,
-                members: [],
-                blockedEmails: [],
-                joinedDevices: [
-                  {
-                    deviceId: 'DEV-MEM-9',
-                    name: 'Juan Perez',
-                    joinedAt: '2026-12-01T00:00:00Z',
-                    lastSeenAt: '2026-12-01T00:01:00Z',
-                  },
-                ],
-              }),
-            ],
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: Ensayo.json',
+          songs: [
+            {
+              id: '10',
+              orden: 1,
+              titulo: 'TEMA EXISTENTE',
+              tonoOriginal: 'E',
+              modalidad: 'MAYOR',
+              genero: 'CUMBIA',
+              ritmo: 'CUMBIA',
+              letraConAcordes: '[E]Preservado',
+              tonosCantantes: {},
+            },
           ],
+          repertorios: {},
+          ritmosOrder: ['CUMBIA'],
+          groupAccess: {
+            ownerUid: 'admin@banda.com',
+            ownerEmail: 'admin@banda.com',
+            restrictedToMembers: false,
+            members: [],
+            blockedEmails: [],
+            joinedDevices: [
+              {
+                deviceId: 'DEV-MEM-9',
+                name: 'Juan Perez',
+                joinedAt: '2026-12-01T00:00:00Z',
+                lastSeenAt: '2026-12-01T00:01:00Z',
+              },
+            ],
+          },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
 
-    if (url.includes('sheet-cfg-1/values/CONFIG!A1') && method === 'PUT') {
-      return new Response(JSON.stringify({ updatedRange: 'CONFIG!A1:B3' }), {
+    if (url.includes('/upload/drive/v3/files/drv-cfg-1?uploadType=media') && method === 'PATCH') {
+      return new Response(JSON.stringify({ id: 'drv-cfg-1' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -420,14 +756,14 @@ test('loadGroupAccessFromSheet and saveGroupAccessConfigToSheet perform single-r
   }) as typeof fetch;
 
   try {
-    const loaded = await loadGroupAccessFromSheet('tok-admin', 'sheet-cfg-1', {
+    const loaded = await loadGroupAccessFromSheet('tok-admin', 'drv-cfg-1', {
       forceRefresh: true,
     });
     assert.equal(requests.length, 1);
     assert.equal(loaded.groupAccess?.ownerEmail, 'admin@banda.com');
     assert.equal(loaded.groupAccess?.joinedDevices?.length, 1);
 
-    await saveGroupAccessConfigToSheet('tok-admin', 'sheet-cfg-1', {
+    await saveGroupAccessConfigToSheet('tok-admin', 'drv-cfg-1', {
       ...loaded.groupAccess!,
       joinedDevices: [
         ...loaded.groupAccess!.joinedDevices!,
@@ -438,10 +774,22 @@ test('loadGroupAccessFromSheet and saveGroupAccessConfigToSheet perform single-r
           lastSeenAt: '2026-12-01T00:02:00Z',
         },
       ],
+      blockedDevices: [
+        {
+          deviceId: 'DEV-BLK-1',
+          name: 'Bloqueado',
+          joinedAt: '2026-12-01T00:00:00Z',
+          lastSeenAt: '2026-12-01T00:00:00Z',
+        },
+      ],
     });
     assert.equal(requests.length, 2);
-    assert.equal(requests[1].method, 'PUT');
-    assert.ok(requests[1].body?.includes('DEV-MEM-10'));
+    assert.equal(requests[1].method, 'PATCH');
+    const savedPayload = JSON.parse(requests[1].body || '{}');
+    assert.equal(savedPayload.songs.length, 1);
+    assert.equal(savedPayload.songs[0].titulo, 'TEMA EXISTENTE');
+    assert.equal(savedPayload.groupAccess.joinedDevices.length, 2);
+    assert.equal(savedPayload.groupAccess.blockedDevices[0].deviceId, 'DEV-BLK-1');
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();
@@ -449,5 +797,77 @@ test('loadGroupAccessFromSheet and saveGroupAccessConfigToSheet perform single-r
   }
 });
 
+test('parseAtrilSnapshotFromJson normalizes songs, repertoires, ritmosOrder, and groupAccess safely', () => {
+  const parsed = parseAtrilSnapshotFromJson({
+    format: 'atril-json-v1',
+    type: 'group',
+    name: 'Grupo: Prueba.json',
+    songs: [
+      {
+        id: '2',
+        orden: 2,
+        titulo: 'segunda',
+        tonoOriginal: 'd',
+        modalidad: 'menor',
+        genero: 'huayno',
+        ritmo: 'huayno',
+        letraConAcordes: '[Dm]Test',
+        tonosCantantes: { ' carlos ': 'em' },
+      },
+    ],
+    repertorios: {
+      rep1: {
+        id: 'rep1',
+        nombre: 'Sabado',
+        cantante: 'carlos',
+        canciones: ['2'],
+        cantantesCanciones: { '2': 'CARLOS' },
+        colores: {},
+      },
+    },
+    ritmosOrder: ['huayno'],
+    groupAccess: {
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: ['EX@MAIL.COM'],
+    },
+  });
 
+  assert.equal(parsed.deleted, false);
+  assert.equal(parsed.snapshot.songs[0].titulo, 'SEGUNDA');
+  assert.equal(parsed.snapshot.songs[0].tonosCantantes.CARLOS, 'EM');
+  assert.deepEqual(parsed.snapshot.ritmosOrder, ['HUAYNO']);
+  assert.deepEqual(parsed.snapshot.groupAccess?.blockedEmails, ['ex@mail.com']);
+  assert.equal(parsed.snapshot.repertorios.rep1.nombre, 'SABADO');
+});
 
+test('createRepertoireSpreadsheet builds valid JSON file for personal use without sensitive permissions', async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedBody = '';
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    capturedBody = typeof init?.body === 'string' ? init.body : '';
+    return new Response(JSON.stringify({ id: 'p-json-1', name: 'Mi Repertorio - Atril.json' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const summary = await createRepertoireSpreadsheet('tok-1', 'Mi Repertorio - Atril', {
+      songs: [],
+      repertorios: {},
+      ritmosOrder: ['CUMBIA'],
+    });
+    assert.equal(summary.id, 'p-json-1');
+    assert.equal(summary.name, 'Mi Repertorio - Atril.json');
+    assert.ok(capturedBody.includes('"atrilType":"personal"'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});

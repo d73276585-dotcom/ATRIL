@@ -17,6 +17,11 @@ export default defineConfig(() => {
         includeAssets: [
           'manifest.json',
           'privacy.html',
+          'atril-logo.png',
+          'favicon.ico',
+          'favicon-32x32.png',
+          'icon-192.png',
+          'icon-512.png',
           'icon.svg',
           'icon-maskable.svg',
           'apple-touch-icon.png',
@@ -25,7 +30,9 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
         ],
         workbox: {
+          cacheId: 'atril-lyre-v2',
           globPatterns: ['**/*.{js,css,html,ico,png,svg,json,woff,woff2}'],
+          ignoreURLParametersMatching: [/^v$/],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           navigateFallback: 'index.html',
@@ -35,7 +42,7 @@ export default defineConfig(() => {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'google-fonts-cache',
+                cacheName: 'google-fonts-cache-v2',
                 expiration: {
                   maxEntries: 10,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
@@ -49,7 +56,7 @@ export default defineConfig(() => {
               urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'gstatic-fonts-cache',
+                cacheName: 'gstatic-fonts-cache-v2',
                 expiration: {
                   maxEntries: 10,
                   maxAgeSeconds: 60 * 60 * 24 * 365,

@@ -8,8 +8,10 @@
       name="description"
       content="Política de privacidad de ATRIL: uso exclusivo del permiso mínimo Google Drive (drive.file) para guardar los repertorios y canciones creados por el usuario."
     />
-    <meta name="theme-color" content="#020617" />
-    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <meta name="theme-color" content="#000000" />
+    <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32x32.png?v=lyre2" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg?v=lyre2" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=lyre2" />
     <style>
       :root {
         color-scheme: dark;
@@ -55,16 +57,13 @@
         gap: 12px;
       }
       .badge {
-        width: 40px;
-        height: 40px;
+        width: 44px;
+        height: 44px;
         border-radius: 12px;
-        background-color: #2563eb;
-        color: #ffffff;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-weight: 800;
-        font-size: 18px;
+        background-color: #000000;
+        border: 1px solid rgba(245, 158, 11, 0.35);
+        object-fit: cover;
+        display: block;
         flex-shrink: 0;
       }
       h1 {
@@ -129,6 +128,18 @@
         border-top: 1px solid #1e293b;
         font-size: 0.82rem;
         color: #94a3b8;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .footer-icon {
+        width: 24px;
+        height: 24px;
+        border-radius: 6px;
+        background-color: #000000;
+        border: 1px solid rgba(245, 158, 11, 0.35);
+        object-fit: cover;
+        flex-shrink: 0;
       }
     </style>
   </head>
@@ -136,7 +147,7 @@
     <main class="container">
       <div class="header">
         <div class="brand">
-          <div class="badge" aria-hidden="true">♪</div>
+          <img class="badge" src="./atril-logo.png" alt="ATRIL" />
           <div>
             <h1>Política de Privacidad — ATRIL</h1>
             <p class="subtitle">Última actualización: noviembre de 2026</p>
@@ -217,8 +228,11 @@
       </p>
 
       <div class="footer">
-        ATRIL — Cancionero y gestión de repertorios musicales. Acceso público sin requerimiento de
-        inicio de sesión.
+        <img class="footer-icon" src="./atril-logo.png" alt="" aria-hidden="true" />
+        <span>
+          ATRIL — Cancionero y gestión de repertorios musicales. Acceso público sin requerimiento de
+          inicio de sesión.
+        </span>
       </div>
     </main>
   </body>

@@ -1,9 +1,10 @@
-import { CheckCircle2, MessageCircle, Music2, ShieldCheck, X } from 'lucide-react';
+import { CheckCircle2, MessageCircle, ShieldCheck, X } from 'lucide-react';
 import {
   buildWhatsAppSupportUrl,
   formatSupportPhoneDisplay,
   getCachedSupportPhone,
 } from '../utils/supportConfig';
+import { AtrilBrandIcon } from './AtrilBrandIcon';
 
 interface LicenseInfoModalProps {
   isOpen: boolean;
@@ -49,9 +50,7 @@ export function LicenseInfoModal({
         </button>
 
         <div className="flex flex-col items-center text-center pt-1">
-          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-blue-600 text-white shadow-lg">
-            <Music2 className="h-6 w-6" />
-          </div>
+          <AtrilBrandIcon alt="ATRIL" className="h-14 w-14 rounded-2xl shadow-lg" />
           <h2
             id="license-info-title"
             className="mt-3 text-lg font-bold text-slate-900 dark:text-slate-100"

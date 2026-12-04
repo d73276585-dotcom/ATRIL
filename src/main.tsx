@@ -11,6 +11,11 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   try {
     const swRegistration = registerSW({
       immediate: true,
+      onRegisteredSW: (_swUrl, registration) => {
+        if (registration) {
+          void registration.update().catch(() => {});
+        }
+      },
       onRegisterError: () => {
         // Ignore Service Worker registration failures offline or in restricted environments
       },

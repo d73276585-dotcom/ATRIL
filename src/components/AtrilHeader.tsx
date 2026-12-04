@@ -6,7 +6,6 @@ import {
   Maximize2,
   Minimize2,
   Moon,
-  Music2,
   RefreshCw,
   Search,
   Share2,
@@ -17,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { WorkspaceSession } from '../types/repertoire';
 import { formatGroupDisplayName, formatShortPersonName } from '../utils/activation';
+import { AtrilBrandIcon } from './AtrilBrandIcon';
 
 interface AtrilHeaderProps {
   session: WorkspaceSession;
@@ -96,9 +96,9 @@ export function AtrilHeader({
               onClick={onResetNavigation}
               aria-label="Volver al menú principal de repertorios y géneros"
               title="Volver al menú principal del repertorio"
-              className="p-2 sm:p-2.5 bg-blue-600 hover:bg-blue-500 rounded-xl shadow cursor-pointer transition-colors flex-shrink-0 text-white touch-manipulation"
+              className="rounded-xl shadow cursor-pointer transition-transform hover:scale-105 flex-shrink-0 touch-manipulation overflow-hidden"
             >
-              <Music2 className="h-4 w-4" />
+              <AtrilBrandIcon alt="" className="h-9 w-9 sm:h-10 sm:w-10 rounded-xl" />
             </button>
             <button
               type="button"
@@ -214,11 +214,11 @@ export function AtrilHeader({
           <button
             type="button"
             onClick={onReload}
-            aria-label="Sincronizar con Google Sheets"
+            aria-label="Sincronizar con Google Drive"
             title={
               session.mode === 'join-group'
                 ? 'Descargar últimos cambios del grupo'
-                : 'Sincronizar app y hoja de cálculo'
+                : 'Sincronizar app y Google Drive'
             }
             className="bg-sky-50 dark:bg-sky-600/20 hover:bg-sky-100 dark:hover:bg-sky-600/40 border border-sky-200 dark:border-sky-500/40 text-sky-700 dark:text-sky-300 w-[34px] h-[34px] sm:w-[36px] sm:h-[36px] rounded-xl text-xs transition shadow-sm font-bold flex items-center justify-center shrink-0 touch-manipulation"
           >

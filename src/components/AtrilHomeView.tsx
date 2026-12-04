@@ -5,7 +5,6 @@ import {
   ChevronDown,
   ChevronRight,
   GripHorizontal,
-  Guitar,
   ListChecks,
   Mic,
   Plus,
@@ -13,6 +12,7 @@ import {
 import type { AtrilView, RepertoriosMap, Song } from '../types/repertoire';
 import { getDisplayKeyAndModalityText } from '../utils/chords';
 import { sortRepertoireEntries } from '../utils/correlativeOrder';
+import { AtrilBrandIcon } from './AtrilBrandIcon';
 
 interface AtrilHomeViewProps {
   currentView: Extract<AtrilView, 'generos' | 'ritmos_genero' | 'lista_genero'>;
@@ -467,7 +467,7 @@ export function AtrilHomeView({
       {/* EXPLORAR POR GÉNERO */}
       <section className="space-y-2 flex-shrink-0">
         <h2 className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
-          <Guitar className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+          <AtrilBrandIcon alt="" className="h-4 w-4 rounded" />
           <span>Explorar por Género</span>
         </h2>
 

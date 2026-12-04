@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { AtrilBrandIcon } from './AtrilBrandIcon';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -44,9 +45,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       return (
         <div className="min-h-[100dvh] bg-slate-950 text-slate-100 flex items-center justify-center p-6">
           <div className="w-full max-w-md rounded-2xl border border-rose-800/60 bg-slate-900 p-6 shadow-2xl space-y-4">
-            <h1 className="text-lg font-bold text-rose-400">
-              Atril encontró un problema de sincronización
-            </h1>
+            <div className="flex items-center gap-3">
+              <AtrilBrandIcon alt="ATRIL" className="h-10 w-10 shrink-0 rounded-xl shadow" />
+              <h1 className="text-lg font-bold text-rose-400">
+                Atril encontró un problema de sincronización
+              </h1>
+            </div>
             <p className="text-xs leading-relaxed text-slate-300 break-words">
               {this.state.message}
             </p>

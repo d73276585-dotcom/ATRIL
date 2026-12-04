@@ -595,3 +595,22 @@ test('evaluateVerifyLicenseResponse distinguishes explicit revocation from incon
   });
 });
 
+test('OAuth scope uses drive.file exclusively without spreadsheets, and .json group filenames normalize cleanly', () => {
+  assert.deepEqual([...WORKSPACE_SCOPES], ['https://www.googleapis.com/auth/drive.file']);
+  assert.equal(
+    WORKSPACE_SCOPES.some((s) => s.includes('spreadsheets')),
+    false
+  );
+
+  assert.equal(formatGroupHeaderName('Grupo: Banda Norte.json'), 'Banda Norte');
+  assert.equal(formatGroupDisplayName('Grupo: Banda Norte.json'), 'BANDA NORTE');
+  assert.equal(formatGroupDisplayName('Grupo: Orquesta Live - Atril.json'), 'ORQUESTA LIVE');
+
+  const driveId = '1AbCdEfGhIjKlMnOpQrStUvWxYz012345';
+  assert.equal(
+    extractSpreadsheetId(`https://drive.google.com/file/d/${driveId}/view?usp=sharing`),
+    driveId
+  );
+});
+
+

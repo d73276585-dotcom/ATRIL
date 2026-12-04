@@ -1,4 +1,5 @@
-import { Moon, Music2, ShieldCheck, Sun } from 'lucide-react';
+import { Moon, ShieldCheck, Sun } from 'lucide-react';
+import { AtrilBrandIcon } from './AtrilBrandIcon';
 
 interface GoogleConnectScreenProps {
   isConnecting: boolean;
@@ -29,9 +30,7 @@ export function GoogleConnectScreen({
           {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
         </button>
 
-        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-blue-600 text-white shadow-lg">
-          <Music2 className="h-6 w-6" />
-        </div>
+        <AtrilBrandIcon alt="ATRIL" className="mx-auto h-14 w-14 rounded-2xl shadow-lg" />
 
         <h1 className="mt-4 text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
           ATRIL
@@ -98,7 +97,8 @@ export function GoogleConnectScreen({
           </button>
         </div>
 
-        <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800/80">
+        <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-center gap-2">
+          <AtrilBrandIcon alt="" className="h-4 w-4 rounded" />
           <a
             href="./privacy.html"
             target="_blank"

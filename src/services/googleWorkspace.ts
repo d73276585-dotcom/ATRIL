@@ -1,3 +1,4 @@
+import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   AtrilRepertoireSnapshot,
   GroupAccessConfig,
@@ -10,28 +11,53 @@ import {
   DEFAULT_RITMOS_ORDER,
   SEED_SONGS,
 } from '../data/seedRepertoire';
-import { formatGroupDisplayName, parseCsvRows } from '../utils/activation';
-import {
-  extractSpreadsheetTitleFromHtml,
-  fetchPublicSheetTabCsv,
-  isDeletedDriveHtml,
-  probePublicSheetDeleted,
-} from './googleSheetsPublic';
+import { formatGroupDisplayName } from '../utils/activation';
 import { sortSongsCorrelative } from '../utils/correlativeOrder';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
-const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
+const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
+const DRIVE_PUBLIC_API_KEY = (
+  (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_GOOGLE_API_KEY ||
+  firebaseConfig.apiKey ||
+  ''
+).trim();
 
-const PERSONAL_SHEET_TITLE = 'Mi Repertorio - Atril';
+const PERSONAL_FILE_TITLE = 'Mi Repertorio - Atril.json';
+const PERSONAL_LEGACY_TITLE = 'Mi Repertorio - Atril';
 const DEFAULT_SNAPSHOT_CACHE_TTL_MS = 25_000;
-const SHEETS_MIN_SPACING_MS = 140;
+const DRIVE_MIN_SPACING_MS = 120;
 const BASE_429_BACKOFF_MS = 4_000;
 const MAX_429_BACKOFF_MS = 60_000;
+const MAX_DELETED_SONGS_BACKUP = 200;
+
+export function buildDriveFileViewUrl(fileId: string): string {
+  return `https://drive.google.com/file/d/${encodeURIComponent(fileId.trim())}/view`;
+}
 
 export interface DriveSheetSummary {
   id: string;
   name: string;
   webViewLink?: string;
+}
+
+export interface AtrilDeletedSongBackup extends Song {
+  deletedAt: string;
+}
+
+export interface AtrilDriveFilePayload {
+  format: 'atril-json-v1';
+  type: 'personal' | 'group';
+  id?: string;
+  name: string;
+  updatedAt: string;
+  deleted?: boolean;
+  status?: 'ACTIVE' | 'DELETED' | string;
+  deletedAt?: string;
+  songs: Song[];
+  repertorios: RepertoriosMap;
+  ritmosOrder: string[];
+  groupAccess?: GroupAccessConfig;
+  deletedSongsBackup?: AtrilDeletedSongBackup[];
 }
 
 export class GoogleWorkspaceError extends Error {
@@ -86,14 +112,16 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-let sheetsRequestQueue: Promise<void> = Promise.resolve();
-let lastSheetsRequestAt = 0;
-let sheetsCooldownUntilMs = 0;
+let driveRequestQueue: Promise<void> = Promise.resolve();
+let lastDriveRequestAt = 0;
+let driveCooldownUntilMs = 0;
 let consecutive429Count = 0;
 
 interface CachedSnapshotEntry {
   title: string;
   snapshot: AtrilRepertoireSnapshot;
+  deletedSongsBackup?: AtrilDeletedSongBackup[];
+  fileType?: 'personal' | 'group';
   fetchedAt: number;
 }
 
@@ -126,7 +154,7 @@ export function getSheetsRateLimitState(): {
 } {
   const remainingMs = Math.max(
     0,
-    sheetsCooldownUntilMs - Date.now(),
+    driveCooldownUntilMs - Date.now(),
     public429CooldownUntilMs - Date.now()
   );
   return {
@@ -137,44 +165,44 @@ export function getSheetsRateLimitState(): {
 }
 
 export function resetSheetsRateLimitState(): void {
-  sheetsCooldownUntilMs = 0;
+  driveCooldownUntilMs = 0;
   consecutive429Count = 0;
   public429CooldownUntilMs = 0;
   publicConsecutive429Count = 0;
 }
 
-export function invalidateSpreadsheetCache(spreadsheetId?: string): void {
-  if (!spreadsheetId) {
+export function invalidateSpreadsheetCache(fileId?: string): void {
+  if (!fileId) {
     snapshotMemoryCache.clear();
     publicGroupMemoryCache.clear();
     configAccessMemoryCache.clear();
     return;
   }
-  const cleanId = spreadsheetId.trim();
+  const cleanId = fileId.trim();
   snapshotMemoryCache.delete(cleanId);
   publicGroupMemoryCache.delete(cleanId);
   configAccessMemoryCache.delete(cleanId);
 }
 
-function enqueueSheetsRequest<T>(task: () => Promise<T>): Promise<T> {
-  const run = sheetsRequestQueue.then(async () => {
-    const remainingCooldown = sheetsCooldownUntilMs - Date.now();
+function enqueueDriveRequest<T>(task: () => Promise<T>): Promise<T> {
+  const run = driveRequestQueue.then(async () => {
+    const remainingCooldown = driveCooldownUntilMs - Date.now();
     if (remainingCooldown > 0) {
       const secs = Math.max(1, Math.ceil(remainingCooldown / 1000));
       throw new GoogleWorkspaceError(
-        `Límite temporal de consultas de Google Sheets (429). Pausando sincronización ${secs}s.`,
+        `Límite temporal de consultas de Google Drive (429). Pausando sincronización ${secs}s.`,
         429,
         remainingCooldown
       );
     }
-    const elapsed = Date.now() - lastSheetsRequestAt;
-    if (lastSheetsRequestAt > 0 && elapsed < SHEETS_MIN_SPACING_MS) {
-      await sleepMs(SHEETS_MIN_SPACING_MS - elapsed);
+    const elapsed = Date.now() - lastDriveRequestAt;
+    if (lastDriveRequestAt > 0 && elapsed < DRIVE_MIN_SPACING_MS) {
+      await sleepMs(DRIVE_MIN_SPACING_MS - elapsed);
     }
-    lastSheetsRequestAt = Date.now();
+    lastDriveRequestAt = Date.now();
     return task();
   });
-  sheetsRequestQueue = run.then(
+  driveRequestQueue = run.then(
     () => undefined,
     () => undefined
   );
@@ -186,13 +214,13 @@ async function googleFetch(
   accessToken: string,
   init?: RequestInit
 ): Promise<Response> {
-  const isSheetsCall = url.startsWith(SHEETS_API);
+  const isDriveCall = url.startsWith(DRIVE_FILES_API) || url.startsWith(DRIVE_UPLOAD_API);
   const execute = async (): Promise<Response> => {
-    const remainingCooldown = sheetsCooldownUntilMs - Date.now();
-    if (isSheetsCall && remainingCooldown > 0) {
+    const remainingCooldown = driveCooldownUntilMs - Date.now();
+    if (isDriveCall && remainingCooldown > 0) {
       const secs = Math.max(1, Math.ceil(remainingCooldown / 1000));
       throw new GoogleWorkspaceError(
-        `Límite temporal de consultas de Google Sheets (429). Pausando sincronización ${secs}s.`,
+        `Límite temporal de consultas de Google Drive (429). Pausando sincronización ${secs}s.`,
         429,
         remainingCooldown
       );
@@ -213,68 +241,380 @@ async function googleFetch(
         consecutive429Count,
         res.headers.get('Retry-After')
       );
-      sheetsCooldownUntilMs = Date.now() + backoffMs;
+      driveCooldownUntilMs = Date.now() + backoffMs;
       const secs = Math.max(1, Math.ceil(backoffMs / 1000));
       throw new GoogleWorkspaceError(
-        `Google Sheets limitó las consultas temporalmente (429). Reintento automático pausado ${secs}s.`,
+        `Google Drive limitó las consultas temporalmente (429). Reintento automático pausado ${secs}s.`,
         429,
         backoffMs
       );
     }
 
-    if (res.ok && isSheetsCall) {
+    if (res.ok && isDriveCall) {
       consecutive429Count = 0;
-      sheetsCooldownUntilMs = 0;
+      driveCooldownUntilMs = 0;
     }
 
     return res;
   };
 
-  if (isSheetsCall) {
-    return enqueueSheetsRequest(execute);
+  if (isDriveCall) {
+    return enqueueDriveRequest(execute);
   }
   return execute();
 }
+
+function normalizeDriveJsonFileName(title: string): string {
+  const trimmed = title.trim() || 'Atril-Repertorio.json';
+  return trimmed.toLowerCase().endsWith('.json') ? trimmed : `${trimmed}.json`;
+}
+
+function inferWorkspaceType(titleOrName: string, snapshot?: AtrilRepertoireSnapshot): 'personal' | 'group' {
+  const lower = titleOrName.trim().toLowerCase();
+  if (lower.startsWith('grupo:')) return 'group';
+  if (snapshot?.groupAccess) return 'group';
+  return 'personal';
+}
+
+function normalizeGroupAccess(raw: unknown, topLevelDeleted?: {
+  deleted?: boolean;
+  status?: string;
+  deletedAt?: string;
+}): GroupAccessConfig | undefined {
+  const hasTopDeleted =
+    Boolean(topLevelDeleted?.deleted) ||
+    String(topLevelDeleted?.status ?? '').trim().toUpperCase() === 'DELETED';
+
+  if (!raw || typeof raw !== 'object') {
+    if (!hasTopDeleted) return undefined;
+    return {
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: [],
+      joinedDevices: [],
+      blockedDevices: [],
+      deleted: true,
+      status: 'DELETED',
+      ...(topLevelDeleted?.deletedAt ? { deletedAt: topLevelDeleted.deletedAt } : {}),
+    };
+  }
+
+  const parsed = raw as Partial<GroupAccessConfig>;
+  const isDeleted =
+    hasTopDeleted ||
+    Boolean(parsed.deleted) ||
+    String(parsed.status ?? '').trim().toUpperCase() === 'DELETED';
+  const resolvedStatus = isDeleted
+    ? 'DELETED'
+    : typeof parsed.status === 'string' && parsed.status.trim()
+      ? parsed.status.trim().toUpperCase()
+      : undefined;
+  const resolvedDeletedAt =
+    (typeof parsed.deletedAt === 'string' && parsed.deletedAt.trim()
+      ? parsed.deletedAt.trim()
+      : undefined) ?? topLevelDeleted?.deletedAt;
+
+  return {
+    ...(typeof parsed.ownerUid === 'string' && parsed.ownerUid.trim()
+      ? { ownerUid: parsed.ownerUid.trim() }
+      : {}),
+    ...(typeof parsed.ownerEmail === 'string' && parsed.ownerEmail.trim()
+      ? { ownerEmail: parsed.ownerEmail.trim().toLowerCase() }
+      : {}),
+    restrictedToMembers: Boolean(parsed.restrictedToMembers),
+    members: Array.isArray(parsed.members) ? parsed.members : [],
+    blockedEmails: Array.isArray(parsed.blockedEmails)
+      ? parsed.blockedEmails.map((e) => String(e).trim().toLowerCase()).filter(Boolean)
+      : [],
+    joinedDevices: Array.isArray(parsed.joinedDevices)
+      ? parsed.joinedDevices.filter(
+          (d): d is NonNullable<GroupAccessConfig['joinedDevices']>[number] =>
+            Boolean(d && typeof d.deviceId === 'string' && d.deviceId.trim())
+        )
+      : [],
+    blockedDevices: Array.isArray(parsed.blockedDevices)
+      ? parsed.blockedDevices.filter(
+          (d): d is NonNullable<GroupAccessConfig['blockedDevices']>[number] =>
+            Boolean(d && typeof d.deviceId === 'string' && d.deviceId.trim())
+        )
+      : [],
+    ...(isDeleted ? { deleted: true } : {}),
+    ...(resolvedStatus ? { status: resolvedStatus } : {}),
+    ...(resolvedDeletedAt ? { deletedAt: resolvedDeletedAt } : {}),
+  };
+}
+
+export function buildAtrilDriveJsonPayload(params: {
+  id?: string;
+  type: 'personal' | 'group';
+  name: string;
+  snapshot: AtrilRepertoireSnapshot;
+  deletedSongsBackup?: AtrilDeletedSongBackup[];
+  deleted?: boolean;
+  status?: 'ACTIVE' | 'DELETED' | string;
+  deletedAt?: string;
+}): AtrilDriveFilePayload {
+  const isDeleted =
+    Boolean(params.deleted) ||
+    params.status === 'DELETED' ||
+    Boolean(params.snapshot.groupAccess?.deleted) ||
+    params.snapshot.groupAccess?.status === 'DELETED';
+
+  const resolvedStatus = isDeleted ? 'DELETED' : (params.status || 'ACTIVE');
+  const resolvedDeletedAt =
+    params.deletedAt ?? params.snapshot.groupAccess?.deletedAt;
+
+  return {
+    format: 'atril-json-v1',
+    type: params.type,
+    ...(params.id ? { id: params.id } : {}),
+    name: normalizeDriveJsonFileName(params.name),
+    updatedAt: new Date().toISOString(),
+    ...(isDeleted ? { deleted: true } : {}),
+    status: resolvedStatus,
+    ...(resolvedDeletedAt ? { deletedAt: resolvedDeletedAt } : {}),
+    songs: params.snapshot.songs || [],
+    repertorios: params.snapshot.repertorios || {},
+    ritmosOrder:
+      params.snapshot.ritmosOrder && params.snapshot.ritmosOrder.length > 0
+        ? params.snapshot.ritmosOrder
+        : [...DEFAULT_RITMOS_ORDER],
+    ...(params.snapshot.groupAccess
+      ? {
+          groupAccess: {
+            ...params.snapshot.groupAccess,
+            ...(isDeleted ? { deleted: true, status: 'DELETED' } : {}),
+            ...(resolvedDeletedAt ? { deletedAt: resolvedDeletedAt } : {}),
+          },
+        }
+      : {}),
+    ...(params.deletedSongsBackup && params.deletedSongsBackup.length > 0
+      ? { deletedSongsBackup: params.deletedSongsBackup.slice(0, MAX_DELETED_SONGS_BACKUP) }
+      : {}),
+  };
+}
+
+export function parseAtrilSnapshotFromJson(rawJson: unknown): {
+  title?: string;
+  fileType?: 'personal' | 'group';
+  deleted: boolean;
+  snapshot: AtrilRepertoireSnapshot;
+  deletedSongsBackup?: AtrilDeletedSongBackup[];
+} {
+  if (!rawJson || typeof rawJson !== 'object') {
+    throw new Error('El archivo JSON del grupo no tiene una estructura válida.');
+  }
+
+  const obj = rawJson as Record<string, unknown>;
+  const rawSongs = Array.isArray(obj.songs) ? obj.songs : [];
+  const songs: Song[] = sortSongsCorrelative(
+    rawSongs
+      .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+      .map((s, idx) => {
+        const rawTonos =
+          s.tonosCantantes && typeof s.tonosCantantes === 'object'
+            ? (s.tonosCantantes as Record<string, unknown>)
+            : {};
+        const tonosCantantes: Record<string, string> = {};
+        for (const [k, v] of Object.entries(rawTonos)) {
+          const singer = k.trim().toUpperCase();
+          const tone = String(v ?? '').trim().toUpperCase();
+          if (singer && tone) tonosCantantes[singer] = tone;
+        }
+        const id = String(s.id ?? idx + 1).trim() || String(idx + 1);
+        const titulo = String(s.titulo ?? '').trim().toUpperCase() || `TEMA ${id}`;
+        return {
+          id,
+          orden: Number(s.orden) || idx + 1,
+          titulo,
+          tonoOriginal: String(s.tonoOriginal ?? 'C').trim().toUpperCase() || 'C',
+          modalidad: String(s.modalidad ?? 'MAYOR').trim().toUpperCase() || 'MAYOR',
+          genero: String(s.genero ?? 'GENERAL').trim().toUpperCase() || 'GENERAL',
+          ritmo: String(s.ritmo ?? 'GENERAL').trim().toUpperCase() || 'GENERAL',
+          letraConAcordes: String(s.letraConAcordes ?? ''),
+          tonosCantantes,
+        };
+      })
+  );
+
+  let repertorios: RepertoriosMap = {};
+  if (obj.repertorios && typeof obj.repertorios === 'object' && !Array.isArray(obj.repertorios)) {
+    for (const [rawId, rawItem] of Object.entries(obj.repertorios as Record<string, unknown>)) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<string, unknown>;
+      const idRep = String(item.id ?? rawId).trim().toLowerCase();
+      if (!idRep) continue;
+      const canciones = Array.isArray(item.canciones)
+        ? item.canciones.map((c) => String(c).trim()).filter(Boolean)
+        : [];
+      const cantantesCanciones =
+        item.cantantesCanciones && typeof item.cantantesCanciones === 'object'
+          ? (item.cantantesCanciones as Record<string, string>)
+          : {};
+      const colores =
+        item.colores && typeof item.colores === 'object'
+          ? (item.colores as Record<string, string>)
+          : {};
+
+      const repEntry: RepertoireItem = {
+        id: idRep,
+        nombre: String(item.nombre || idRep.toUpperCase()).toUpperCase(),
+        cantante: String(item.cantante || '').toUpperCase().trim(),
+        canciones,
+        cantantesCanciones,
+        colores,
+      };
+      repertorios[idRep] = repEntry;
+    }
+  } else {
+    repertorios = cloneDefaultRepertoires();
+  }
+
+  const ritmosOrder = Array.isArray(obj.ritmosOrder)
+    ? obj.ritmosOrder.map((r) => String(r).trim().toUpperCase()).filter(Boolean)
+    : [];
+
+  const topDeleted = Boolean(obj.deleted);
+  const topStatus = typeof obj.status === 'string' ? obj.status.trim().toUpperCase() : undefined;
+  const topDeletedAt = typeof obj.deletedAt === 'string' ? obj.deletedAt.trim() : undefined;
+
+  const groupAccess = normalizeGroupAccess(obj.groupAccess, {
+    deleted: topDeleted,
+    status: topStatus,
+    deletedAt: topDeletedAt,
+  });
+
+  const isDeleted =
+    topDeleted ||
+    topStatus === 'DELETED' ||
+    Boolean(groupAccess?.deleted) ||
+    groupAccess?.status === 'DELETED';
+
+  const deletedSongsBackup = Array.isArray(obj.deletedSongsBackup)
+    ? (obj.deletedSongsBackup as AtrilDeletedSongBackup[])
+    : undefined;
+
+  const rawName = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : undefined;
+  const fileType = obj.type === 'group' || obj.type === 'personal' ? obj.type : undefined;
+
+  return {
+    title: rawName,
+    fileType,
+    deleted: isDeleted,
+    deletedSongsBackup,
+    snapshot: {
+      songs,
+      repertorios,
+      ritmosOrder: ritmosOrder.length > 0 ? ritmosOrder : [...DEFAULT_RITMOS_ORDER],
+      ...(groupAccess ? { groupAccess } : {}),
+    },
+  };
+}
+
+function buildMultipartBody(metadata: Record<string, unknown>, jsonContent: string): {
+  boundary: string;
+  body: string;
+} {
+  const boundary = `atril_drive_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const body = [
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    JSON.stringify(metadata),
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    jsonContent,
+    `--${boundary}--`,
+  ].join('\r\n');
+  return { boundary, body };
+}
+
 export async function createRepertoireSpreadsheet(
   accessToken: string,
   title: string,
   snapshot: AtrilRepertoireSnapshot
 ): Promise<DriveSheetSummary> {
-  const createRes = await googleFetch(SHEETS_API, accessToken, {
-    method: 'POST',
-    body: JSON.stringify({
-      properties: { title },
-      sheets: [
-        { properties: { title: 'CANCIONERO', index: 0 } },
-        { properties: { title: 'REPERTORIOS', index: 1 } },
-        { properties: { title: 'TONOS CANTANTES', index: 2 } },
-        { properties: { title: 'CONFIG', index: 3 } },
-        { properties: { title: 'PAPELERA_ELIMINADAS', index: 4 } },
-      ],
-    }),
+  const driveFileName = normalizeDriveJsonFileName(title);
+  const fileType = inferWorkspaceType(driveFileName, snapshot);
+  const payload = buildAtrilDriveJsonPayload({
+    type: fileType,
+    name: driveFileName,
+    snapshot,
   });
+
+  const { boundary, body } = buildMultipartBody(
+    {
+      name: driveFileName,
+      mimeType: 'application/json',
+      appProperties: {
+        atrilFormat: 'json-v1',
+        atrilType: fileType,
+      },
+    },
+    JSON.stringify(payload)
+  );
+
+  const createRes = await googleFetch(
+    `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name,webViewLink`,
+    accessToken,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body,
+    }
+  );
 
   if (!createRes.ok) {
     const errText = await createRes.text();
     throw new GoogleWorkspaceError(
-      `No se pudo crear la hoja en Google Drive: ${errText}`,
+      `No se pudo crear el archivo JSON en Google Drive: ${errText}`,
       createRes.status
     );
   }
 
   const created = (await createRes.json()) as {
-    spreadsheetId: string;
-    spreadsheetUrl?: string;
+    id: string;
+    name?: string;
+    webViewLink?: string;
   };
 
-  await saveSpreadsheetSnapshot(accessToken, created.spreadsheetId, snapshot);
+  if (fileType === 'group' && !snapshot.groupAccess?.restrictedToMembers) {
+    await googleFetch(
+      `${DRIVE_FILES_API}/${encodeURIComponent(created.id)}/permissions`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          role: 'reader',
+          type: 'anyone',
+        }),
+      }
+    ).catch(() => {});
+  }
+
+  const resolvedTitle = created.name || driveFileName;
+  snapshotMemoryCache.set(created.id, {
+    title: resolvedTitle,
+    snapshot,
+    fileType,
+    fetchedAt: Date.now(),
+  });
+  configAccessMemoryCache.set(created.id, {
+    fetchedAt: Date.now(),
+    groupAccess: snapshot.groupAccess,
+    ritmosOrder:
+      snapshot.ritmosOrder && snapshot.ritmosOrder.length > 0
+        ? snapshot.ritmosOrder
+        : [...DEFAULT_RITMOS_ORDER],
+  });
 
   return {
-    id: created.spreadsheetId,
-    name: title,
-    webViewLink:
-      created.spreadsheetUrl ??
-      `https://docs.google.com/spreadsheets/d/${created.spreadsheetId}/edit`,
+    id: created.id,
+    name: resolvedTitle,
+    webViewLink: created.webViewLink ?? buildDriveFileViewUrl(created.id),
   };
 }
 
@@ -282,17 +622,35 @@ export async function findOrCreatePersonalSpreadsheet(
   accessToken: string
 ): Promise<{ sheet: DriveSheetSummary; createdNew: boolean }> {
   const query = encodeURIComponent(
-    `name = '${PERSONAL_SHEET_TITLE}' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false`
+    `(name = '${PERSONAL_FILE_TITLE}' or name = '${PERSONAL_LEGACY_TITLE}') and mimeType = 'application/json' and trashed = false`
   );
   const searchRes = await googleFetch(
-    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,webViewLink)&orderBy=modifiedTime desc`,
+    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,webViewLink,trashed,appProperties)&orderBy=modifiedTime desc`,
     accessToken
   );
 
   if (searchRes.ok) {
-    const data = (await searchRes.json()) as { files?: DriveSheetSummary[] };
-    if (data.files && data.files.length > 0) {
-      return { sheet: data.files[0], createdNew: false };
+    const data = (await searchRes.json()) as {
+      files?: Array<
+        DriveSheetSummary & {
+          trashed?: boolean;
+          appProperties?: Record<string, string>;
+        }
+      >;
+    };
+    const active = (data.files ?? []).filter(
+      (f) => !f.trashed && f.appProperties?.atrilDeleted !== 'true'
+    );
+    if (active.length > 0) {
+      const f = active[0];
+      return {
+        sheet: {
+          id: f.id,
+          name: f.name,
+          webViewLink: f.webViewLink ?? buildDriveFileViewUrl(f.id),
+        },
+        createdNew: false,
+      };
     }
   } else if (
     searchRes.status === 401 ||
@@ -306,7 +664,7 @@ export async function findOrCreatePersonalSpreadsheet(
     );
   }
 
-  const sheet = await createRepertoireSpreadsheet(accessToken, PERSONAL_SHEET_TITLE, {
+  const sheet = await createRepertoireSpreadsheet(accessToken, PERSONAL_FILE_TITLE, {
     songs: SEED_SONGS,
     repertorios: cloneDefaultRepertoires(),
     ritmosOrder: [...DEFAULT_RITMOS_ORDER],
@@ -318,7 +676,7 @@ export async function listUserGroupSpreadsheets(
   accessToken: string
 ): Promise<DriveSheetSummary[]> {
   const query = encodeURIComponent(
-    `name contains 'Grupo:' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false`
+    `name contains 'Grupo:' and mimeType = 'application/json' and trashed = false`
   );
   const res = await googleFetch(
     `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,webViewLink,trashed,appProperties)&orderBy=modifiedTime desc`,
@@ -335,7 +693,11 @@ export async function listUserGroupSpreadsheets(
   };
   return (data.files ?? [])
     .filter((f) => !f.trashed && f.appProperties?.atrilDeleted !== 'true')
-    .map(({ id, name, webViewLink }) => ({ id, name, webViewLink }));
+    .map(({ id, name, webViewLink }) => ({
+      id,
+      name,
+      webViewLink: webViewLink ?? buildDriveFileViewUrl(id),
+    }));
 }
 
 export async function findOrCreateGroupSpreadsheet(
@@ -344,7 +706,7 @@ export async function findOrCreateGroupSpreadsheet(
   initialSnapshot?: AtrilRepertoireSnapshot
 ): Promise<{ sheet: DriveSheetSummary; createdNew: boolean }> {
   const safeName = formatGroupDisplayName(groupName) || 'MI BANDA';
-  const title = `Grupo: ${safeName}`;
+  const title = `Grupo: ${safeName}.json`;
   const existingGroups = await listUserGroupSpreadsheets(accessToken);
   const existingMatch = existingGroups.find(
     (g) => formatGroupDisplayName(g.name) === safeName
@@ -375,79 +737,92 @@ export async function createGroupSpreadsheet(
 
 export async function trashDriveSpreadsheet(
   accessToken: string,
-  spreadsheetId: string
+  fileId: string
 ): Promise<void> {
-  const cleanId = spreadsheetId.trim();
+  const cleanId = fileId.trim();
   invalidateSpreadsheetCache(cleanId);
   const deletedAtIso = new Date().toISOString();
 
-  // 1) Write explicit deleted: true / status: "DELETED" inside CONFIG before trashing
+  // 1) Mark deleted: true / status: "DELETED" inside the JSON file before trashing in Drive
   try {
-    const configReadRes = await googleFetch(
-      `${SHEETS_API}/${encodeURIComponent(cleanId)}/values/CONFIG!A1:B100`,
+    const readRes = await googleFetch(
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media`,
       accessToken
     );
-    if (configReadRes.status === 401) {
+    if (readRes.status === 401) {
       throw new GoogleWorkspaceError(
         'No se pudo confirmar la conexión con Google Drive para eliminar el grupo.',
         401
       );
     }
-    if (configReadRes.status === 404) {
+    if (readRes.status === 404 || readRes.status === 410) {
       return;
     }
 
-    let existingRows: string[][] = [];
-    if (configReadRes.ok) {
-      const configData = (await configReadRes.json()) as { values?: string[][] };
-      existingRows = configData.values ?? [];
+    let nextPayload: AtrilDriveFilePayload | Record<string, unknown>;
+    if (readRes.ok) {
+      const raw = (await readRes.json().catch(() => null)) as Record<string, unknown> | null;
+      const prevAccess = normalizeGroupAccess(raw?.groupAccess, {
+        deleted: true,
+        status: 'DELETED',
+        deletedAt: deletedAtIso,
+      });
+      nextPayload = {
+        ...(raw ?? {
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo Eliminado.json',
+          songs: [],
+          repertorios: {},
+          ritmosOrder: [...DEFAULT_RITMOS_ORDER],
+        }),
+        updatedAt: deletedAtIso,
+        deleted: true,
+        status: 'DELETED',
+        deletedAt: deletedAtIso,
+        groupAccess: prevAccess,
+      };
+    } else {
+      nextPayload = {
+        format: 'atril-json-v1',
+        type: 'group',
+        name: 'Grupo Eliminado.json',
+        updatedAt: deletedAtIso,
+        deleted: true,
+        status: 'DELETED',
+        deletedAt: deletedAtIso,
+        songs: [],
+        repertorios: {},
+        ritmosOrder: [...DEFAULT_RITMOS_ORDER],
+        groupAccess: {
+          restrictedToMembers: false,
+          members: [],
+          blockedEmails: [],
+          joinedDevices: [],
+          blockedDevices: [],
+          deleted: true,
+          status: 'DELETED',
+          deletedAt: deletedAtIso,
+        },
+      };
     }
-
-    let ritmoOrderVal = '[]';
-    let parsedAccess: Record<string, unknown> = {
-      restrictedToMembers: false,
-      members: [],
-      blockedEmails: [],
-      joinedDevices: [],
-      blockedDevices: [],
-    };
-    for (let i = 1; i < existingRows.length; i++) {
-      const row = existingRows[i];
-      const clave = String(row?.[0] ?? '').trim().toLowerCase();
-      if ((clave === 'ritmo_order' || clave === 'ritmosorder') && row?.[1]) {
-        ritmoOrderVal = String(row[1]);
-      } else if (clave === 'group_access' && row?.[1]) {
-        parsedAccess = safeJsonParse<Record<string, unknown>>(String(row[1]), parsedAccess);
-      }
-    }
-
-    const updatedAccess = {
-      ...parsedAccess,
-      deleted: true,
-      status: 'DELETED',
-      deletedAt: deletedAtIso,
-    };
 
     await googleFetch(
-      `${SHEETS_API}/${encodeURIComponent(cleanId)}/values/CONFIG!A1?valueInputOption=RAW`,
+      `${DRIVE_UPLOAD_API}/${encodeURIComponent(cleanId)}?uploadType=media`,
       accessToken,
       {
-        method: 'PUT',
-        body: JSON.stringify({
-          values: [
-            ['CLAVE', 'VALOR'],
-            ['ritmo_order', ritmoOrderVal],
-            ['group_access', JSON.stringify(updatedAccess)],
-            ['group_status', 'DELETED'],
-          ],
-        }),
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json; charset=UTF-8',
+        },
+        body: JSON.stringify(nextPayload),
       }
     ).catch(() => {});
   } catch (err) {
     if (err instanceof GoogleWorkspaceError && err.status === 401) {
       throw err;
     }
-    // Continue trashing in Drive even if sheet CONFIG write fails
+    // Continue trashing in Drive even if media update fails
   }
 
   // 2) Mark Drive file appProperties + move file to Drive Trash (trashed: true)
@@ -466,7 +841,7 @@ export async function trashDriveSpreadsheet(
       }),
     }
   );
-  if (res.status === 404) {
+  if (res.status === 404 || res.status === 410) {
     return;
   }
   if (!res.ok) {
@@ -494,14 +869,14 @@ export interface DrivePermissionEntry {
 
 export async function listSpreadsheetPermissions(
   accessToken: string,
-  spreadsheetId: string
+  fileId: string
 ): Promise<{
   isPublicAnyone: boolean;
   anyonePermissionId?: string;
   users: DrivePermissionEntry[];
 }> {
   const res = await googleFetch(
-    `${DRIVE_FILES_API}/${spreadsheetId}/permissions?fields=permissions(id,type,role,emailAddress,displayName)`,
+    `${DRIVE_FILES_API}/${encodeURIComponent(fileId.trim())}/permissions?fields=permissions(id,type,role,emailAddress,displayName)`,
     accessToken
   );
   if (!res.ok) {
@@ -520,14 +895,15 @@ export async function listSpreadsheetPermissions(
 
 export async function enableGroupLinkSharing(
   accessToken: string,
-  spreadsheetId: string
+  fileId: string
 ): Promise<void> {
-  const existing = await listSpreadsheetPermissions(accessToken, spreadsheetId).catch(() => null);
+  const cleanId = encodeURIComponent(fileId.trim());
+  const existing = await listSpreadsheetPermissions(accessToken, fileId).catch(() => null);
   if (existing?.isPublicAnyone) {
     return;
   }
   const res = await googleFetch(
-    `${DRIVE_FILES_API}/${spreadsheetId}/permissions`,
+    `${DRIVE_FILES_API}/${cleanId}/permissions`,
     accessToken,
     {
       method: 'POST',
@@ -545,12 +921,12 @@ export async function enableGroupLinkSharing(
 
 export async function disableAnyonePublicSharing(
   accessToken: string,
-  spreadsheetId: string
+  fileId: string
 ): Promise<void> {
-  const perms = await listSpreadsheetPermissions(accessToken, spreadsheetId);
+  const perms = await listSpreadsheetPermissions(accessToken, fileId);
   if (!perms.anyonePermissionId) return;
   const res = await googleFetch(
-    `${DRIVE_FILES_API}/${spreadsheetId}/permissions/${encodeURIComponent(perms.anyonePermissionId)}`,
+    `${DRIVE_FILES_API}/${encodeURIComponent(fileId.trim())}/permissions/${encodeURIComponent(perms.anyonePermissionId)}`,
     accessToken,
     { method: 'DELETE' }
   );
@@ -562,13 +938,13 @@ export async function disableAnyonePublicSharing(
 
 export async function addGroupMemberPermission(
   accessToken: string,
-  spreadsheetId: string,
+  fileId: string,
   email: string
 ): Promise<DrivePermissionEntry | null> {
   const cleanEmail = email.trim().toLowerCase();
   if (!cleanEmail) return null;
   const res = await googleFetch(
-    `${DRIVE_FILES_API}/${spreadsheetId}/permissions?sendNotificationEmail=false`,
+    `${DRIVE_FILES_API}/${encodeURIComponent(fileId.trim())}/permissions?sendNotificationEmail=false`,
     accessToken,
     {
       method: 'POST',
@@ -588,13 +964,13 @@ export async function addGroupMemberPermission(
 
 export async function revokeGroupMemberPermission(
   accessToken: string,
-  spreadsheetId: string,
+  fileId: string,
   permissionId?: string,
   email?: string
 ): Promise<void> {
   let targetId = permissionId;
   if (!targetId && email) {
-    const perms = await listSpreadsheetPermissions(accessToken, spreadsheetId);
+    const perms = await listSpreadsheetPermissions(accessToken, fileId);
     const found = perms.users.find(
       (u) => u.emailAddress?.toLowerCase() === email.trim().toLowerCase()
     );
@@ -602,7 +978,7 @@ export async function revokeGroupMemberPermission(
   }
   if (!targetId) return;
   const res = await googleFetch(
-    `${DRIVE_FILES_API}/${spreadsheetId}/permissions/${encodeURIComponent(targetId)}`,
+    `${DRIVE_FILES_API}/${encodeURIComponent(fileId.trim())}/permissions/${encodeURIComponent(targetId)}`,
     accessToken,
     { method: 'DELETE' }
   );
@@ -612,227 +988,12 @@ export async function revokeGroupMemberPermission(
   }
 }
 
-function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  const trimmed = raw.trim();
-  if (!trimmed) return fallback;
-  try {
-    return JSON.parse(trimmed) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-export function parseAtrilSnapshotFromRows(params: {
-  cancioneroRows: string[][];
-  repertorioRows: string[][];
-  tonosRows: string[][];
-  configRows: string[][];
-  legacyListRows?: string[][];
-  legacySongRows?: string[][];
-}): AtrilRepertoireSnapshot {
-  const songs: Song[] = [];
-
-  if (params.cancioneroRows.length > 0) {
-    const first = params.cancioneroRows[0].map((h) => String(h || '').trim().toUpperCase());
-    const hasHeader =
-      first.includes('ID') || first.includes('TITULO') || first.includes('ESTRUCTURA');
-    const startRow = hasHeader ? 1 : 0;
-
-    const idxId = hasHeader && first.indexOf('ID') !== -1 ? first.indexOf('ID') : 0;
-    const idxOrden = hasHeader && first.indexOf('ORDEN') !== -1 ? first.indexOf('ORDEN') : 1;
-    const idxTitulo = hasHeader && first.indexOf('TITULO') !== -1 ? first.indexOf('TITULO') : 2;
-    const idxTono =
-      hasHeader && first.indexOf('TONO_ORIGINAL') !== -1
-        ? first.indexOf('TONO_ORIGINAL')
-        : hasHeader && first.indexOf('TONO') !== -1
-          ? first.indexOf('TONO')
-          : 3;
-    const idxModalidad =
-      hasHeader && first.indexOf('MODALIDAD') !== -1 ? first.indexOf('MODALIDAD') : 4;
-    const idxGenero = hasHeader && first.indexOf('GENERO') !== -1 ? first.indexOf('GENERO') : 5;
-    const idxRitmo = hasHeader && first.indexOf('RITMO') !== -1 ? first.indexOf('RITMO') : 6;
-    const idxLetra =
-      hasHeader && first.indexOf('ESTRUCTURA') !== -1
-        ? first.indexOf('ESTRUCTURA')
-        : hasHeader && first.indexOf('LETRA') !== -1
-          ? first.indexOf('LETRA')
-          : 7;
-
-    for (let i = startRow; i < params.cancioneroRows.length; i++) {
-      const row = params.cancioneroRows[i];
-      if (!row) continue;
-      const id = String(row[idxId] ?? '').trim();
-      const titulo = String(row[idxTitulo] ?? '').trim().toUpperCase();
-      if (!id && !titulo) continue;
-      songs.push({
-        id: id || String(i),
-        orden: Number(row[idxOrden]) || i,
-        titulo: titulo || `TEMA ${id || i}`,
-        tonoOriginal: String(row[idxTono] ?? 'C').trim().toUpperCase() || 'C',
-        modalidad: String(row[idxModalidad] ?? 'MAYOR').trim().toUpperCase() || 'MAYOR',
-        genero: String(row[idxGenero] ?? 'GENERAL').trim().toUpperCase() || 'GENERAL',
-        ritmo: String(row[idxRitmo] ?? 'GENERAL').trim().toUpperCase() || 'GENERAL',
-        letraConAcordes: String(row[idxLetra] ?? ''),
-        tonosCantantes: {},
-      });
-    }
-    const sorted = sortSongsCorrelative(songs);
-    songs.splice(0, songs.length, ...sorted);
-  } else if (params.legacySongRows && params.legacySongRows.length > 0) {
-    for (let i = 0; i < params.legacySongRows.length; i++) {
-      const row = params.legacySongRows[i];
-      if (!row || row.length < 3) continue;
-      if (i === 0 && row[0]?.toLowerCase() === 'id' && row[2]?.toLowerCase() === 'titulo') {
-        continue;
-      }
-      const titulo = String(row[2] ?? '').trim().toUpperCase();
-      if (!titulo) continue;
-      songs.push({
-        id: String(row[0] ?? i).trim(),
-        orden: i,
-        titulo,
-        tonoOriginal: String(row[4] ?? 'C').trim().toUpperCase() || 'C',
-        modalidad: 'MAYOR',
-        genero: 'GENERAL',
-        ritmo: 'GENERAL',
-        letraConAcordes: String(row[6] ?? ''),
-        tonosCantantes: {},
-      });
-    }
-  }
-
-  for (let i = 1; i < params.tonosRows.length; i++) {
-    const row = params.tonosRows[i];
-    if (!row) continue;
-    const songId = String(row[0] ?? '').trim();
-    const cantante = String(row[1] ?? '').trim().toUpperCase();
-    const tono = String(row[2] ?? '').trim().toUpperCase();
-    if (!songId || !cantante || !tono) continue;
-    const targetSong = songs.find((s) => String(s.id) === songId);
-    if (targetSong) {
-      targetSong.tonosCantantes[cantante] = tono;
-    }
-  }
-
-  let repertorios: RepertoriosMap = {};
-  if (params.repertorioRows.length > 1) {
-    for (let i = 1; i < params.repertorioRows.length; i++) {
-      const row = params.repertorioRows[i];
-      if (!row) continue;
-      const idRep = String(row[0] ?? '').trim().toLowerCase();
-      if (!idRep) continue;
-
-      const rawCanciones = String(row[3] ?? '').trim();
-      let cancionesArr: string[] = [];
-      if (rawCanciones.startsWith('[')) {
-        cancionesArr = safeJsonParse<string[]>(rawCanciones, []).map(String);
-      } else if (rawCanciones) {
-        cancionesArr = rawCanciones
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-      }
-
-      const item: RepertoireItem = {
-        id: idRep,
-        nombre: String(row[1] || idRep.toUpperCase()).toUpperCase(),
-        cantante: String(row[2] || '').toUpperCase().trim(),
-        canciones: cancionesArr,
-        cantantesCanciones: safeJsonParse<Record<string, string>>(row[4], {}),
-        colores: safeJsonParse<Record<string, string>>(row[5], {}),
-      };
-      repertorios[idRep] = item;
-    }
-  }
-  if (Object.keys(repertorios).length === 0) {
-    repertorios = cloneDefaultRepertoires();
-  }
-
-  let ritmosOrder: string[] = [];
-  let groupAccess: GroupAccessConfig | undefined;
-  for (let i = 1; i < params.configRows.length; i++) {
-    const row = params.configRows[i];
-    if (!row) continue;
-    const clave = String(row[0] ?? '').trim().toLowerCase();
-    if (clave === 'ritmo_order' || clave === 'ritmosorder') {
-      const raw = String(row[1] ?? '').trim();
-      if (raw.startsWith('[')) {
-        ritmosOrder = safeJsonParse<string[]>(raw, []).map((s) => String(s).trim().toUpperCase());
-      } else if (raw) {
-        ritmosOrder = raw
-          .split(',')
-          .map((s) => s.trim().toUpperCase())
-          .filter(Boolean);
-      }
-    } else if (clave === 'group_access') {
-      const raw = String(row[1] ?? '').trim();
-      const parsed = safeJsonParse<Partial<GroupAccessConfig>>(raw, {});
-      groupAccess = {
-        ...(groupAccess ?? {}),
-        ...(typeof parsed.ownerUid === 'string' && parsed.ownerUid.trim()
-          ? { ownerUid: parsed.ownerUid.trim() }
-          : {}),
-        ...(typeof parsed.ownerEmail === 'string' && parsed.ownerEmail.trim()
-          ? { ownerEmail: parsed.ownerEmail.trim().toLowerCase() }
-          : {}),
-        restrictedToMembers: Boolean(parsed.restrictedToMembers),
-        members: Array.isArray(parsed.members) ? parsed.members : [],
-        blockedEmails: Array.isArray(parsed.blockedEmails)
-          ? parsed.blockedEmails.map((e) => String(e).trim().toLowerCase()).filter(Boolean)
-          : [],
-        joinedDevices: Array.isArray(parsed.joinedDevices)
-          ? parsed.joinedDevices.filter(
-              (d): d is NonNullable<GroupAccessConfig['joinedDevices']>[number] =>
-                Boolean(d && typeof d.deviceId === 'string' && d.deviceId.trim())
-            )
-          : [],
-        blockedDevices: Array.isArray(parsed.blockedDevices)
-          ? parsed.blockedDevices.filter(
-              (d): d is NonNullable<GroupAccessConfig['blockedDevices']>[number] =>
-                Boolean(d && typeof d.deviceId === 'string' && d.deviceId.trim())
-            )
-          : [],
-        ...(parsed.deleted || groupAccess?.deleted ? { deleted: true } : {}),
-        ...(typeof parsed.status === 'string' && parsed.status.trim()
-          ? { status: parsed.status.trim().toUpperCase() }
-          : groupAccess?.status
-            ? { status: groupAccess.status }
-            : {}),
-        ...(typeof parsed.deletedAt === 'string' && parsed.deletedAt.trim()
-          ? { deletedAt: parsed.deletedAt.trim() }
-          : {}),
-      };
-    } else if (clave === 'group_status') {
-      const statusVal = String(row[1] ?? '').trim().toUpperCase();
-      if (statusVal === 'DELETED') {
-        groupAccess = {
-          ...(groupAccess ?? {
-            restrictedToMembers: false,
-            members: [],
-            blockedEmails: [],
-          }),
-          deleted: true,
-          status: 'DELETED',
-        };
-      }
-    }
-  }
-
-  return {
-    songs,
-    repertorios,
-    ritmosOrder: ritmosOrder.length > 0 ? ritmosOrder : [...DEFAULT_RITMOS_ORDER],
-    groupAccess,
-  };
-}
-
 export async function loadSpreadsheetSnapshot(
   accessToken: string,
-  spreadsheetId: string,
+  fileId: string,
   options?: { forceRefresh?: boolean; maxAgeMs?: number }
 ): Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }> {
-  const cleanId = spreadsheetId.trim();
+  const cleanId = fileId.trim();
   const maxAgeMs = options?.maxAgeMs ?? DEFAULT_SNAPSHOT_CACHE_TTL_MS;
 
   if (!options?.forceRefresh) {
@@ -851,7 +1012,7 @@ export async function loadSpreadsheetSnapshot(
 
   const fetchTask = (async (): Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }> => {
     const metaRes = await googleFetch(
-      `${SHEETS_API}/${encodeURIComponent(cleanId)}?fields=properties.title,sheets.properties.title`,
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?fields=id,name,mimeType,trashed,webViewLink,appProperties`,
       accessToken
     );
     if (!metaRes.ok) {
@@ -861,111 +1022,75 @@ export async function loadSpreadsheetSnapshot(
           401
         );
       }
-      if (metaRes.status === 404) {
+      if (metaRes.status === 404 || metaRes.status === 410) {
         throw new GroupDeletedError(
           'El administrador eliminó este grupo o ya no existe en Google Drive.'
         );
       }
       throw new GoogleWorkspaceError(
-        'No se pudo leer la hoja de cálculo. Verifica los permisos del enlace.',
+        'No se pudo leer el archivo JSON de Google Drive. Verifica los permisos.',
         metaRes.status
       );
     }
 
     const meta = (await metaRes.json()) as {
-      properties?: { title?: string };
-      sheets?: Array<{ properties?: { title?: string } }>;
+      id?: string;
+      name?: string;
+      mimeType?: string;
+      trashed?: boolean;
+      appProperties?: Record<string, string>;
     };
 
-    const tabTitles = (meta.sheets ?? [])
-      .map((s) => s.properties?.title)
-      .filter((t): t is string => Boolean(t));
-
-    const findTab = (name: string) =>
-      tabTitles.find((t) => t.trim().toUpperCase() === name.toUpperCase());
-
-    const tabSpecs: Array<{
-      key: 'cancionero' | 'repertorios' | 'tonos' | 'config' | 'legacyList' | 'legacySong';
-      tab: string | undefined;
-      rangeSuffix: string;
-    }> = [
-      { key: 'cancionero', tab: findTab('CANCIONERO'), rangeSuffix: 'A1:H3000' },
-      { key: 'repertorios', tab: findTab('REPERTORIOS'), rangeSuffix: 'A1:F200' },
-      { key: 'tonos', tab: findTab('TONOS CANTANTES'), rangeSuffix: 'A1:C3000' },
-      { key: 'config', tab: findTab('CONFIG'), rangeSuffix: 'A1:B100' },
-      { key: 'legacyList', tab: findTab('Listas'), rangeSuffix: 'A1:D200' },
-      { key: 'legacySong', tab: findTab('Canciones'), rangeSuffix: 'A1:H2000' },
-    ];
-
-    const activeSpecs = tabSpecs.filter((spec): spec is typeof spec & { tab: string } =>
-      Boolean(spec.tab)
-    );
-
-    const rowsByKey: Record<typeof tabSpecs[number]['key'], string[][]> = {
-      cancionero: [],
-      repertorios: [],
-      tonos: [],
-      config: [],
-      legacyList: [],
-      legacySong: [],
-    };
-
-    if (activeSpecs.length > 0) {
-      const rangeParams = activeSpecs
-        .map((spec) => {
-          const safeTab = `'${spec.tab.replace(/'/g, "''")}'`;
-          return `ranges=${encodeURIComponent(`${safeTab}!${spec.rangeSuffix}`)}`;
-        })
-        .join('&');
-
-      const batchRes = await googleFetch(
-        `${SHEETS_API}/${encodeURIComponent(cleanId)}/values:batchGet?${rangeParams}`,
-        accessToken
-      );
-
-      if (!batchRes.ok) {
-        if (batchRes.status === 401) {
-          throw new GoogleWorkspaceError(
-            'No se pudo sincronizar con Google Drive en este momento.',
-            401
-          );
-        }
-        throw new GoogleWorkspaceError(
-          'No se pudieron leer las pestañas de la hoja de cálculo.',
-          batchRes.status
-        );
-      }
-
-      const batchData = (await batchRes.json()) as {
-        valueRanges?: Array<{ values?: string[][] }>;
-      };
-
-      activeSpecs.forEach((spec, idx) => {
-        rowsByKey[spec.key] = batchData.valueRanges?.[idx]?.values ?? [];
-      });
-    }
-
-    const snapshot = parseAtrilSnapshotFromRows({
-      cancioneroRows: rowsByKey.cancionero,
-      repertorioRows: rowsByKey.repertorios,
-      tonosRows: rowsByKey.tonos,
-      configRows: rowsByKey.config,
-      legacyListRows: rowsByKey.legacyList,
-      legacySongRows: rowsByKey.legacySong,
-    });
-
-    if (snapshot.groupAccess?.deleted || snapshot.groupAccess?.status === 'DELETED') {
+    if (meta.trashed || meta.appProperties?.atrilDeleted === 'true') {
       throw new GroupDeletedError('El administrador eliminó este grupo.');
     }
 
+    const mediaRes = await googleFetch(
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media`,
+      accessToken
+    );
+
+    if (!mediaRes.ok) {
+      if (mediaRes.status === 401) {
+        throw new GoogleWorkspaceError(
+          'No se pudo sincronizar con Google Drive en este momento.',
+          401
+        );
+      }
+      if (mediaRes.status === 404 || mediaRes.status === 410) {
+        throw new GroupDeletedError(
+          'El administrador eliminó este grupo o ya no existe en Google Drive.'
+        );
+      }
+      throw new GoogleWorkspaceError(
+        'No se pudo descargar el contenido JSON del repertorio en Google Drive.',
+        mediaRes.status
+      );
+    }
+
+    const rawJson = (await mediaRes.json().catch(() => null)) as unknown;
+    const parsed = parseAtrilSnapshotFromJson(rawJson);
+
+    if (parsed.deleted) {
+      throw new GroupDeletedError('El administrador eliminó este grupo.');
+    }
+
+    const resolvedTitle = meta.name || parsed.title || 'Atril Repertorio';
     const result = {
-      title: meta.properties?.title ?? 'Atril Repertorio',
-      snapshot,
+      title: resolvedTitle,
+      snapshot: parsed.snapshot,
     };
 
     snapshotMemoryCache.set(cleanId, {
       ...result,
+      deletedSongsBackup: parsed.deletedSongsBackup,
+      fileType: parsed.fileType ?? inferWorkspaceType(resolvedTitle, parsed.snapshot),
       fetchedAt: Date.now(),
+    });
+    configAccessMemoryCache.set(cleanId, {
+      fetchedAt: Date.now(),
+      groupAccess: parsed.snapshot.groupAccess,
+      ritmosOrder: parsed.snapshot.ritmosOrder,
     });
 
     return result;
@@ -983,229 +1108,109 @@ export async function loadSpreadsheetSnapshot(
 
 export async function saveSpreadsheetSnapshot(
   accessToken: string,
-  spreadsheetId: string,
+  fileId: string,
   snapshot: AtrilRepertoireSnapshot,
   deletedSongBackup?: Song
 ): Promise<void> {
-  const metaRes = await googleFetch(
-    `${SHEETS_API}/${spreadsheetId}?fields=sheets.properties.title`,
-    accessToken
-  );
-  if (!metaRes.ok) {
-    throw new GoogleWorkspaceError(
-      metaRes.status === 401
-        ? 'No se pudo guardar en Google Drive en este momento.'
-        : 'No se pudo acceder a la hoja para guardar los cambios.',
-      metaRes.status
-    );
-  }
+  const cleanId = fileId.trim();
+  const prevCached = snapshotMemoryCache.get(cleanId);
+  let backups = prevCached?.deletedSongsBackup ? [...prevCached.deletedSongsBackup] : [];
 
-  const meta = (await metaRes.json()) as {
-    sheets?: Array<{ properties?: { title?: string } }>;
-  };
-  const tabTitles = new Set(
-    (meta.sheets ?? [])
-      .map((s) => s.properties?.title)
-      .filter((t): t is string => Boolean(t))
-  );
-
-  const requiredTabs = [
-    'CANCIONERO',
-    'REPERTORIOS',
-    'TONOS CANTANTES',
-    'CONFIG',
-    'PAPELERA_ELIMINADAS',
-  ];
-  const addRequests: Array<{ addSheet: { properties: { title: string } } }> = [];
-  for (const tab of requiredTabs) {
-    if (!tabTitles.has(tab)) {
-      addRequests.push({ addSheet: { properties: { title: tab } } });
-    }
-  }
-  if (addRequests.length > 0) {
-    await googleFetch(`${SHEETS_API}/${spreadsheetId}:batchUpdate`, accessToken, {
-      method: 'POST',
-      body: JSON.stringify({ requests: addRequests }),
-    });
-  }
-
-  const cancioneroValues: string[][] = [
-    ['ID', 'ORDEN', 'TITULO', 'TONO_ORIGINAL', 'MODALIDAD', 'GENERO', 'RITMO', 'ESTRUCTURA'],
-    ...snapshot.songs.map((s, idx) => [
-      String(s.id),
-      String(s.orden || idx + 1),
-      s.titulo,
-      s.tonoOriginal,
-      s.modalidad,
-      s.genero,
-      s.ritmo,
-      s.letraConAcordes,
-    ]),
-  ];
-
-  const tonosValues: string[][] = [['ID', 'CANTANTE', 'TONO']];
-  for (const song of snapshot.songs) {
-    for (const [cantante, tono] of Object.entries(song.tonosCantantes || {})) {
-      if (cantante && tono) {
-        tonosValues.push([
-          String(song.id),
-          cantante.toUpperCase().trim(),
-          tono.toUpperCase().trim(),
-        ]);
+  if (deletedSongBackup) {
+    if (!prevCached?.deletedSongsBackup) {
+      try {
+        const readRes = await googleFetch(
+          `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media`,
+          accessToken
+        );
+        if (readRes.ok) {
+          const existingJson = (await readRes.json().catch(() => null)) as
+            | { deletedSongsBackup?: AtrilDeletedSongBackup[] }
+            | null;
+          if (Array.isArray(existingJson?.deletedSongsBackup)) {
+            backups = [...existingJson.deletedSongsBackup];
+          }
+        }
+      } catch (err) {
+        if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 429)) {
+          throw err;
+        }
       }
     }
-  }
-
-  const repertorioValues: string[][] = [
-    ['ID_REPERTORIO', 'NOMBRE', 'CANTANTE', 'CANCIONES', 'CANTANTES_CANCIONES', 'COLORES'],
-    ...Object.entries(snapshot.repertorios).map(([idRep, rep]) => [
-      idRep,
-      rep.nombre || idRep.toUpperCase(),
-      rep.cantante || '',
-      JSON.stringify(rep.canciones || []),
-      JSON.stringify(rep.cantantesCanciones || {}),
-      JSON.stringify(rep.colores || {}),
-    ]),
-  ];
-
-  const configValues: string[][] = [
-    ['CLAVE', 'VALOR'],
-    ['ritmo_order', JSON.stringify(snapshot.ritmosOrder || [])],
-    ...(snapshot.groupAccess
-      ? [['group_access', JSON.stringify(snapshot.groupAccess)]]
-      : []),
-    ...(snapshot.groupAccess?.deleted || snapshot.groupAccess?.status === 'DELETED'
-      ? [['group_status', 'DELETED']]
-      : []),
-  ];
-
-  const batchClearRes = await googleFetch(
-    `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
-    accessToken,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        ranges: [
-          'CANCIONERO!A1:H3000',
-          'REPERTORIOS!A1:F200',
-          "'TONOS CANTANTES'!A1:C3000",
-          'CONFIG!A1:B100',
-        ],
-      }),
+    backups.unshift({
+      ...deletedSongBackup,
+      deletedAt: new Date().toISOString(),
+    });
+    if (backups.length > MAX_DELETED_SONGS_BACKUP) {
+      backups = backups.slice(0, MAX_DELETED_SONGS_BACKUP);
     }
-  );
-  if (!batchClearRes.ok && batchClearRes.status === 401) {
-    throw new GoogleWorkspaceError(
-      'No se pudo guardar en Google Drive en este momento.',
-      401
-    );
   }
 
-  const batchRes = await googleFetch(
-    `${SHEETS_API}/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
-    accessToken,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        valueInputOption: 'RAW',
-        data: [
-          { range: 'CANCIONERO!A1', values: cancioneroValues },
-          { range: 'REPERTORIOS!A1', values: repertorioValues },
-          { range: "'TONOS CANTANTES'!A1", values: tonosValues },
-          { range: 'CONFIG!A1', values: configValues },
-        ],
-      }),
-    }
-  );
-
-  if (!batchRes.ok) {
-    const err = await batchRes.text();
-    throw new GoogleWorkspaceError(
-      `Error al guardar en Google Sheets: ${err}`,
-      batchRes.status
-    );
-  }
-
-  const prevCached = snapshotMemoryCache.get(spreadsheetId.trim());
-  snapshotMemoryCache.set(spreadsheetId.trim(), {
-    title: prevCached?.title ?? 'Atril Repertorio',
+  const title = prevCached?.title ?? 'Atril Repertorio.json';
+  const fileType = prevCached?.fileType ?? inferWorkspaceType(title, snapshot);
+  const payload = buildAtrilDriveJsonPayload({
+    id: cleanId,
+    type: fileType,
+    name: title,
     snapshot,
+    deletedSongsBackup: backups.length > 0 ? backups : undefined,
+  });
+
+  const patchRes = await googleFetch(
+    `${DRIVE_UPLOAD_API}/${encodeURIComponent(cleanId)}?uploadType=media&fields=id,name,modifiedTime`,
+    accessToken,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (!patchRes.ok) {
+    if (patchRes.status === 401) {
+      throw new GoogleWorkspaceError(
+        'No se pudo guardar en Google Drive en este momento.',
+        401
+      );
+    }
+    if (patchRes.status === 404 || patchRes.status === 410) {
+      throw new GroupDeletedError(
+        'El archivo del grupo fue eliminado en Google Drive.'
+      );
+    }
+    const errText = await patchRes.text();
+    throw new GoogleWorkspaceError(
+      `Error al guardar el archivo JSON en Google Drive: ${errText}`,
+      patchRes.status
+    );
+  }
+
+  snapshotMemoryCache.set(cleanId, {
+    title,
+    snapshot,
+    deletedSongsBackup: backups.length > 0 ? backups : prevCached?.deletedSongsBackup,
+    fileType,
     fetchedAt: Date.now(),
   });
-  configAccessMemoryCache.set(spreadsheetId.trim(), {
+  configAccessMemoryCache.set(cleanId, {
     fetchedAt: Date.now(),
     groupAccess: snapshot.groupAccess,
     ritmosOrder: snapshot.ritmosOrder || [...DEFAULT_RITMOS_ORDER],
   });
-
-  if (deletedSongBackup) {
-    const existingTrashRes = await googleFetch(
-      `${SHEETS_API}/${spreadsheetId}/values/PAPELERA_ELIMINADAS!A1:A2`,
-      accessToken
-    );
-    const existingTrash = existingTrashRes.ok
-      ? ((await existingTrashRes.json()) as { values?: string[][] })
-      : {};
-    if (!existingTrash.values || existingTrash.values.length === 0) {
-      await googleFetch(
-        `${SHEETS_API}/${spreadsheetId}/values/PAPELERA_ELIMINADAS!A1:append?valueInputOption=RAW`,
-        accessToken,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            values: [
-              [
-                'FECHA_BORRADO',
-                'ID',
-                'ORDEN',
-                'TITULO',
-                'TONO_ORIGINAL',
-                'MODALIDAD',
-                'GENERO',
-                'RITMO',
-                'ESTRUCTURA',
-              ],
-            ],
-          }),
-        }
-      );
-    }
-
-    await googleFetch(
-      `${SHEETS_API}/${spreadsheetId}/values/PAPELERA_ELIMINADAS!A1:append?valueInputOption=RAW`,
-      accessToken,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          values: [
-            [
-              new Date().toISOString(),
-              String(deletedSongBackup.id),
-              String(deletedSongBackup.orden),
-              deletedSongBackup.titulo,
-              deletedSongBackup.tonoOriginal,
-              deletedSongBackup.modalidad,
-              deletedSongBackup.genero,
-              deletedSongBackup.ritmo,
-              deletedSongBackup.letraConAcordes,
-            ],
-          ],
-        }),
-      }
-    );
-  }
 }
 
 /**
- * Lightweight 1-call read of CONFIG!A1:B100 for real-time member/blacklist polling
- * without fetching all song tabs.
+ * Single-call read of the group's Drive JSON file to extract up-to-date
+ * groupAccess (joinedDevices, blockedDevices, members, blockedEmails) and ritmosOrder.
  */
 export async function loadGroupAccessFromSheet(
   accessToken: string,
-  spreadsheetId: string,
+  fileId: string,
   options?: { forceRefresh?: boolean; minIntervalMs?: number }
 ): Promise<{ groupAccess?: GroupAccessConfig; ritmosOrder: string[] }> {
-  const cleanId = spreadsheetId.trim();
+  const cleanId = fileId.trim();
   const cached = configAccessMemoryCache.get(cleanId);
   const ageMs = cached ? Date.now() - cached.fetchedAt : Infinity;
 
@@ -1225,7 +1230,7 @@ export async function loadGroupAccessFromSheet(
 
   const fetchTask = (async () => {
     const res = await googleFetch(
-      `${SHEETS_API}/${encodeURIComponent(cleanId)}/values/CONFIG!A1:B100`,
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media`,
       accessToken
     );
     if (!res.ok) {
@@ -1241,42 +1246,34 @@ export async function loadGroupAccessFromSheet(
         );
       }
       throw new GoogleWorkspaceError(
-        'No se pudo consultar la configuración del grupo.',
+        'No se pudo consultar la configuración del grupo en Google Drive.',
         res.status
       );
     }
 
-    const data = (await res.json()) as { values?: string[][] };
-    const parsed = parseAtrilSnapshotFromRows({
-      cancioneroRows: [],
-      repertorioRows: [],
-      tonosRows: [],
-      configRows: data.values ?? [],
-    });
+    const rawJson = (await res.json().catch(() => null)) as unknown;
+    const parsed = parseAtrilSnapshotFromJson(rawJson);
 
-    if (parsed.groupAccess?.deleted || parsed.groupAccess?.status === 'DELETED') {
+    if (parsed.deleted) {
       throw new GroupDeletedError('El administrador eliminó este grupo.');
     }
 
     const result = {
-      groupAccess: parsed.groupAccess,
-      ritmosOrder: parsed.ritmosOrder,
+      groupAccess: parsed.snapshot.groupAccess,
+      ritmosOrder: parsed.snapshot.ritmosOrder,
     };
     configAccessMemoryCache.set(cleanId, {
       fetchedAt: Date.now(),
       ...result,
     });
     const prevSnap = snapshotMemoryCache.get(cleanId);
-    if (prevSnap) {
-      snapshotMemoryCache.set(cleanId, {
-        ...prevSnap,
-        snapshot: {
-          ...prevSnap.snapshot,
-          groupAccess: parsed.groupAccess,
-        },
-        fetchedAt: Date.now(),
-      });
-    }
+    snapshotMemoryCache.set(cleanId, {
+      title: parsed.title || prevSnap?.title || 'Atril Repertorio.json',
+      snapshot: parsed.snapshot,
+      deletedSongsBackup: parsed.deletedSongsBackup ?? prevSnap?.deletedSongsBackup,
+      fileType: parsed.fileType ?? prevSnap?.fileType ?? 'group',
+      fetchedAt: Date.now(),
+    });
     return result;
   })();
 
@@ -1291,70 +1288,132 @@ export async function loadGroupAccessFromSheet(
 }
 
 /**
- * Lightweight 1-call update of CONFIG!A1:B10 so the Admin backs up newly joined devices
- * into the group's Google Sheet without overwriting songs or repertorios.
+ * Updates groupAccess (joinedDevices, blockedDevices, members, ownerEmail) and ritmosOrder
+ * inside the group's Drive JSON file while preserving all songs, repertoires, and backups.
  */
 export async function saveGroupAccessConfigToSheet(
   accessToken: string,
-  spreadsheetId: string,
+  fileId: string,
   groupAccess: GroupAccessConfig,
   ritmosOrder: string[] = [...DEFAULT_RITMOS_ORDER]
 ): Promise<void> {
-  const cleanId = spreadsheetId.trim();
-  const configValues: string[][] = [
-    ['CLAVE', 'VALOR'],
-    ['ritmo_order', JSON.stringify(ritmosOrder)],
-    ['group_access', JSON.stringify(groupAccess)],
-    ...(groupAccess.deleted || groupAccess.status === 'DELETED'
-      ? [['group_status', 'DELETED']]
-      : []),
-  ];
+  const cleanId = fileId.trim();
+  let cachedEntry = snapshotMemoryCache.get(cleanId);
 
-  const putRes = await googleFetch(
-    `${SHEETS_API}/${encodeURIComponent(cleanId)}/values/CONFIG!A1?valueInputOption=RAW`,
-    accessToken,
-    {
-      method: 'PUT',
-      body: JSON.stringify({
-        range: 'CONFIG!A1',
-        values: configValues,
-      }),
-    }
-  );
-
-  if (!putRes.ok) {
-    if (putRes.status === 401) {
+  if (!cachedEntry) {
+    const readRes = await googleFetch(
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media`,
+      accessToken
+    );
+    if (readRes.status === 401) {
       throw new GoogleWorkspaceError(
         'No se pudo respaldar el acceso en Google Drive en este momento.',
         401
       );
     }
+    if (readRes.status === 404 || readRes.status === 410) {
+      throw new GroupDeletedError('El administrador eliminó este grupo.');
+    }
+    if (readRes.ok) {
+      const rawJson = (await readRes.json().catch(() => null)) as unknown;
+      const parsed = parseAtrilSnapshotFromJson(rawJson);
+      cachedEntry = {
+        title: parsed.title || 'Atril Grupo.json',
+        snapshot: parsed.snapshot,
+        deletedSongsBackup: parsed.deletedSongsBackup,
+        fileType: parsed.fileType ?? 'group',
+        fetchedAt: Date.now(),
+      };
+    }
+  }
+
+  const baseSnapshot: AtrilRepertoireSnapshot = cachedEntry?.snapshot ?? {
+    songs: [],
+    repertorios: {},
+    ritmosOrder,
+  };
+  const updatedSnapshot: AtrilRepertoireSnapshot = {
+    ...baseSnapshot,
+    ritmosOrder: ritmosOrder.length > 0 ? ritmosOrder : baseSnapshot.ritmosOrder,
+    groupAccess,
+  };
+
+  const payload = buildAtrilDriveJsonPayload({
+    id: cleanId,
+    type: cachedEntry?.fileType ?? 'group',
+    name: cachedEntry?.title ?? 'Atril Grupo.json',
+    snapshot: updatedSnapshot,
+    deletedSongsBackup: cachedEntry?.deletedSongsBackup,
+  });
+
+  const patchRes = await googleFetch(
+    `${DRIVE_UPLOAD_API}/${encodeURIComponent(cleanId)}?uploadType=media&fields=id,name,modifiedTime`,
+    accessToken,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (!patchRes.ok) {
+    if (patchRes.status === 401) {
+      throw new GoogleWorkspaceError(
+        'No se pudo respaldar el acceso en Google Drive en este momento.',
+        401
+      );
+    }
+    if (patchRes.status === 404 || patchRes.status === 410) {
+      throw new GroupDeletedError('El administrador eliminó este grupo.');
+    }
     throw new GoogleWorkspaceError(
-      'No se pudo respaldar el registro de integrantes en la hoja del grupo.',
-      putRes.status
+      'No se pudo respaldar el registro de integrantes en Google Drive.',
+      patchRes.status
     );
   }
 
   configAccessMemoryCache.set(cleanId, {
     fetchedAt: Date.now(),
     groupAccess,
-    ritmosOrder,
+    ritmosOrder: updatedSnapshot.ritmosOrder,
   });
-  const prevSnap = snapshotMemoryCache.get(cleanId);
-  if (prevSnap) {
-    snapshotMemoryCache.set(cleanId, {
-      ...prevSnap,
-      snapshot: {
-        ...prevSnap.snapshot,
-        groupAccess,
-      },
-      fetchedAt: Date.now(),
-    });
+  snapshotMemoryCache.set(cleanId, {
+    title: cachedEntry?.title ?? 'Atril Grupo.json',
+    snapshot: updatedSnapshot,
+    deletedSongsBackup: cachedEntry?.deletedSongsBackup,
+    fileType: cachedEntry?.fileType ?? 'group',
+    fetchedAt: Date.now(),
+  });
+}
+
+function buildPublicDriveMediaUrl(fileId: string, cacheBust: boolean): string {
+  const params = new URLSearchParams();
+  params.set('alt', 'media');
+  if (DRIVE_PUBLIC_API_KEY) {
+    params.set('key', DRIVE_PUBLIC_API_KEY);
   }
+  if (cacheBust) {
+    params.set('_ts', String(Date.now()));
+  }
+  return `${DRIVE_FILES_API}/${encodeURIComponent(fileId.trim())}?${params.toString()}`;
+}
+
+function buildPublicDriveMetaUrl(fileId: string, cacheBust: boolean): string {
+  const params = new URLSearchParams();
+  params.set('fields', 'id,name,mimeType,trashed,appProperties');
+  if (DRIVE_PUBLIC_API_KEY) {
+    params.set('key', DRIVE_PUBLIC_API_KEY);
+  }
+  if (cacheBust) {
+    params.set('_ts', String(Date.now()));
+  }
+  return `${DRIVE_FILES_API}/${encodeURIComponent(fileId.trim())}?${params.toString()}`;
 }
 
 export async function loadPublicGroupSpreadsheet(
-  spreadsheetId: string,
+  fileId: string,
   accessToken?: string | null,
   options?: {
     forceRefresh?: boolean;
@@ -1363,7 +1422,7 @@ export async function loadPublicGroupSpreadsheet(
     preferPublicFirst?: boolean;
   }
 ): Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }> {
-  const cleanId = spreadsheetId.trim();
+  const cleanId = fileId.trim();
   const cached = publicGroupMemoryCache.get(cleanId);
   const ageMs = cached ? Date.now() - cached.fetchedAt : Infinity;
 
@@ -1385,7 +1444,7 @@ export async function loadPublicGroupSpreadsheet(
     title: string;
     snapshot: AtrilRepertoireSnapshot;
   }> => {
-      if (accessToken && !options?.preferPublicFirst) {
+    if (accessToken && !options?.preferPublicFirst) {
       try {
         const result = await loadSpreadsheetSnapshot(accessToken, cleanId, {
           forceRefresh: options?.forceRefresh,
@@ -1403,7 +1462,7 @@ export async function loadPublicGroupSpreadsheet(
         if (err instanceof GoogleWorkspaceError && err.status === 429) {
           throw err;
         }
-        // Fall back to public CSV reader when private token lacks access or fails non-429
+        // Fall back to public Drive JSON reader when token lacks access
       }
     }
 
@@ -1411,158 +1470,102 @@ export async function loadPublicGroupSpreadsheet(
     if (remainingPublicCooldown > 0) {
       const secs = Math.max(1, Math.ceil(remainingPublicCooldown / 1000));
       throw new GoogleWorkspaceError(
-        `Límite temporal de consultas públicas de Google Sheets (429). Reintentando en ${secs}s.`,
+        `Límite temporal de consultas públicas de Google Drive (429). Reintentando en ${secs}s.`,
         429,
         remainingPublicCooldown
       );
     }
 
-    let cancioneroCsv: string | null = null;
-    let repertoriosCsv: string | null = null;
-    let tonosCsv: string | null = null;
-    let configCsv: string | null = null;
-    let legacyListasCsv: string | null = null;
-    let legacyCancionesCsv: string | null = null;
-    let fallbackCsv: string | null = null;
     const cacheBust = Boolean(options?.forceRefresh);
+    const cachedTitle = publicGroupMemoryCache.get(cleanId)?.title;
+    const shouldCheckMeta = !options?.skipTitleProbe || !cachedTitle;
 
-    try {
-      [cancioneroCsv, repertoriosCsv, tonosCsv, configCsv] = await Promise.all([
-        fetchPublicSheetTabCsv(cleanId, 'CANCIONERO', cacheBust),
-        fetchPublicSheetTabCsv(cleanId, 'REPERTORIOS', cacheBust),
-        fetchPublicSheetTabCsv(cleanId, 'TONOS CANTANTES', cacheBust),
-        fetchPublicSheetTabCsv(cleanId, 'CONFIG', cacheBust),
-      ]);
+    const [mediaRes, metaRes] = await Promise.all([
+      fetch(buildPublicDriveMediaUrl(cleanId, cacheBust), {
+        method: 'GET',
+        cache: 'no-store',
+      }),
+      shouldCheckMeta
+        ? fetch(buildPublicDriveMetaUrl(cleanId, cacheBust), {
+            method: 'GET',
+            cache: 'no-store',
+          }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
 
-      if (configCsv) {
-        const configOnlySnap = parseAtrilSnapshotFromRows({
-          cancioneroRows: [],
-          repertorioRows: [],
-          tonosRows: [],
-          configRows: parseCsvRows(configCsv),
-        });
-        if (configOnlySnap.groupAccess?.deleted || configOnlySnap.groupAccess?.status === 'DELETED') {
-          publicGroupMemoryCache.delete(cleanId);
-          throw new GroupDeletedError('El administrador eliminó este grupo.');
-        }
-      }
-
-      if (!cancioneroCsv) {
-        [legacyListasCsv, legacyCancionesCsv] = await Promise.all([
-          fetchPublicSheetTabCsv(cleanId, 'Listas', cacheBust),
-          fetchPublicSheetTabCsv(cleanId, 'Canciones', cacheBust),
-        ]);
-      }
-
-      if (!cancioneroCsv && !legacyCancionesCsv) {
-        fallbackCsv = await fetchPublicSheetTabCsv(cleanId, undefined, cacheBust);
-      }
-    } catch (err) {
-      if (err instanceof GroupDeletedError) {
-        throw err;
-      }
-      if (err instanceof Error && err.message === 'RATE_LIMIT_429') {
-        publicConsecutive429Count += 1;
-        const backoffMs = compute429BackoffMs(publicConsecutive429Count);
-        public429CooldownUntilMs = Date.now() + backoffMs;
-        const secs = Math.max(1, Math.ceil(backoffMs / 1000));
-        throw new GoogleWorkspaceError(
-          `Google Sheets limitó temporalmente las consultas públicas (429). Pausando ${secs}s.`,
-          429,
-          backoffMs
-        );
-      }
-      throw err;
+    if (mediaRes.status === 429 || metaRes?.status === 429) {
+      publicConsecutive429Count += 1;
+      const retryHeader =
+        mediaRes.headers.get('Retry-After') || metaRes?.headers.get('Retry-After');
+      const backoffMs = compute429BackoffMs(publicConsecutive429Count, retryHeader);
+      public429CooldownUntilMs = Date.now() + backoffMs;
+      const secs = Math.max(1, Math.ceil(backoffMs / 1000));
+      throw new GoogleWorkspaceError(
+        `Google Drive limitó temporalmente las consultas públicas (429). Pausando ${secs}s.`,
+        429,
+        backoffMs
+      );
     }
 
-    if (cancioneroCsv || legacyCancionesCsv || fallbackCsv) {
-      publicConsecutive429Count = 0;
-      public429CooldownUntilMs = 0;
-
-      const cachedTitle = publicGroupMemoryCache.get(cleanId)?.title;
-      let resolvedTitle = cachedTitle || 'Grupo Compartido - Atril';
-
-      if (!options?.skipTitleProbe || !cachedTitle) {
-        try {
-          const htmlRes = await fetch(
-            `https://docs.google.com/spreadsheets/d/${encodeURIComponent(cleanId)}/htmlview`,
-            { redirect: 'follow', cache: 'no-store' }
-          );
-          if (htmlRes.status === 404 || htmlRes.status === 410) {
-            publicGroupMemoryCache.delete(cleanId);
-            throw new GroupDeletedError('El administrador eliminó este grupo.');
-          }
-          if (htmlRes.ok) {
-            const html = await htmlRes.text();
-            if (isDeletedDriveHtml(html)) {
-              publicGroupMemoryCache.delete(cleanId);
-              throw new GroupDeletedError('El administrador eliminó este grupo.');
-            }
-            const extracted = extractSpreadsheetTitleFromHtml(html);
-            if (extracted) resolvedTitle = extracted;
-          }
-        } catch (err) {
-          if (err instanceof GroupDeletedError) throw err;
-          // Optional title probe fallback
-        }
-      }
-
-      const snapshot = parseAtrilSnapshotFromRows({
-        cancioneroRows: cancioneroCsv ? parseCsvRows(cancioneroCsv) : [],
-        repertorioRows: repertoriosCsv ? parseCsvRows(repertoriosCsv) : [],
-        tonosRows: tonosCsv ? parseCsvRows(tonosCsv) : [],
-        configRows: configCsv ? parseCsvRows(configCsv) : [],
-        legacyListRows: legacyListasCsv ? parseCsvRows(legacyListasCsv) : [],
-        legacySongRows:
-          legacyCancionesCsv || fallbackCsv
-            ? parseCsvRows(legacyCancionesCsv ?? fallbackCsv ?? '')
-            : [],
-      });
-
-      if (snapshot.groupAccess?.deleted || snapshot.groupAccess?.status === 'DELETED') {
-        publicGroupMemoryCache.delete(cleanId);
-        throw new GroupDeletedError('El administrador eliminó este grupo.');
-      }
-
-      const result = {
-        title: resolvedTitle,
-        snapshot,
-      };
-      publicGroupMemoryCache.set(cleanId, {
-        ...result,
-        fetchedAt: Date.now(),
-      });
-
-      return result;
-    }
-
-    // Check if the spreadsheet was trashed or permanently removed (404/410)
-    if (await probePublicSheetDeleted(cleanId)) {
+    if (
+      mediaRes.status === 404 ||
+      mediaRes.status === 410 ||
+      metaRes?.status === 404 ||
+      metaRes?.status === 410
+    ) {
       publicGroupMemoryCache.delete(cleanId);
       throw new GroupDeletedError('El administrador eliminó este grupo.');
     }
 
-    if (accessToken && options?.preferPublicFirst) {
-      try {
-        const metaRes = await googleFetch(
-          `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?fields=id,trashed,appProperties`,
-          accessToken
-        );
-        if (metaRes.status === 404 || metaRes.status === 410) {
+    let resolvedTitle = cachedTitle || 'Grupo Compartido - Atril';
+    if (metaRes && metaRes.ok) {
+      const meta = (await metaRes.json().catch(() => null)) as {
+        name?: string;
+        trashed?: boolean;
+        appProperties?: Record<string, string>;
+      } | null;
+      if (meta?.trashed || meta?.appProperties?.atrilDeleted === 'true') {
+        publicGroupMemoryCache.delete(cleanId);
+        throw new GroupDeletedError('El administrador eliminó este grupo.');
+      }
+      if (meta?.name?.trim()) {
+        resolvedTitle = meta.name.trim();
+      }
+    }
+
+    if (mediaRes.ok) {
+      const rawJson = (await mediaRes.json().catch(() => null)) as unknown;
+      if (rawJson && typeof rawJson === 'object') {
+        publicConsecutive429Count = 0;
+        public429CooldownUntilMs = 0;
+
+        const parsed = parseAtrilSnapshotFromJson(rawJson);
+        if (parsed.deleted) {
           publicGroupMemoryCache.delete(cleanId);
           throw new GroupDeletedError('El administrador eliminó este grupo.');
         }
-        if (metaRes.ok) {
-          const meta = (await metaRes.json()) as {
-            trashed?: boolean;
-            appProperties?: Record<string, string>;
-          };
-          if (meta.trashed || meta.appProperties?.atrilDeleted === 'true') {
-            publicGroupMemoryCache.delete(cleanId);
-            throw new GroupDeletedError('El administrador eliminó este grupo.');
-          }
-        }
 
+        const finalTitle =
+          resolvedTitle !== 'Grupo Compartido - Atril'
+            ? resolvedTitle
+            : parsed.title || resolvedTitle;
+
+        const result = {
+          title: finalTitle,
+          snapshot: parsed.snapshot,
+        };
+        publicGroupMemoryCache.set(cleanId, {
+          ...result,
+          deletedSongsBackup: parsed.deletedSongsBackup,
+          fileType: parsed.fileType ?? 'group',
+          fetchedAt: Date.now(),
+        });
+        return result;
+      }
+    }
+
+    if (accessToken && options?.preferPublicFirst) {
+      try {
         const result = await loadSpreadsheetSnapshot(accessToken, cleanId, {
           forceRefresh: options?.forceRefresh,
         });
@@ -1583,7 +1586,7 @@ export async function loadPublicGroupSpreadsheet(
     }
 
     throw new Error(
-      'La hoja compartida requiere permiso de visualización ("Cualquier persona con el enlace puede ver") o iniciar sesión con Google.'
+      'El archivo del grupo requiere permiso de visualización público en Google Drive o iniciar sesión con una cuenta autorizada.'
     );
   })();
 

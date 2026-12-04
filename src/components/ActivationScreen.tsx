@@ -7,7 +7,6 @@ import {
   Mail,
   MessageCircle,
   Moon,
-  Music2,
   Sun,
 } from 'lucide-react';
 import {
@@ -16,6 +15,7 @@ import {
 } from '../utils/activation';
 import { activateDeviceViaAppsScript } from '../services/googleSheetsPublic';
 import { buildWhatsAppActivationUrl } from '../utils/correlativeOrder';
+import { AtrilBrandIcon } from './AtrilBrandIcon';
 
 interface ActivationScreenProps {
   deviceId: string;
@@ -115,9 +115,7 @@ export function ActivationScreen({
       <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-xl">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white shadow-lg">
-              <Music2 className="h-5 w-5" />
-            </div>
+            <AtrilBrandIcon alt="ATRIL" className="h-11 w-11 shrink-0 rounded-xl shadow-lg" />
             <div>
               <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
                 ATRIL
