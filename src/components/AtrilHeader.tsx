@@ -1,6 +1,7 @@
 import {
   Eye,
   EyeOff,
+  FileText,
   FolderInput,
   LogOut,
   Maximize2,
@@ -40,6 +41,8 @@ interface AtrilHeaderProps {
   importButtonLabel?: string;
   onOpenShareModal: () => void;
   onDeleteGroup?: () => void;
+  trashCount?: number;
+  onOpenTrashSummary?: () => void;
   onResetNavigation: () => void;
   onBackToHub: () => void;
 }
@@ -66,6 +69,8 @@ export function AtrilHeader({
   importButtonLabel = 'De Mi Repertorio',
   onOpenShareModal,
   onDeleteGroup,
+  trashCount = 0,
+  onOpenTrashSummary,
   onResetNavigation,
   onBackToHub,
 }: AtrilHeaderProps) {
@@ -224,6 +229,26 @@ export function AtrilHeader({
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
           </button>
+
+          {isAdminActive && onOpenTrashSummary && (
+            <button
+              type="button"
+              onClick={onOpenTrashSummary}
+              aria-label="Papelera y resumen del repertorio"
+              title="Papelera y Resumen"
+              className="relative bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 w-[34px] h-[34px] sm:w-[36px] sm:h-[36px] rounded-xl text-xs transition shadow-sm flex items-center justify-center shrink-0 touch-manipulation"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              {trashCount > 0 && (
+                <span
+                  data-testid="trash-badge-count"
+                  className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-600 text-white text-[9px] font-bold leading-none flex items-center justify-center shadow"
+                >
+                  {trashCount > 99 ? '99+' : trashCount}
+                </span>
+              )}
+            </button>
+          )}
 
           <div className="hidden sm:flex items-center gap-1.5 shrink-0">
             <button

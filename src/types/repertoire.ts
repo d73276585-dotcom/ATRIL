@@ -68,11 +68,16 @@ export interface SavedJoinedGroup {
   lastOpenedAt: string;
 }
 
+export interface AtrilDeletedSongBackup extends Song {
+  deletedAt?: string;
+}
+
 export interface AtrilRepertoireSnapshot {
   songs: Song[];
   repertorios: RepertoriosMap;
   ritmosOrder: string[];
   groupAccess?: GroupAccessConfig;
+  trash?: AtrilDeletedSongBackup[];
 }
 
 export interface ActivationRecord {
@@ -99,6 +104,7 @@ export interface CachedWorkspaceRecord {
   snapshot: AtrilRepertoireSnapshot;
   syncedSnapshot?: AtrilRepertoireSnapshot;
   updatedAt: string;
+  lastSyncedAt?: string;
   pendingSync?: boolean;
   lastAccessBlocked?: boolean;
 }

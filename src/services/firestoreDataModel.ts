@@ -264,10 +264,47 @@ export function validatePayloadAgainstBlueprint(
     | 'GroupWorkspace'
     | 'GroupDeviceDoc'
     | 'GroupJoinPresenceDoc'
-    | 'GroupPresenceDeviceDoc',
+    | 'GroupPresenceDeviceDoc'
+    | 'SharedGroupMetaDoc',
   payload: Record<string, unknown>,
   authContext: { uid: string; emailVerified: boolean; targetId?: string; isBlocked?: boolean }
 ): { allowed: boolean; reason?: string } {
+  if (entity === 'SharedGroupMetaDoc') {
+    const allowed = [
+      'groupId',
+      'title',
+      'status',
+      'restrictedToMembers',
+      'ritmosOrder',
+      'songIds',
+      'repertoireIds',
+      'blockedDeviceIds',
+      'updatedAt',
+    ];
+    const keys = Object.keys(payload);
+    if (!allowed.every((k) => keys.includes(k)) || keys.some((k) => !allowed.includes(k))) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: invalid SharedGroupMetaDoc keys' };
+    }
+    if (
+      typeof payload.groupId !== 'string' ||
+      payload.groupId.length < 20 ||
+      payload.groupId.length > BLUEPRINT_LIMITS.ID_MAX_LEN ||
+      !BLUEPRINT_LIMITS.ID_PATTERN.test(payload.groupId) ||
+      typeof payload.title !== 'string' ||
+      payload.title.length < 1 ||
+      payload.title.length > BLUEPRINT_LIMITS.TITLE_MAX_LEN ||
+      (payload.status !== 'ACTIVE' && payload.status !== 'DELETED') ||
+      typeof payload.restrictedToMembers !== 'boolean' ||
+      !Array.isArray(payload.ritmosOrder) ||
+      !Array.isArray(payload.songIds) ||
+      !Array.isArray(payload.repertoireIds) ||
+      !Array.isArray(payload.blockedDeviceIds)
+    ) {
+      return { allowed: false, reason: 'PERMISSION_DENIED: invalid SharedGroupMetaDoc values' };
+    }
+    return { allowed: true };
+  }
+
   if (entity === 'GroupPresenceDeviceDoc') {
     const allowed = [
       'groupId',

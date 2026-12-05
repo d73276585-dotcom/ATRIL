@@ -131,3 +131,25 @@ test('areAtrilHistoryPayloadsEquivalent compares stage, view, and modal state ac
   assert.equal(areAtrilHistoryPayloadsEquivalent(a, b), false);
   assert.equal(areAtrilHistoryPayloadsEquivalent(a, { stage: 'hub', modal: 'create-group' }), true);
 });
+
+test('privacy and trash-summary modals push from clean state and do not duplicate active modal entries', () => {
+  const hubClean = buildAtrilHistoryState({ stage: 'hub', modal: 'none' }, 0);
+  const hubPrivacy = { stage: 'hub' as const, modal: 'privacy' as const };
+  assert.equal(shouldReplaceHistoryEntry(hubClean, hubPrivacy), false);
+
+  const wsClean = buildAtrilHistoryState(
+    { stage: 'workspace', workspaceKey: 'personal:main', view: 'generos', modal: 'none' },
+    1
+  );
+  const wsTrash = {
+    stage: 'workspace' as const,
+    workspaceKey: 'personal:main',
+    view: 'generos' as const,
+    modal: 'trash-summary' as const,
+  };
+  assert.equal(shouldReplaceHistoryEntry(wsClean, wsTrash), false);
+  assert.equal(
+    shouldReplaceHistoryEntry(buildAtrilHistoryState(wsTrash, 2), wsTrash),
+    true
+  );
+});

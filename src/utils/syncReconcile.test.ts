@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reconcileAtrilSnapshots } from './syncReconcile';
+import { areSnapshotsEqual, reconcileAtrilSnapshots } from './syncReconcile';
 import type { AtrilRepertoireSnapshot, Song } from '../types/repertoire';
 
 function makeSong(id: string, overrides: Partial<Song> = {}): Song {
@@ -163,4 +163,42 @@ test('reconcileAtrilSnapshots preserves locally merged joinedDevices and ownerUi
     (res.merged.groupAccess?.joinedDevices || []).map((d) => d.deviceId).sort(),
     ['DEV-MEMBER-1', 'DEV-MEMBER-2']
   );
+});
+
+test('3-way sync reconciles trash additions, restores, and empty-trash equality', () => {
+  const trash1 = { ...makeSong('10'), deletedAt: '2026-12-01T10:00:00.000Z' };
+  const trash2 = { ...makeSong('11'), deletedAt: '2026-12-01T11:00:00.000Z' };
+  const trash3 = { ...makeSong('12'), deletedAt: '2026-12-01T12:00:00.000Z' };
+
+  const base: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1')]),
+    trash: [trash1],
+  };
+  // Local permanently deleted/restored trash1 and added trash2; cloud still had trash1 and added trash3
+  const local: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1')]),
+    trash: [trash2],
+  };
+  const cloud: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1')]),
+    trash: [trash1, trash3],
+  };
+
+  const res = reconcileAtrilSnapshots({
+    base,
+    local,
+    cloud,
+    hasLocalPendingChanges: true,
+  });
+
+  assert.equal(res.needsCloudPush, true);
+  assert.deepEqual(
+    (res.merged.trash || []).map((t) => t.id),
+    ['11', '12']
+  );
+
+  // Undefined trash equals empty array trash
+  const snapA = makeSnapshot([makeSong('1')]);
+  const snapB = { ...makeSnapshot([makeSong('1')]), trash: [] };
+  assert.equal(areSnapshotsEqual(snapA, snapB), true);
 });

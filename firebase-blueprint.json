@@ -556,6 +556,172 @@
         "lastSeenAt",
         "updatedAt"
       ]
+    },
+    "SharedGroupMetaDoc": {
+      "title": "SharedGroupMetaDoc",
+      "description": "Zero-PII public group metadata mirror scoped by Google Drive fileId for instant guest playback.",
+      "type": "object",
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "DELETED"]
+        },
+        "restrictedToMembers": {
+          "type": "boolean"
+        },
+        "ritmosOrder": {
+          "type": "array",
+          "description": "Ordered list of up to 60 rhythm category names."
+        },
+        "songIds": {
+          "type": "array",
+          "description": "List of up to 500 active song IDs."
+        },
+        "repertoireIds": {
+          "type": "array",
+          "description": "List of up to 100 active repertoire IDs."
+        },
+        "blockedDeviceIds": {
+          "type": "array",
+          "description": "List of up to 200 blacklisted device IDs (Zero PII)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "groupId",
+        "title",
+        "status",
+        "restrictedToMembers",
+        "ritmosOrder",
+        "songIds",
+        "repertoireIds",
+        "blockedDeviceIds",
+        "updatedAt"
+      ]
+    },
+    "SharedGroupSongDoc": {
+      "title": "SharedGroupSongDoc",
+      "description": "Zero-PII public mirror of an individual song inside a shared Drive group.",
+      "type": "object",
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orden": {
+          "type": "number"
+        },
+        "titulo": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "tonoOriginal": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "modalidad": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "genero": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "ritmo": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "letraConAcordes": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "tonosCantantes": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "groupId",
+        "id",
+        "orden",
+        "titulo",
+        "tonoOriginal",
+        "modalidad",
+        "genero",
+        "ritmo",
+        "letraConAcordes",
+        "tonosCantantes",
+        "updatedAt"
+      ]
+    },
+    "SharedGroupRepertoireDoc": {
+      "title": "SharedGroupRepertoireDoc",
+      "description": "Zero-PII public mirror of a setlist inside a shared Drive group.",
+      "type": "object",
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nombre": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "cantante": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "canciones": {
+          "type": "array"
+        },
+        "cantantesCanciones": {
+          "type": "object"
+        },
+        "colores": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "groupId",
+        "id",
+        "nombre",
+        "cantante",
+        "canciones",
+        "cantantesCanciones",
+        "colores",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -610,6 +776,18 @@
     "/group_presence/{groupId}/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/GroupPresenceDeviceDoc" },
       "description": "Zero-PII device join presence and block status scoped by Drive spreadsheet groupId."
+    },
+    "/shared_groups/{groupId}/meta/{docId}": {
+      "schema": { "$ref": "#/entities/SharedGroupMetaDoc" },
+      "description": "Zero-PII shared group status and active item index scoped by Drive groupId."
+    },
+    "/shared_groups/{groupId}/songs/{songId}": {
+      "schema": { "$ref": "#/entities/SharedGroupSongDoc" },
+      "description": "Zero-PII mirrored songs for shared Drive groups."
+    },
+    "/shared_groups/{groupId}/repertoires/{repId}": {
+      "schema": { "$ref": "#/entities/SharedGroupRepertoireDoc" },
+      "description": "Zero-PII mirrored setlists for shared Drive groups."
     }
   }
 }

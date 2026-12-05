@@ -289,6 +289,72 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidSharedGroupMeta(data, groupId) {
+      return data.keys().hasAll([
+          'groupId', 'title', 'status', 'restrictedToMembers',
+          'ritmosOrder', 'songIds', 'repertoireIds', 'blockedDeviceIds', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'groupId', 'title', 'status', 'restrictedToMembers',
+          'ritmosOrder', 'songIds', 'repertoireIds', 'blockedDeviceIds', 'updatedAt'
+        ])
+        && isValidDriveGroupId(data.groupId) && data.groupId == groupId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.status in ['ACTIVE', 'DELETED']
+        && data.restrictedToMembers is bool
+        && data.ritmosOrder is list && data.ritmosOrder.size() <= 60
+        && (data.ritmosOrder.size() == 0 || data.ritmosOrder[0] is string)
+        && data.songIds is list && data.songIds.size() <= 500
+        && (data.songIds.size() == 0 || data.songIds[0] is string)
+        && data.repertoireIds is list && data.repertoireIds.size() <= 100
+        && (data.repertoireIds.size() == 0 || data.repertoireIds[0] is string)
+        && data.blockedDeviceIds is list && data.blockedDeviceIds.size() <= 200
+        && (data.blockedDeviceIds.size() == 0 || data.blockedDeviceIds[0] is string)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSharedGroupSong(data, groupId, songId) {
+      return data.keys().hasAll([
+          'groupId', 'id', 'orden', 'titulo', 'tonoOriginal',
+          'modalidad', 'genero', 'ritmo', 'letraConAcordes', 'tonosCantantes', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'groupId', 'id', 'orden', 'titulo', 'tonoOriginal',
+          'modalidad', 'genero', 'ritmo', 'letraConAcordes', 'tonosCantantes', 'updatedAt'
+        ])
+        && isValidDriveGroupId(data.groupId) && data.groupId == groupId
+        && isValidShortId(data.id) && data.id == songId
+        && data.orden is number && data.orden >= 0 && data.orden <= 100000
+        && data.titulo is string && data.titulo.size() >= 1 && data.titulo.size() <= 140
+        && data.tonoOriginal is string && data.tonoOriginal.size() >= 1 && data.tonoOriginal.size() <= 16
+        && data.modalidad is string && data.modalidad.size() >= 1 && data.modalidad.size() <= 24
+        && data.genero is string && data.genero.size() >= 1 && data.genero.size() <= 60
+        && data.ritmo is string && data.ritmo.size() >= 1 && data.ritmo.size() <= 60
+        && data.letraConAcordes is string && data.letraConAcordes.size() <= 20000
+        && data.tonosCantantes is map && data.tonosCantantes.size() <= 100
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSharedGroupRepertoire(data, groupId, repId) {
+      return data.keys().hasAll([
+          'groupId', 'id', 'nombre', 'cantante', 'canciones',
+          'cantantesCanciones', 'colores', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'groupId', 'id', 'nombre', 'cantante', 'canciones',
+          'cantantesCanciones', 'colores', 'updatedAt'
+        ])
+        && isValidDriveGroupId(data.groupId) && data.groupId == groupId
+        && isValidShortId(data.id) && data.id == repId
+        && data.nombre is string && data.nombre.size() >= 1 && data.nombre.size() <= 80
+        && data.cantante is string && data.cantante.size() <= 60
+        && data.canciones is list && data.canciones.size() <= 400
+        && (data.canciones.size() == 0 || data.canciones[0] is string)
+        && data.cantantesCanciones is map && data.cantantesCanciones.size() <= 400
+        && data.colores is map && data.colores.size() <= 400
+        && data.updatedAt == request.time;
+    }
+
     // =========================================================================
     // 1. User Profiles & Personal Workspaces (PII strictly isolated to owner)
     // =========================================================================
@@ -645,6 +711,64 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'name', 'lastSeenAt', 'updatedAt']))
         );
       allow delete: if false;
+    }
+
+    // =========================================================================
+    // 5. Drive-Backed Shared Group Mirror (Zero-PII, Drive fileId scoped)
+    // =========================================================================
+    match /shared_groups/{groupId} {
+      match /meta/{docId} {
+        allow get: if isValidDriveGroupId(groupId) && docId == 'main';
+        allow list: if false;
+        allow create: if isValidDriveGroupId(groupId)
+          && docId == 'main'
+          && isValidSharedGroupMeta(incoming(), groupId);
+        allow update: if isValidDriveGroupId(groupId)
+          && docId == 'main'
+          && isValidSharedGroupMeta(incoming(), groupId)
+          && incoming().groupId == existing().groupId
+          && (existing().status == 'ACTIVE' || incoming().status == 'DELETED')
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'status', 'restrictedToMembers', 'ritmosOrder',
+            'songIds', 'repertoireIds', 'blockedDeviceIds', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /songs/{songId} {
+        allow get: if isValidDriveGroupId(groupId) && isValidShortId(songId);
+        allow list: if resource.data.groupId is string && resource.data.groupId == groupId;
+        allow create: if isValidDriveGroupId(groupId)
+          && isValidShortId(songId)
+          && isValidSharedGroupSong(incoming(), groupId, songId);
+        allow update: if isValidDriveGroupId(groupId)
+          && isValidShortId(songId)
+          && isValidSharedGroupSong(incoming(), groupId, songId)
+          && incoming().groupId == existing().groupId
+          && incoming().id == existing().id
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'orden', 'titulo', 'tonoOriginal', 'modalidad', 'genero',
+            'ritmo', 'letraConAcordes', 'tonosCantantes', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /repertoires/{repId} {
+        allow get: if isValidDriveGroupId(groupId) && isValidShortId(repId);
+        allow list: if resource.data.groupId is string && resource.data.groupId == groupId;
+        allow create: if isValidDriveGroupId(groupId)
+          && isValidShortId(repId)
+          && isValidSharedGroupRepertoire(incoming(), groupId, repId);
+        allow update: if isValidDriveGroupId(groupId)
+          && isValidShortId(repId)
+          && isValidSharedGroupRepertoire(incoming(), groupId, repId)
+          && incoming().groupId == existing().groupId
+          && incoming().id == existing().id
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'nombre', 'cantante', 'canciones', 'cantantesCanciones', 'colores', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
     }
   }
 }

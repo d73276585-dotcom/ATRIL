@@ -8,6 +8,7 @@ interface GoogleConnectScreenProps {
   isDark: boolean;
   onToggleTheme: () => void;
   onSignIn: () => void;
+  onOpenPrivacy?: () => void;
 }
 
 export function GoogleConnectScreen({
@@ -17,6 +18,7 @@ export function GoogleConnectScreen({
   isDark,
   onToggleTheme,
   onSignIn,
+  onOpenPrivacy,
 }: GoogleConnectScreenProps) {
   return (
     <div className="min-h-[100dvh] bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-4 sm:p-6 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] transition-colors">
@@ -99,14 +101,13 @@ export function GoogleConnectScreen({
 
         <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-center gap-2">
           <AtrilBrandIcon alt="" className="h-4 w-4 rounded" />
-          <a
-            href="./privacy.html"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 underline underline-offset-4 transition-colors"
+          <button
+            type="button"
+            onClick={onOpenPrivacy}
+            className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 underline underline-offset-4 transition-colors cursor-pointer"
           >
             Política de Privacidad
-          </a>
+          </button>
         </div>
       </div>
     </div>

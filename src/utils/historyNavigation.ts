@@ -9,7 +9,9 @@ export type AtrilModalName =
   | 'license'
   | 'confirm'
   | 'singer-select'
-  | 'singer-keys';
+  | 'singer-keys'
+  | 'privacy'
+  | 'trash-summary';
 
 export interface AtrilHistoryPayload {
   stage: 'hub' | 'workspace';

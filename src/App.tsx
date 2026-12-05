@@ -23,6 +23,10 @@ import {
   syncGroupDeviceStatusInSharedStore,
 } from './services/groupPresence';
 import {
+  markSharedGroupDeletedInStore,
+  publishSharedGroupToStore,
+} from './services/sharedGroupStore';
+import {
   isGroupNavStorageKey,
   startSingleTabGuard,
 } from './utils/groupNavChannel';
@@ -142,6 +146,7 @@ import {
   SEED_SONGS,
 } from './data/seedRepertoire';
 import type {
+  AtrilDeletedSongBackup,
   AtrilRepertoireSnapshot,
   BoundGoogleAccount,
   ConfirmDialogState,
@@ -163,6 +168,8 @@ import {
 import { ShareGroupModal } from './components/ShareGroupModal';
 import { ImportFromPersonalModal } from './components/ImportFromPersonalModal';
 import { LicenseInfoModal } from './components/LicenseInfoModal';
+import { PrivacyPolicyModal } from './components/PrivacyPolicyModal';
+import { TrashAndSummaryModal } from './components/TrashAndSummaryModal';
 import { ConfirmActionDialog } from './components/ConfirmActionDialog';
 import { AtrilBrandIcon } from './components/AtrilBrandIcon';
 
@@ -183,6 +190,25 @@ const DEFAULT_GROUP_ACCESS: GroupAccessConfig = {
 
 function cleanGroupTitle(rawTitle: string): string {
   return formatGroupDisplayName(rawTitle);
+}
+
+function getCacheLastSyncedAt(
+  rec:
+    | {
+        lastSyncedAt?: string;
+        updatedAt?: string;
+        pendingSync?: boolean;
+        spreadsheetId?: string | null;
+      }
+    | null
+    | undefined
+): string | null {
+  if (!rec) return null;
+  if (rec.lastSyncedAt) return rec.lastSyncedAt;
+  if (!rec.pendingSync && rec.spreadsheetId && !isLocalPendingGroupId(rec.spreadsheetId)) {
+    return rec.updatedAt || null;
+  }
+  return null;
 }
 
 export default function App() {
@@ -243,6 +269,8 @@ export default function App() {
   );
   const [ritmosOrder, setRitmosOrder] = useState<string[]>([...DEFAULT_RITMOS_ORDER]);
   const [groupAccess, setGroupAccess] = useState<GroupAccessConfig>(DEFAULT_GROUP_ACCESS);
+  const [trash, setTrash] = useState<AtrilDeletedSongBackup[]>([]);
+  const [lastDriveSyncAt, setLastDriveSyncAt] = useState<string | null>(null);
   const [joinedDevices, setJoinedDevices] = useState<GroupDeviceEntry[]>([]);
   const [blockedDevices, setBlockedDevices] = useState<GroupDeviceEntry[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -286,11 +314,13 @@ export default function App() {
   const [isTabSuperseded, setIsTabSuperseded] = useState(false);
   const isTabSupersededRef = useRef(false);
   const singleTabClaimRef = useRef<() => string>(() => '');
+  const trashRef = useRef<AtrilDeletedSongBackup[]>(trash);
   const currentSnapshotRef = useRef<AtrilRepertoireSnapshot>({
     songs,
     repertorios,
     ritmosOrder,
     groupAccess,
+    trash,
   });
 
   isTabSupersededRef.current = isTabSuperseded;
@@ -302,7 +332,8 @@ export default function App() {
   boundAccountRef.current = boundAccount;
   isActivatedRef.current = isActivated;
   existingGroupsRef.current = existingGroups;
-  currentSnapshotRef.current = { songs, repertorios, ritmosOrder, groupAccess };
+  trashRef.current = trash;
+  currentSnapshotRef.current = { songs, repertorios, ritmosOrder, groupAccess, trash };
 
   // Modals & Navigation History / Last-View Restore
   const [hubModal, setHubModal] = useState<'none' | 'create' | 'join'>('none');
@@ -310,6 +341,8 @@ export default function App() {
   const [isEnablingShare, setIsEnablingShare] = useState(false);
   const [importPersonalModalOpen, setImportPersonalModalOpen] = useState(false);
   const [licenseModalOpen, setLicenseModalOpen] = useState(false);
+  const [trashSummaryModalOpen, setTrashSummaryModalOpen] = useState(false);
+  const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
   const [initialWorkspaceNav, setInitialWorkspaceNav] =
     useState<Partial<WorkspaceNavigationState> | null>(null);
   const [externalWorkspaceNavCommand, setExternalWorkspaceNavCommand] =
@@ -355,6 +388,11 @@ export default function App() {
     formatShortPersonName(
       googleUser?.displayName || boundAccount?.displayName || activeUserEmail || ''
     ).toUpperCase() || 'ADMINISTRADOR';
+
+  const getFallbackStageForAuthState = useCallback((): AppStage => {
+    if (isActivatedRef.current || sessionRef.current?.isDemo) return 'hub';
+    return boundAccountRef.current?.email ? 'activation' : 'google-connect';
+  }, []);
 
   const getFreshDriveAccessToken = useCallback(
     async (opts?: {
@@ -542,6 +580,11 @@ export default function App() {
       });
       cleanSharedGroupUrlInSameTab();
 
+      const fallback = getFallbackStageForAuthState();
+      const resolvedMsg =
+        customMessage ??
+        'Este grupo ya no está disponible o fue eliminado por el administrador. Se quitó de tus grupos guardados.';
+
       const activeSess = sessionRef.current;
       const isViewingDeletedGroup =
         activeSess?.spreadsheetId === cleanId ||
@@ -551,17 +594,21 @@ export default function App() {
         activeWorkspaceKeyRef.current = '';
         setIsSyncing(false);
         setShareModalOpen(false);
+        setTrashSummaryModalOpen(false);
         setImportPersonalModalOpen(false);
         setSession(null);
         setWorkspaceSyncNotice(null);
-        setStage('hub');
+        setStage(fallback);
       }
-      setHubError(
-        customMessage ??
-          'Este grupo ya no está disponible o fue eliminado por el administrador. Se quitó de tus grupos guardados.'
-      );
+      if (fallback === 'hub') {
+        setHubError(resolvedMsg);
+      } else if (fallback === 'activation') {
+        setActivationNotice(resolvedMsg);
+      } else {
+        setAuthError(resolvedMsg);
+      }
     },
-    [cleanSharedGroupUrlInSameTab]
+    [cleanSharedGroupUrlInSameTab, getFallbackStageForAuthState]
   );
 
   // Track online / offline connectivity live and trigger background upload (using cached token only) + support config + license revalidation
@@ -624,6 +671,8 @@ export default function App() {
         setShareModalOpen(false);
         setImportPersonalModalOpen(false);
         setLicenseModalOpen(false);
+        setTrashSummaryModalOpen(false);
+        setPrivacyModalOpen(false);
       },
     });
     singleTabClaimRef.current = guard.claim;
@@ -643,6 +692,8 @@ export default function App() {
       setShareModalOpen(false);
       setImportPersonalModalOpen(false);
       setLicenseModalOpen(false);
+      setTrashSummaryModalOpen(false);
+      setPrivacyModalOpen(false);
       try {
         window.focus();
       } catch {
@@ -718,6 +769,12 @@ export default function App() {
           if (navState.modal !== 'license') {
             setLicenseModalOpen(false);
           }
+          if (navState.modal !== 'privacy') {
+            setPrivacyModalOpen(false);
+          }
+          if (navState.modal !== 'trash-summary') {
+            setTrashSummaryModalOpen(false);
+          }
           return;
         }
 
@@ -727,6 +784,8 @@ export default function App() {
         setShareModalOpen(navState.modal === 'share');
         setImportPersonalModalOpen(navState.modal === 'import');
         setLicenseModalOpen(navState.modal === 'license');
+        setPrivacyModalOpen(navState.modal === 'privacy');
+        setTrashSummaryModalOpen(navState.modal === 'trash-summary');
       } else {
         const params = new URLSearchParams(window.location.search);
         const sharedParam =
@@ -742,6 +801,25 @@ export default function App() {
       }
 
       if (navState.stage === 'hub') {
+        const fallback = getFallbackStageForAuthState();
+        if (fallback !== 'hub') {
+          setHubModal('none');
+          if (stageRef.current !== fallback) {
+            if (debounceTimerRef.current) {
+              clearTimeout(debounceTimerRef.current);
+              debounceTimerRef.current = null;
+            }
+            activeWorkspaceKeyRef.current = '';
+            setSession(null);
+            setWorkspaceSyncNotice(null);
+            cleanSharedGroupUrlInSameTab();
+            setStage(fallback);
+          }
+          setTimeout(() => {
+            isApplyingPopstateRef.current = false;
+          }, 0);
+          return;
+        }
         setHubModal(
           navState.modal === 'create-group'
             ? 'create'
@@ -786,7 +864,7 @@ export default function App() {
             setInitialWorkspaceNav(targetWsNav);
             setStage('workspace');
           } else {
-            setStage('hub');
+            setStage(getFallbackStageForAuthState());
           }
         } else {
           externalCommandSeqRef.current += 1;
@@ -985,7 +1063,7 @@ export default function App() {
             setSongs((prevSongs) => {
               // Avoid redundant state churn if snapshot already matches current UI
               return areSnapshotsEqual(
-                { songs: prevSongs, repertorios, ritmosOrder, groupAccess },
+                { songs: prevSongs, repertorios, ritmosOrder, groupAccess, trash },
                 personalCached.snapshot
               )
                 ? prevSongs
@@ -1001,6 +1079,12 @@ export default function App() {
                 ? prevOrder
                 : personalCached.snapshot.ritmosOrder
             );
+            setTrash((prevTrash) =>
+              JSON.stringify(prevTrash) === JSON.stringify(personalCached.snapshot.trash ?? [])
+                ? prevTrash
+                : (personalCached.snapshot.trash ?? [])
+            );
+            setLastDriveSyncAt(getCacheLastSyncedAt(personalCached));
             if (
               personalCached.spreadsheetId &&
               personalCached.spreadsheetId !== activeSess.spreadsheetId
@@ -1038,8 +1122,9 @@ export default function App() {
             deletedGroupIdsRef.current.add(resolvedId);
             activeWorkspaceKeyRef.current = '';
             setShareModalOpen(false);
+            setTrashSummaryModalOpen(false);
             setSession(null);
-            setStage('hub');
+            setStage(getFallbackStageForAuthState());
             return;
           }
 
@@ -1067,7 +1152,7 @@ export default function App() {
           if (resolvedCache) {
             setSongs((prevSongs) =>
               areSnapshotsEqual(
-                { songs: prevSongs, repertorios, ritmosOrder, groupAccess },
+                { songs: prevSongs, repertorios, ritmosOrder, groupAccess, trash },
                 resolvedCache.snapshot
               )
                 ? prevSongs
@@ -1083,6 +1168,12 @@ export default function App() {
                 ? prevOrder
                 : resolvedCache.snapshot.ritmosOrder
             );
+            setTrash((prevTrash) =>
+              JSON.stringify(prevTrash) === JSON.stringify(resolvedCache.snapshot.trash ?? [])
+                ? prevTrash
+                : (resolvedCache.snapshot.trash ?? [])
+            );
+            setLastDriveSyncAt(getCacheLastSyncedAt(resolvedCache));
             setGroupAccess(resolvedCache.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS);
             setJoinedDevices(resolvedCache.snapshot.groupAccess?.joinedDevices || []);
             setBlockedDevices(resolvedCache.snapshot.groupAccess?.blockedDevices || []);
@@ -1091,14 +1182,15 @@ export default function App() {
           const joinedCache = loadGroupCache(activeSess.spreadsheetId);
           if (joinedCache?.lastAccessBlocked) {
             activeWorkspaceKeyRef.current = '';
+            setTrashSummaryModalOpen(false);
             setSession(null);
-            setStage('hub');
+            setStage(getFallbackStageForAuthState());
             return;
           }
           if (joinedCache) {
             setSongs((prevSongs) =>
               areSnapshotsEqual(
-                { songs: prevSongs, repertorios, ritmosOrder, groupAccess },
+                { songs: prevSongs, repertorios, ritmosOrder, groupAccess, trash },
                 joinedCache.snapshot
               )
                 ? prevSongs
@@ -1114,6 +1206,12 @@ export default function App() {
                 ? prevOrder
                 : joinedCache.snapshot.ritmosOrder
             );
+            setTrash((prevTrash) =>
+              JSON.stringify(prevTrash) === JSON.stringify(joinedCache.snapshot.trash ?? [])
+                ? prevTrash
+                : (joinedCache.snapshot.trash ?? [])
+            );
+            setLastDriveSyncAt(getCacheLastSyncedAt(joinedCache));
           }
         }
       }
@@ -1143,7 +1241,7 @@ export default function App() {
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [groupAccess, repertorios, ritmosOrder]);
+  }, [groupAccess, repertorios, ritmosOrder, trash, getFallbackStageForAuthState]);
 
   // Keep Fullscreen state synchronized with browser Esc / OS exits (including webkit/ms)
   useEffect(() => {
@@ -1382,19 +1480,28 @@ export default function App() {
           activeSess?.mode === 'join-group' &&
           activeSess.spreadsheetId === item.spreadsheetId
         ) {
-          activeWorkspaceKeyRef.current = '';
-          setSession(null);
-          setStage('hub');
-          setHubError(
+          const blockedMsg =
             res.reason ??
-              'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.'
-          );
+            'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.';
+          const fallback = getFallbackStageForAuthState();
+          activeWorkspaceKeyRef.current = '';
+          setShareModalOpen(false);
+          setTrashSummaryModalOpen(false);
+          setSession(null);
+          setStage(fallback);
+          if (fallback === 'hub') {
+            setHubError(blockedMsg);
+          } else if (fallback === 'activation') {
+            setActivationNotice(blockedMsg);
+          } else {
+            setAuthError(blockedMsg);
+          }
         }
       } else if (res.ok) {
         removePendingGroupJoin(item.spreadsheetId, item.deviceId);
       }
     }
-  }, []);
+  }, [getFallbackStageForAuthState]);
 
   // Initialize device identity, activation check, permanent bound Google account, URL params (?grupo= / ?autostart=1)
   useEffect(() => {
@@ -1528,6 +1635,7 @@ export default function App() {
               if (mounted) setExistingGroups(nextOwned);
               const cleanedJoined = removeJoinedGroup(targetSheetId);
               if (mounted) setJoinedGroups(cleanedJoined);
+              const nowOwnedIso = new Date().toISOString();
               saveGroupCache(targetSheetId, {
                 title: cleanOwnedName,
                 spreadsheetId: targetSheetId,
@@ -1535,7 +1643,8 @@ export default function App() {
                 isPublicReadOnly: true,
                 snapshot: loaded.snapshot,
                 syncedSnapshot: loaded.snapshot,
-                updatedAt: new Date().toISOString(),
+                updatedAt: nowOwnedIso,
+                lastSyncedAt: nowOwnedIso,
                 pendingSync: false,
               });
               const adminName =
@@ -1551,6 +1660,8 @@ export default function App() {
                 setRepertorios(loaded.snapshot.repertorios);
                 setRitmosOrder(loaded.snapshot.ritmosOrder);
                 setGroupAccess(loaded.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS);
+                setTrash(loaded.snapshot.trash ?? []);
+                setLastDriveSyncAt(nowOwnedIso);
                 setJoinedDevices(loaded.snapshot.groupAccess?.joinedDevices || []);
                 setBlockedDevices(loaded.snapshot.groupAccess?.blockedDevices || []);
                 setSession({
@@ -1601,17 +1712,25 @@ export default function App() {
                 serverJoin.reason ??
                 accessCheck.reason ??
                 'El acceso a este grupo está restringido porque este dispositivo o cuenta fue bloqueado por el administrador.';
+              const fallback = getFallbackStageForAuthState();
               if (
                 activeWorkspaceKeyRef.current === expectedWorkspaceKey ||
                 activeWorkspaceKeyRef.current === `join-group:${targetSheetId}`
               ) {
                 activeWorkspaceKeyRef.current = '';
                 setShareModalOpen(false);
+                setTrashSummaryModalOpen(false);
                 setSession(null);
                 setWorkspaceSyncNotice(null);
-                setStage('hub');
+                setStage(fallback);
               }
-              setHubError(blockedReason);
+              if (fallback === 'hub') {
+                setHubError(blockedReason);
+              } else if (fallback === 'activation') {
+                setActivationNotice(blockedReason);
+              } else {
+                setAuthError(blockedReason);
+              }
               return;
             }
 
@@ -1630,20 +1749,22 @@ export default function App() {
                 }
               : loaded.snapshot;
 
+            const loadedSyncIso = new Date().toISOString();
             saveGroupCache(targetSheetId, {
               title: cleanName,
               spreadsheetId: targetSheetId,
               spreadsheetUrl: buildDriveFileViewUrl(targetSheetId),
               isPublicReadOnly: true,
               snapshot: snapshotWithJoin,
-              updatedAt: new Date().toISOString(),
+              updatedAt: loadedSyncIso,
+              lastSyncedAt: loadedSyncIso,
               lastAccessBlocked: false,
             });
             const updatedJoined = saveJoinedGroup({
               spreadsheetId: targetSheetId,
               name: cleanName,
               inviteLink: cleanInviteUrl,
-              lastOpenedAt: new Date().toISOString(),
+              lastOpenedAt: loadedSyncIso,
             });
             if (mounted) {
               setJoinedGroups(updatedJoined);
@@ -1653,6 +1774,8 @@ export default function App() {
               setRepertorios(snapshotWithJoin.repertorios);
               setRitmosOrder(snapshotWithJoin.ritmosOrder);
               setGroupAccess(snapshotWithJoin.groupAccess ?? DEFAULT_GROUP_ACCESS);
+              setTrash(snapshotWithJoin.trash ?? []);
+              setLastDriveSyncAt(loadedSyncIso);
               setJoinedDevices(snapshotWithJoin.groupAccess?.joinedDevices || []);
               setBlockedDevices(snapshotWithJoin.groupAccess?.blockedDevices || []);
               setSession({
@@ -1735,6 +1858,8 @@ export default function App() {
         setRepertorios(initialSnap.repertorios);
         setRitmosOrder(initialSnap.ritmosOrder);
         setGroupAccess(initialSnap.groupAccess ?? DEFAULT_GROUP_ACCESS);
+        setTrash(initialSnap.trash ?? []);
+        setLastDriveSyncAt(getCacheLastSyncedAt(cached));
         setJoinedDevices(initialSnap.groupAccess?.joinedDevices || []);
         setBlockedDevices(initialSnap.groupAccess?.blockedDevices || []);
         setSession({
@@ -1764,6 +1889,7 @@ export default function App() {
                 isPublicAnyone: Boolean(cached?.isPublicReadOnly),
                 users: [],
               }));
+              const ownedSyncIso = new Date().toISOString();
               saveGroupCache(ownedId, {
                 title: cleanOwnedName,
                 spreadsheetId: ownedId,
@@ -1771,7 +1897,8 @@ export default function App() {
                 isPublicReadOnly: perms.isPublicAnyone,
                 snapshot: loaded.snapshot,
                 syncedSnapshot: loaded.snapshot,
-                updatedAt: new Date().toISOString(),
+                updatedAt: ownedSyncIso,
+                lastSyncedAt: ownedSyncIso,
                 pendingSync: false,
               });
               if (activeWorkspaceKeyRef.current === workspaceKey) {
@@ -1779,6 +1906,8 @@ export default function App() {
                 setRepertorios(loaded.snapshot.repertorios);
                 setRitmosOrder(loaded.snapshot.ritmosOrder);
                 setGroupAccess(loaded.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS);
+                setTrash(loaded.snapshot.trash ?? []);
+                setLastDriveSyncAt(ownedSyncIso);
                 setJoinedDevices(loaded.snapshot.groupAccess?.joinedDevices || []);
                 setBlockedDevices(loaded.snapshot.groupAccess?.blockedDevices || []);
                 setSession((prev) =>
@@ -1815,9 +1944,12 @@ export default function App() {
           return false;
         }
         if (cached.lastAccessBlocked && !isOnlineNow) {
-          setHubError(
-            'El administrador retiró tu autorización para este grupo. No puedes ingresar sin nueva autorización.'
-          );
+          const blockedMsg =
+            'El administrador retiró tu autorización para este grupo. No puedes ingresar sin nueva autorización.';
+          const fallback = getFallbackStageForAuthState();
+          if (fallback === 'hub') setHubError(blockedMsg);
+          else if (fallback === 'activation') setActivationNotice(blockedMsg);
+          else setAuthError(blockedMsg);
           return false;
         }
         const localAccess = checkGroupMemberAccess(
@@ -1826,7 +1958,11 @@ export default function App() {
           devId
         );
         if (!localAccess.allowed && !isOnlineNow) {
-          setHubError(localAccess.reason ?? 'El acceso a este grupo está restringido.');
+          const blockedMsg = localAccess.reason ?? 'El acceso a este grupo está restringido.';
+          const fallback = getFallbackStageForAuthState();
+          if (fallback === 'hub') setHubError(blockedMsg);
+          else if (fallback === 'activation') setActivationNotice(blockedMsg);
+          else setAuthError(blockedMsg);
           return false;
         }
         const cleanCachedName =
@@ -1840,6 +1976,8 @@ export default function App() {
         setRepertorios(cached.snapshot.repertorios);
         setRitmosOrder(cached.snapshot.ritmosOrder);
         setGroupAccess(cached.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS);
+        setTrash(cached.snapshot.trash ?? []);
+        setLastDriveSyncAt(getCacheLastSyncedAt(cached));
         setJoinedDevices(cached.snapshot.groupAccess?.joinedDevices || []);
         setBlockedDevices(cached.snapshot.groupAccess?.blockedDevices || []);
         setSession({
@@ -1872,6 +2010,8 @@ export default function App() {
       setRepertorios({});
       setRitmosOrder([...DEFAULT_RITMOS_ORDER]);
       setGroupAccess(DEFAULT_GROUP_ACCESS);
+      setTrash([]);
+      setLastDriveSyncAt(null);
       setJoinedDevices([]);
       setBlockedDevices([]);
       setSession({
@@ -2173,7 +2313,7 @@ export default function App() {
         clearActivationRecord();
       }
 
-      // 3) Bound Google account exists without active license -> deterministic ActivationScreen (new deviceId -> new ATR-... code)
+      // 3) Bound Google account exists without active license -> still allow opening ?g=... links immediately without activation
       if (loadedBound?.email) {
         const devCode = await deriveDeviceCode(loadedBound.email, devId);
         saveLastRequestCode(devCode);
@@ -2181,13 +2321,31 @@ export default function App() {
         setGeneratedCode(devCode);
         setPendingEmail(loadedBound.email);
         setIsActivated(false);
+        if (sharedGroupParam) {
+          setInitialWorkspaceNav(null);
+          const def = defaultWorkspaceNavState();
+          workspaceNavRef.current = def;
+          setWorkspaceNavState(def);
+          if (await tryOpenPendingSharedGroup(sharedGroupParam, devId, loadedBound, null)) {
+            return;
+          }
+        }
         setStage('activation');
         return;
       }
 
-      // 4) Fresh device -> sign in with Google first to derive ATR-... code from (email + deviceId)
+      // 4) Fresh device -> allow opening ?g=... links directly in read-only mode even without Google login
       if (mounted) {
         setIsActivated(false);
+        if (sharedGroupParam) {
+          setInitialWorkspaceNav(null);
+          const def = defaultWorkspaceNavState();
+          workspaceNavRef.current = def;
+          setWorkspaceNavState(def);
+          if (await tryOpenPendingSharedGroup(sharedGroupParam, devId, null, null)) {
+            return;
+          }
+        }
         setStage('google-connect');
       }
       } catch {
@@ -2221,18 +2379,26 @@ export default function App() {
     };
   }, [registerDeviceJoinToGroup, cleanSharedGroupUrlInSameTab, evictDeletedGroupForMember]);
 
-  const applySnapshot = (snapshot: AtrilRepertoireSnapshot) => {
+  const applySnapshot = (
+    snapshot: AtrilRepertoireSnapshot,
+    syncMeta?: { lastSyncedAt?: string | null }
+  ) => {
     setSongs(snapshot.songs);
     setRepertorios(snapshot.repertorios);
     setRitmosOrder(snapshot.ritmosOrder);
     setGroupAccess(snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS);
+    setTrash(snapshot.trash ?? []);
+    if (syncMeta && syncMeta.lastSyncedAt !== undefined) {
+      setLastDriveSyncAt(syncMeta.lastSyncedAt);
+    }
   };
 
   const persistSnapshotToCache = (
     targetSession: WorkspaceSession | null,
     snapshot: AtrilRepertoireSnapshot,
     pendingSync = false,
-    syncedBaseline?: AtrilRepertoireSnapshot
+    syncedBaseline?: AtrilRepertoireSnapshot,
+    syncedAtIso?: string | null
   ) => {
     if (!targetSession) return;
     if (targetSession.isDemo) {
@@ -2246,6 +2412,9 @@ export default function App() {
     const now = new Date().toISOString();
     if (targetSession.mode === 'personal') {
       const existing = loadPersonalCache();
+      const nextLastSyncedAt = pendingSync
+        ? existing?.lastSyncedAt
+        : syncedAtIso ?? (targetSession.spreadsheetId ? now : existing?.lastSyncedAt);
       savePersonalCache({
         title: targetSession.workspaceName || 'Mi Repertorio',
         spreadsheetId: targetSession.spreadsheetId,
@@ -2255,10 +2424,19 @@ export default function App() {
           ? existing?.syncedSnapshot
           : (syncedBaseline ?? snapshot),
         updatedAt: now,
+        lastSyncedAt: nextLastSyncedAt,
         pendingSync,
       });
+      if (!pendingSync && nextLastSyncedAt && sessionRef.current?.mode === 'personal') {
+        setLastDriveSyncAt(nextLastSyncedAt);
+      }
     } else if (targetSession.spreadsheetId) {
       const existing = loadGroupCache(targetSession.spreadsheetId);
+      const isPendingDrive = isLocalPendingGroupId(targetSession.spreadsheetId);
+      const nextLastSyncedAt =
+        pendingSync || isPendingDrive
+          ? existing?.lastSyncedAt
+          : syncedAtIso ?? now;
       saveGroupCache(targetSession.spreadsheetId, {
         title: targetSession.workspaceName,
         spreadsheetId: targetSession.spreadsheetId,
@@ -2269,9 +2447,18 @@ export default function App() {
           ? existing?.syncedSnapshot
           : (syncedBaseline ?? snapshot),
         updatedAt: now,
+        lastSyncedAt: nextLastSyncedAt,
         pendingSync: targetSession.mode === 'create-group' ? pendingSync : false,
         lastAccessBlocked: false,
       });
+      if (
+        !pendingSync &&
+        !isPendingDrive &&
+        nextLastSyncedAt &&
+        sessionRef.current?.spreadsheetId === targetSession.spreadsheetId
+      ) {
+        setLastDriveSyncAt(nextLastSyncedAt);
+      }
     }
   };
 
@@ -2305,6 +2492,7 @@ export default function App() {
         };
         const existingCache = loadGroupCache(mappedId);
         const isPublic = Boolean(existingCache?.isPublicReadOnly);
+        const nowPromoIso = new Date().toISOString();
         saveGroupCache(mappedId, {
           title: cleanName,
           spreadsheetId: mappedId,
@@ -2313,9 +2501,17 @@ export default function App() {
           isPublicReadOnly: isPublic,
           snapshot: params.snapshot,
           syncedSnapshot: params.snapshot,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowPromoIso,
+          lastSyncedAt: nowPromoIso,
           pendingSync: false,
         });
+        if (!params.snapshot.groupAccess?.deleted && params.snapshot.groupAccess?.status !== 'DELETED') {
+          void publishSharedGroupToStore({
+            groupId: mappedId,
+            title: cleanName,
+            snapshot: params.snapshot,
+          });
+        }
         return {
           sheet: existingSheet,
           resolvedSnapshot: params.snapshot,
@@ -2335,6 +2531,7 @@ export default function App() {
         );
         const existingCache = loadGroupCache(sheet.id);
         const isPublic = Boolean(existingCache?.isPublicReadOnly);
+        const nowInFlightIso = new Date().toISOString();
         saveGroupCache(sheet.id, {
           title: cleanName,
           spreadsheetId: sheet.id,
@@ -2343,9 +2540,17 @@ export default function App() {
           isPublicReadOnly: isPublic,
           snapshot: params.snapshot,
           syncedSnapshot: params.snapshot,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowInFlightIso,
+          lastSyncedAt: nowInFlightIso,
           pendingSync: false,
         });
+        if (!params.snapshot.groupAccess?.deleted && params.snapshot.groupAccess?.status !== 'DELETED') {
+          void publishSharedGroupToStore({
+            groupId: sheet.id,
+            title: cleanName,
+            snapshot: params.snapshot,
+          });
+        }
         return { sheet, resolvedSnapshot: params.snapshot, isPublicReadOnly: isPublic };
       }
 
@@ -2444,12 +2649,14 @@ export default function App() {
         ) {
           deletedGroupIdsRef.current.add(sheet.id);
           addPendingTrashGroupId(sheet.id);
+          void markSharedGroupDeletedInStore(sheet.id);
           void trashDriveSpreadsheet(params.token, sheet.id)
             .then(() => removePendingTrashGroupId(sheet.id))
             .catch(() => {});
           return sheet;
         }
 
+        const promoSyncIso = new Date().toISOString();
         saveGroupCache(sheet.id, {
           title: cleanName,
           spreadsheetId: sheet.id,
@@ -2457,9 +2664,17 @@ export default function App() {
           isPublicReadOnly,
           snapshot: resolvedSnapshot,
           syncedSnapshot: resolvedSnapshot,
-          updatedAt: new Date().toISOString(),
+          updatedAt: promoSyncIso,
+          lastSyncedAt: promoSyncIso,
           pendingSync: false,
         });
+        if (!resolvedSnapshot.groupAccess?.deleted && resolvedSnapshot.groupAccess?.status !== 'DELETED') {
+          void publishSharedGroupToStore({
+            groupId: sheet.id,
+            title: cleanName,
+            snapshot: resolvedSnapshot,
+          });
+        }
 
         const trashBlocked = new Set([
           ...deletedGroupIdsRef.current,
@@ -2531,6 +2746,7 @@ export default function App() {
         }
         try {
           await trashDriveSpreadsheet(token, trashId);
+          void markSharedGroupDeletedInStore(trashId);
           removePendingTrashGroupId(trashId);
           remainingTrashIds.add(trashId);
         } catch (err) {
@@ -2592,13 +2808,15 @@ export default function App() {
             mergedPersonal = merged;
           }
 
+          const personalSyncIso = new Date().toISOString();
           savePersonalCache({
             ...personalCached,
             spreadsheetId: targetSheetId,
             spreadsheetUrl: targetSheetUrl,
             snapshot: mergedPersonal,
             syncedSnapshot: mergedPersonal,
-            updatedAt: new Date().toISOString(),
+            updatedAt: personalSyncIso,
+            lastSyncedAt: personalSyncIso,
             pendingSync: false,
           });
         } catch (err) {
@@ -2820,14 +3038,28 @@ export default function App() {
               // keep existing state if permissions API temporarily fails
             }
           }
+          const groupSyncIso = new Date().toISOString();
+          const groupTitle = cleanGroupTitle(g.name) || gCache.title;
           saveGroupCache(g.id, {
             ...gCache,
             isPublicReadOnly: isPublic,
             snapshot: mergedG,
             syncedSnapshot: mergedG,
-            updatedAt: new Date().toISOString(),
+            updatedAt: groupSyncIso,
+            lastSyncedAt: groupSyncIso,
             pendingSync: false,
           });
+          if (
+            (pushG || syncAllCachedGroups) &&
+            !mergedG.groupAccess?.deleted &&
+            mergedG.groupAccess?.status !== 'DELETED'
+          ) {
+            void publishSharedGroupToStore({
+              groupId: g.id,
+              title: groupTitle,
+              snapshot: mergedG,
+            });
+          }
         } catch (err) {
           if (err instanceof GoogleWorkspaceError && err.status === 401) {
             invalidateAccessToken();
@@ -3050,10 +3282,11 @@ export default function App() {
     const enterPersonalWorkspace = (
       snap: AtrilRepertoireSnapshot,
       spreadsheetId: string | null,
-      spreadsheetUrl: string | null
+      spreadsheetUrl: string | null,
+      syncedAt: string | null = null
     ) => {
       if (activeWorkspaceKeyRef.current !== workspaceKey) return;
-      applySnapshot(snap);
+      applySnapshot(snap, { lastSyncedAt: syncedAt });
       setSession({
         mode: 'personal',
         isAdmin: true,
@@ -3090,16 +3323,18 @@ export default function App() {
               ritmosOrder: [...DEFAULT_RITMOS_ORDER],
             };
             await saveSpreadsheetSnapshot(token, sheet.id, snapToUse);
+            const nowPersonalIso = new Date().toISOString();
             savePersonalCache({
               title: 'Mi Repertorio',
               spreadsheetId: sheet.id,
               spreadsheetUrl: sheetUrl,
               snapshot: snapToUse,
               syncedSnapshot: snapToUse,
-              updatedAt: new Date().toISOString(),
+              updatedAt: nowPersonalIso,
+              lastSyncedAt: nowPersonalIso,
               pendingSync: false,
             });
-            enterPersonalWorkspace(snapToUse, sheet.id, sheetUrl);
+            enterPersonalWorkspace(snapToUse, sheet.id, sheetUrl, nowPersonalIso);
             return;
           }
 
@@ -3116,16 +3351,18 @@ export default function App() {
           if (needsCloudPush) {
             await saveSpreadsheetSnapshot(token, sheet.id, merged);
           }
+          const nowPersonalIso = new Date().toISOString();
           savePersonalCache({
             title: 'Mi Repertorio',
             spreadsheetId: sheet.id,
             spreadsheetUrl: sheetUrl,
             snapshot: merged,
             syncedSnapshot: merged,
-            updatedAt: new Date().toISOString(),
+            updatedAt: nowPersonalIso,
+            lastSyncedAt: nowPersonalIso,
             pendingSync: false,
           });
-          enterPersonalWorkspace(merged, sheet.id, sheetUrl);
+          enterPersonalWorkspace(merged, sheet.id, sheetUrl, nowPersonalIso);
           return;
         }
       } catch (err) {
@@ -3141,7 +3378,8 @@ export default function App() {
       enterPersonalWorkspace(
         cached.snapshot,
         cached.spreadsheetId ?? null,
-        cached.spreadsheetUrl ?? null
+        cached.spreadsheetUrl ?? null,
+        getCacheLastSyncedAt(cached)
       );
       if (!isOffline) {
         void reconcilePersonalInBackground();
@@ -3442,10 +3680,11 @@ export default function App() {
       sheetUrl: string | null,
       isPublic: boolean,
       joinedList: GroupDeviceEntry[] = snap.groupAccess?.joinedDevices || [],
-      blockedList: GroupDeviceEntry[] = snap.groupAccess?.blockedDevices || []
+      blockedList: GroupDeviceEntry[] = snap.groupAccess?.blockedDevices || [],
+      syncedAt: string | null = null
     ) => {
       if (activeWorkspaceKeyRef.current !== workspaceKey) return;
-      applySnapshot(snap);
+      applySnapshot(snap, { lastSyncedAt: syncedAt });
       setJoinedDevices(joinedList);
       setBlockedDevices(blockedList);
       setSession({
@@ -3519,6 +3758,7 @@ export default function App() {
             users: [],
           }));
 
+          const nowIso = new Date().toISOString();
           saveGroupCache(sheet.id, {
             title: cleanName,
             spreadsheetId: sheet.id,
@@ -3526,16 +3766,25 @@ export default function App() {
             isPublicReadOnly: perms.isPublicAnyone,
             snapshot: mergedWithAccess,
             syncedSnapshot: mergedWithAccess,
-            updatedAt: new Date().toISOString(),
+            updatedAt: nowIso,
+            lastSyncedAt: nowIso,
             pendingSync: false,
           });
+          if (!mergedWithAccess.groupAccess?.deleted && mergedWithAccess.groupAccess?.status !== 'DELETED') {
+            void publishSharedGroupToStore({
+              groupId: sheet.id,
+              title: cleanName,
+              snapshot: mergedWithAccess,
+            });
+          }
 
           enterGroupWorkspace(
             mergedWithAccess,
             defaultSheetUrl,
             perms.isPublicAnyone,
             nextJoined,
-            mergedBlocked
+            mergedBlocked,
+            nowIso
           );
           return;
         }
@@ -3551,10 +3800,19 @@ export default function App() {
           saveOwnedGroupsCache(cleanedOwned);
           setExistingGroups(cleanedOwned);
           if (activeWorkspaceKeyRef.current === workspaceKey) {
+            const fallback = getFallbackStageForAuthState();
+            const deletedMsg =
+              'Este grupo ya no existe o fue enviado a la papelera de Google Drive.';
             activeWorkspaceKeyRef.current = '';
             setSession(null);
-            setStage('hub');
-            setHubError('Este grupo ya no existe o fue enviado a la papelera de Google Drive.');
+            setStage(fallback);
+            if (fallback === 'hub') {
+              setHubError(deletedMsg);
+            } else if (fallback === 'activation') {
+              setActivationNotice(deletedMsg);
+            } else {
+              setAuthError(deletedMsg);
+            }
           }
         }
       }
@@ -3565,7 +3823,10 @@ export default function App() {
       enterGroupWorkspace(
         cached.snapshot,
         isPendingDrive ? null : cached.spreadsheetUrl ?? defaultSheetUrl,
-        Boolean(cached.isPublicReadOnly)
+        Boolean(cached.isPublicReadOnly),
+        cached.snapshot.groupAccess?.joinedDevices || [],
+        cached.snapshot.groupAccess?.blockedDevices || [],
+        getCacheLastSyncedAt(cached)
       );
       if (!isOffline) {
         void refreshGroupInBackground();
@@ -3588,6 +3849,7 @@ export default function App() {
       if (!isPendingDrive) {
         try {
           const loaded = await loadPublicGroupSpreadsheet(sheet.id, null);
+          const nowIso = new Date().toISOString();
           saveGroupCache(sheet.id, {
             title: cleanName,
             spreadsheetId: sheet.id,
@@ -3595,10 +3857,18 @@ export default function App() {
             isPublicReadOnly: true,
             snapshot: loaded.snapshot,
             syncedSnapshot: loaded.snapshot,
-            updatedAt: new Date().toISOString(),
+            updatedAt: nowIso,
+            lastSyncedAt: nowIso,
             pendingSync: false,
           });
-          enterGroupWorkspace(loaded.snapshot, defaultSheetUrl, true);
+          enterGroupWorkspace(
+            loaded.snapshot,
+            defaultSheetUrl,
+            true,
+            loaded.snapshot.groupAccess?.joinedDevices || [],
+            loaded.snapshot.groupAccess?.blockedDevices || [],
+            nowIso
+          );
           return;
         } catch {
           // Group is private in Drive and needs Sync once to fetch without local cache
@@ -3781,6 +4051,7 @@ export default function App() {
           promotedGroupIdMapRef.current
         )
       );
+      const nowOwnedIso = new Date().toISOString();
       saveGroupCache(sheetId, {
         title: cleanOwnedName,
         spreadsheetId: sheetId,
@@ -3788,7 +4059,8 @@ export default function App() {
         isPublicReadOnly: true,
         snapshot: snap,
         syncedSnapshot: snap,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowOwnedIso,
+        lastSyncedAt: nowOwnedIso,
         pendingSync: false,
       });
       if (
@@ -3861,20 +4133,28 @@ export default function App() {
               saveGroupCache(sheetId, { ...latestCached, lastAccessBlocked: true });
             }
             setJoinedGroups(removeJoinedGroup(sheetId));
-            setHubError(
+            const blockedMsg =
               serverJoin.reason ??
-                accessCheck.reason ??
-                'No tienes acceso a este grupo porque este dispositivo o cuenta fue bloqueado por el administrador.'
-            );
+              accessCheck.reason ??
+              'No tienes acceso a este grupo porque este dispositivo o cuenta fue bloqueado por el administrador.';
+            const fallback = getFallbackStageForAuthState();
             if (
               activeWorkspaceKeyRef.current === workspaceKey ||
               activeWorkspaceKeyRef.current === `join-group:${sheetId}`
             ) {
               activeWorkspaceKeyRef.current = '';
               setShareModalOpen(false);
+              setTrashSummaryModalOpen(false);
               setSession(null);
               setWorkspaceSyncNotice(null);
-              setStage('hub');
+              setStage(fallback);
+            }
+            if (fallback === 'hub') {
+              setHubError(blockedMsg);
+            } else if (fallback === 'activation') {
+              setActivationNotice(blockedMsg);
+            } else {
+              setAuthError(blockedMsg);
             }
             return;
           }
@@ -3892,24 +4172,26 @@ export default function App() {
                 ),
               }
             : loaded.snapshot;
+          const joinSyncIso = new Date().toISOString();
           saveGroupCache(sheetId, {
             title: cleanTitle,
             spreadsheetId: sheetId,
             spreadsheetUrl: buildDriveFileViewUrl(sheetId),
             isPublicReadOnly: true,
             snapshot: snapshotWithJoin,
-            updatedAt: new Date().toISOString(),
+            updatedAt: joinSyncIso,
+            lastSyncedAt: joinSyncIso,
             lastAccessBlocked: false,
           });
           const updatedJoined = saveJoinedGroup({
             spreadsheetId: sheetId,
             name: cleanTitle,
             inviteLink: cleanInviteUrl,
-            lastOpenedAt: new Date().toISOString(),
+            lastOpenedAt: joinSyncIso,
           });
           setJoinedGroups(updatedJoined);
           if (activeWorkspaceKeyRef.current === workspaceKey) {
-            applySnapshot(snapshotWithJoin);
+            applySnapshot(snapshotWithJoin, { lastSyncedAt: joinSyncIso });
             setJoinedDevices(snapshotWithJoin.groupAccess?.joinedDevices || []);
             setBlockedDevices(snapshotWithJoin.groupAccess?.blockedDevices || []);
             setSession({
@@ -3990,7 +4272,7 @@ export default function App() {
             groupAccess: upsertJoinedDeviceEntry(cached.snapshot.groupAccess, localJoin.entry),
           }
         : cached.snapshot;
-      applySnapshot(cachedWithJoin);
+      applySnapshot(cachedWithJoin, { lastSyncedAt: getCacheLastSyncedAt(cached) });
       setJoinedDevices(cachedWithJoin.groupAccess?.joinedDevices || []);
       setBlockedDevices(cachedWithJoin.groupAccess?.blockedDevices || []);
       setSession({
@@ -4019,7 +4301,8 @@ export default function App() {
         repertorios: {},
         ritmosOrder: [...DEFAULT_RITMOS_ORDER],
         groupAccess: DEFAULT_GROUP_ACCESS,
-      }
+      },
+      { lastSyncedAt: getCacheLastSyncedAt(cached) }
     );
     setJoinedDevices([]);
     setBlockedDevices([]);
@@ -4108,8 +4391,15 @@ export default function App() {
           }
         }
 
+        const syncedNow = new Date().toISOString();
         await saveSpreadsheetSnapshot(tok, sheetId, snapshotToSave, deletedSongBackup);
-        persistSnapshotToCache(resolvedSession, snapshotToSave, false, snapshotToSave);
+        persistSnapshotToCache(
+          resolvedSession,
+          snapshotToSave,
+          false,
+          snapshotToSave,
+          syncedNow
+        );
       } else if (targetSession.mode === 'create-group') {
         const rawId = targetSession.spreadsheetId;
         const mappedId = rawId ? promotedGroupIdMapRef.current[rawId] : undefined;
@@ -4139,7 +4429,21 @@ export default function App() {
             shareInviteUrl: buildGroupInviteUrl(sheet.id, targetSession.workspaceName),
             isPublicReadOnly,
           };
-          persistSnapshotToCache(resolvedSession, resolvedSnapshot, false, resolvedSnapshot);
+          const syncedNow = new Date().toISOString();
+          persistSnapshotToCache(
+            resolvedSession,
+            resolvedSnapshot,
+            false,
+            resolvedSnapshot,
+            syncedNow
+          );
+          if (!resolvedSnapshot.groupAccess?.deleted && resolvedSnapshot.groupAccess?.status !== 'DELETED') {
+            void publishSharedGroupToStore({
+              groupId: sheet.id,
+              title: targetSession.workspaceName,
+              snapshot: resolvedSnapshot,
+            });
+          }
         } else {
           await saveSpreadsheetSnapshot(tok, effectiveId, nextSnapshot, deletedSongBackup);
           let isPublicReadOnly = Boolean(targetSession.isPublicReadOnly);
@@ -4169,7 +4473,21 @@ export default function App() {
               buildGroupInviteUrl(effectiveId, targetSession.workspaceName),
             isPublicReadOnly,
           };
-          persistSnapshotToCache(resolvedSession, nextSnapshot, false, nextSnapshot);
+          const syncedNow = new Date().toISOString();
+          persistSnapshotToCache(
+            resolvedSession,
+            nextSnapshot,
+            false,
+            nextSnapshot,
+            syncedNow
+          );
+          if (!nextSnapshot.groupAccess?.deleted && nextSnapshot.groupAccess?.status !== 'DELETED') {
+            void publishSharedGroupToStore({
+              groupId: effectiveId,
+              title: targetSession.workspaceName,
+              snapshot: nextSnapshot,
+            });
+          }
         }
       }
     };
@@ -4348,7 +4666,9 @@ export default function App() {
           if (currentSess.mode === 'personal') {
             const personalCached = loadPersonalCache();
             if (personalCached && activeWorkspaceKeyRef.current === 'personal:main') {
-              applySnapshot(personalCached.snapshot);
+              applySnapshot(personalCached.snapshot, {
+                lastSyncedAt: getCacheLastSyncedAt(personalCached),
+              });
               setSession((prev) =>
                 prev && prev.mode === 'personal'
                   ? {
@@ -4370,7 +4690,9 @@ export default function App() {
               if (promotedSheet || resolvedId !== currentSess.spreadsheetId) {
                 activeWorkspaceKeyRef.current = `create-group:${resolvedId}`;
               }
-              applySnapshot(refreshedGroup.snapshot);
+              applySnapshot(refreshedGroup.snapshot, {
+                lastSyncedAt: getCacheLastSyncedAt(refreshedGroup),
+              });
               setJoinedDevices(refreshedGroup.snapshot.groupAccess?.joinedDevices || []);
               setBlockedDevices(refreshedGroup.snapshot.groupAccess?.blockedDevices || []);
               setSession((prev) =>
@@ -4562,16 +4884,27 @@ export default function App() {
             saveGroupCache(sheetId, { ...existingCache, lastAccessBlocked: true });
           }
           setJoinedGroups(removeJoinedGroup(sheetId));
-          setHubError(
+          const blockedMsg =
             accessCheck.reason ??
-              'El administrador retiró la autorización de este dispositivo.'
-          );
+            'El administrador retiró la autorización de este dispositivo.';
+          const fallback = getFallbackStageForAuthState();
           activeWorkspaceKeyRef.current = '';
+          setShareModalOpen(false);
+          setTrashSummaryModalOpen(false);
           setSession(null);
-          setStage('hub');
+          setStage(fallback);
+          if (fallback === 'hub') {
+            setHubError(blockedMsg);
+          } else if (fallback === 'activation') {
+            setActivationNotice(blockedMsg);
+          } else {
+            setAuthError(blockedMsg);
+          }
           return;
         }
 
+        const syncedIso = new Date().toISOString();
+        setLastDriveSyncAt(syncedIso);
         if (!areSnapshotsEqual(currentSnapshotRef.current, loaded.snapshot)) {
           const existingCache = loadGroupCache(sheetId);
           const resolvedTitle =
@@ -4587,7 +4920,8 @@ export default function App() {
               buildDriveFileViewUrl(sheetId),
             isPublicReadOnly: true,
             snapshot: loaded.snapshot,
-            updatedAt: new Date().toISOString(),
+            updatedAt: syncedIso,
+            lastSyncedAt: syncedIso,
             lastAccessBlocked: false,
           });
           setJoinedGroups(
@@ -4595,10 +4929,10 @@ export default function App() {
               spreadsheetId: sheetId,
               name: resolvedTitle,
               inviteLink: cleanInviteUrl,
-              lastOpenedAt: new Date().toISOString(),
+              lastOpenedAt: syncedIso,
             })
           );
-          applySnapshot(loaded.snapshot);
+          applySnapshot(loaded.snapshot, { lastSyncedAt: syncedIso });
           setJoinedDevices(loaded.snapshot.groupAccess?.joinedDevices || []);
           setBlockedDevices(loaded.snapshot.groupAccess?.blockedDevices || []);
           if (resolvedTitle && resolvedTitle !== activeAfterFetch.workspaceName) {
@@ -4751,12 +5085,22 @@ export default function App() {
           if (cached) {
             saveGroupCache(session.spreadsheetId, { ...cached, lastAccessBlocked: true });
           }
-          setHubError(
+          const blockedMsg =
             serverJoin.reason ??
-              accessCheck.reason ??
-              'El administrador retiró la autorización de este dispositivo.'
-          );
-          setStage('hub');
+            accessCheck.reason ??
+            'El administrador retiró la autorización de este dispositivo.';
+          const fallback = getFallbackStageForAuthState();
+          setShareModalOpen(false);
+          setTrashSummaryModalOpen(false);
+          setSession(null);
+          setStage(fallback);
+          if (fallback === 'hub') {
+            setHubError(blockedMsg);
+          } else if (fallback === 'activation') {
+            setActivationNotice(blockedMsg);
+          } else {
+            setAuthError(blockedMsg);
+          }
           return;
         }
         const resolvedTitle =
@@ -4769,7 +5113,8 @@ export default function App() {
               groupAccess: upsertJoinedDeviceEntry(loaded.snapshot.groupAccess, serverJoin.entry),
             }
           : loaded.snapshot;
-        applySnapshot(snapshotWithJoin);
+        const joinSyncIso = new Date().toISOString();
+        applySnapshot(snapshotWithJoin, { lastSyncedAt: joinSyncIso });
         setJoinedDevices(snapshotWithJoin.groupAccess?.joinedDevices || []);
         setBlockedDevices(snapshotWithJoin.groupAccess?.blockedDevices || []);
         const nextMemberSession: WorkspaceSession = {
@@ -4779,7 +5124,13 @@ export default function App() {
         if (resolvedTitle !== session.workspaceName) {
           setSession(nextMemberSession);
         }
-        persistSnapshotToCache(nextMemberSession, snapshotWithJoin, false, loaded.snapshot);
+        persistSnapshotToCache(
+          nextMemberSession,
+          snapshotWithJoin,
+          false,
+          loaded.snapshot,
+          joinSyncIso
+        );
         return;
       }
 
@@ -4809,8 +5160,9 @@ export default function App() {
             forceRefresh: true,
             preferPublicFirst: true,
           });
-          applySnapshot(loaded.snapshot);
-          persistSnapshotToCache(session, loaded.snapshot, false, loaded.snapshot);
+          const publicSyncIso = new Date().toISOString();
+          applySnapshot(loaded.snapshot, { lastSyncedAt: publicSyncIso });
+          persistSnapshotToCache(session, loaded.snapshot, false, loaded.snapshot, publicSyncIso);
           return;
         }
 
@@ -4837,7 +5189,9 @@ export default function App() {
         if (session.mode === 'personal') {
           const refreshedCache = loadPersonalCache();
           if (refreshedCache) {
-            applySnapshot(refreshedCache.snapshot);
+            applySnapshot(refreshedCache.snapshot, {
+              lastSyncedAt: getCacheLastSyncedAt(refreshedCache),
+            });
             setSession((prev) =>
               prev
                 ? {
@@ -4877,8 +5231,10 @@ export default function App() {
                 // ignore if permissions unchanged
               }
             }
+            const groupSyncIso = new Date().toISOString();
+            const groupTitle = latestGroupCache?.title || session.workspaceName;
             saveGroupCache(activeId, {
-              title: latestGroupCache?.title || session.workspaceName,
+              title: groupTitle,
               spreadsheetId: activeId,
               spreadsheetUrl:
                 latestGroupCache?.spreadsheetUrl ??
@@ -4886,13 +5242,23 @@ export default function App() {
               isPublicReadOnly: isPublic,
               snapshot: merged,
               syncedSnapshot: merged,
-              updatedAt: new Date().toISOString(),
+              updatedAt: groupSyncIso,
+              lastSyncedAt: groupSyncIso,
               pendingSync: false,
             });
+            if (!merged.groupAccess?.deleted && merged.groupAccess?.status !== 'DELETED') {
+              void publishSharedGroupToStore({
+                groupId: activeId,
+                title: groupTitle,
+                snapshot: merged,
+              });
+            }
           }
           const refreshedGroupCache = loadGroupCache(activeId);
           if (refreshedGroupCache) {
-            applySnapshot(refreshedGroupCache.snapshot);
+            applySnapshot(refreshedGroupCache.snapshot, {
+              lastSyncedAt: getCacheLastSyncedAt(refreshedGroupCache),
+            });
             setSession((prev) =>
               prev
                 ? {
@@ -5063,6 +5429,7 @@ export default function App() {
       repertorios,
       ritmosOrder,
       groupAccess,
+      trash,
     });
 
     return songObj;
@@ -5076,21 +5443,90 @@ export default function App() {
       title: `Eliminar "${song.titulo}"`,
       message:
         accessToken && session.spreadsheetId && !session.isDemo
-          ? `Se moverá "${song.titulo}" al respaldo de eliminadas y se actualizará tu archivo en Google Drive.`
-          : `¿Estás seguro que deseas eliminar "${song.titulo}"?`,
+          ? `Se moverá "${song.titulo}" a Papelera y se actualizará tu archivo en Google Drive.`
+          : `¿Estás seguro que deseas mover "${song.titulo}" a Papelera?`,
       confirmLabel: 'Sí, Eliminar',
       tone: 'danger',
       onConfirm: () => {
+        const deletedEntry: AtrilDeletedSongBackup = {
+          ...song,
+          deletedAt: new Date().toISOString(),
+        };
+        const nextTrash = [deletedEntry, ...trash];
         setSongs(nextSongs);
+        setTrash(nextTrash);
         const nextSnap: AtrilRepertoireSnapshot = {
           songs: nextSongs,
           repertorios,
           ritmosOrder,
           groupAccess,
+          trash: nextTrash,
         };
-        queueBackgroundSync(nextSnap, song);
+        queueBackgroundSync(nextSnap);
         setConfirmDialog((d) => ({ ...d, isOpen: false }));
       },
+    });
+  };
+
+  const handleRestoreTrashSong = (item: AtrilDeletedSongBackup) => {
+    if (!session?.isAdmin) return;
+    const { deletedAt: _deletedAt, ...songFields } = item;
+    const { nextId, nextOrden } = getNextSongCorrelativeMeta(songs);
+    const idExists = songs.some((s) => String(s.id) === String(songFields.id));
+    const ordenExists = songs.some((s) => Number(s.orden) === Number(songFields.orden));
+    const restoredSong: Song = {
+      ...songFields,
+      id: idExists ? nextId : songFields.id,
+      orden: idExists || ordenExists ? nextOrden : songFields.orden,
+      tonosCantantes: { ...(songFields.tonosCantantes || {}) },
+    };
+    const nextSongs = sortSongsCorrelative([...songs, restoredSong]);
+    let removedOnce = false;
+    const nextTrash = trash.filter((t) => {
+      if (
+        !removedOnce &&
+        String(t.id) === String(item.id) &&
+        (t.deletedAt || '') === (item.deletedAt || '') &&
+        t.titulo === item.titulo
+      ) {
+        removedOnce = true;
+        return false;
+      }
+      return true;
+    });
+    setSongs(nextSongs);
+    setTrash(nextTrash);
+    queueBackgroundSync({
+      songs: nextSongs,
+      repertorios,
+      ritmosOrder,
+      groupAccess,
+      trash: nextTrash,
+    });
+  };
+
+  const handlePermanentDeleteTrashSong = (item: AtrilDeletedSongBackup) => {
+    if (!session?.isAdmin) return;
+    let removedOnce = false;
+    const nextTrash = trash.filter((t) => {
+      if (
+        !removedOnce &&
+        String(t.id) === String(item.id) &&
+        (t.deletedAt || '') === (item.deletedAt || '') &&
+        t.titulo === item.titulo
+      ) {
+        removedOnce = true;
+        return false;
+      }
+      return true;
+    });
+    setTrash(nextTrash);
+    queueBackgroundSync({
+      songs,
+      repertorios,
+      ritmosOrder,
+      groupAccess,
+      trash: nextTrash,
     });
   };
 
@@ -5113,6 +5549,7 @@ export default function App() {
       repertorios,
       ritmosOrder,
       groupAccess,
+      trash,
     });
   };
 
@@ -5124,6 +5561,7 @@ export default function App() {
       repertorios: nextReps,
       ritmosOrder,
       groupAccess,
+      trash,
     });
   };
 
@@ -5149,6 +5587,7 @@ export default function App() {
           repertorios: nextReps,
           ritmosOrder,
           groupAccess,
+          trash,
         });
         setConfirmDialog((d) => ({ ...d, isOpen: false }));
         onDeleted?.();
@@ -5164,6 +5603,7 @@ export default function App() {
       repertorios,
       ritmosOrder,
       groupAccess,
+      trash,
     });
   };
 
@@ -5175,6 +5615,7 @@ export default function App() {
       repertorios,
       ritmosOrder: nextOrder,
       groupAccess,
+      trash,
     });
   };
 
@@ -5210,6 +5651,7 @@ export default function App() {
           repertorios: updatedReps,
           ritmosOrder,
           groupAccess,
+          trash,
         };
         persistSnapshotToCache(
           targetSession,
@@ -5277,6 +5719,7 @@ export default function App() {
       repertorios,
       ritmosOrder,
       groupAccess,
+      trash,
     });
   };
 
@@ -5534,11 +5977,18 @@ export default function App() {
       });
       if (tok && !session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
         await enableGroupLinkSharing(tok, session.spreadsheetId);
-        await syncSnapshotToDrive({
+        const nextSnap: AtrilRepertoireSnapshot = {
           songs,
           repertorios,
           ritmosOrder,
           groupAccess: nextAccess,
+          trash,
+        };
+        await syncSnapshotToDrive(nextSnap);
+        void publishSharedGroupToStore({
+          groupId: session.spreadsheetId,
+          title: session.workspaceName,
+          snapshot: nextSnap,
         });
         setSession((prev) => (prev ? { ...prev, isPublicReadOnly: true } : prev));
       }
@@ -5588,17 +6038,25 @@ export default function App() {
             repertorios,
             ritmosOrder,
             groupAccess: nextAccess,
+            trash,
           };
           const sharedStatusPromise =
             !session.isDemo &&
             session.spreadsheetId &&
             !isLocalPendingGroupId(session.spreadsheetId)
-              ? syncGroupDeviceStatusInSharedStore({
-                  spreadsheetId: session.spreadsheetId,
-                  deviceId: device.deviceId,
-                  name: device.name,
-                  status: 'BLOCKED',
-                })
+              ? Promise.allSettled([
+                  syncGroupDeviceStatusInSharedStore({
+                    spreadsheetId: session.spreadsheetId,
+                    deviceId: device.deviceId,
+                    name: device.name,
+                    status: 'BLOCKED',
+                  }),
+                  publishSharedGroupToStore({
+                    groupId: session.spreadsheetId,
+                    title: session.workspaceName,
+                    snapshot: nextSnap,
+                  }),
+                ])
               : Promise.resolve();
           await Promise.allSettled([
             syncSnapshotToCloud(session, nextSnap),
@@ -5643,6 +6101,13 @@ export default function App() {
       blockedEmails: nextBlockedEmails,
     };
     setGroupAccess(nextAccess);
+    const nextSnap: AtrilRepertoireSnapshot = {
+      songs,
+      repertorios,
+      ritmosOrder,
+      groupAccess: nextAccess,
+      trash,
+    };
     if (!session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
       await syncGroupDeviceStatusInSharedStore({
         spreadsheetId: session.spreadsheetId,
@@ -5650,13 +6115,13 @@ export default function App() {
         name: device.name,
         status: 'ACTIVE',
       }).catch(() => false);
+      void publishSharedGroupToStore({
+        groupId: session.spreadsheetId,
+        title: session.workspaceName,
+        snapshot: nextSnap,
+      });
     }
-    queueBackgroundSync({
-      songs,
-      repertorios,
-      ritmosOrder,
-      groupAccess: nextAccess,
-    });
+    queueBackgroundSync(nextSnap);
   };
 
   const handleDeleteCurrentGroup = () => {
@@ -5741,12 +6206,14 @@ export default function App() {
 
         activeWorkspaceKeyRef.current = '';
         setShareModalOpen(false);
+        setTrashSummaryModalOpen(false);
         setSession(null);
         setStage('hub');
         setConfirmDialog((d) => ({ ...d, isOpen: false }));
 
-        // Background Drive trash strictly without popups / COOP calls
+        // Background Drive trash + shared mirror tombstoning strictly without popups / COOP calls
         if (isDriveGroup) {
+          void markSharedGroupDeletedInStore(targetId);
           void (async () => {
             const isOfflineNow =
               typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -5815,7 +6282,9 @@ export default function App() {
       if (activeSess.mode === 'personal') {
         const personalCached = loadPersonalCache();
         if (personalCached) {
-          applySnapshot(personalCached.snapshot);
+          applySnapshot(personalCached.snapshot, {
+            lastSyncedAt: getCacheLastSyncedAt(personalCached),
+          });
         }
       } else if (activeSess.spreadsheetId) {
         const gid = promotedGroupIdMapRef.current[activeSess.spreadsheetId] || activeSess.spreadsheetId;
@@ -5826,7 +6295,9 @@ export default function App() {
             setSession(null);
             setStage('hub');
           } else if (groupCached) {
-            applySnapshot(groupCached.snapshot);
+            applySnapshot(groupCached.snapshot, {
+              lastSyncedAt: getCacheLastSyncedAt(groupCached),
+            });
             setJoinedDevices(groupCached.snapshot.groupAccess?.joinedDevices || []);
             setBlockedDevices(groupCached.snapshot.groupAccess?.blockedDevices || []);
           }
@@ -5834,7 +6305,9 @@ export default function App() {
           if (trashSet.has(gid) || groupCached?.lastAccessBlocked) {
             evictDeletedGroupForMember(gid);
           } else if (groupCached) {
-            applySnapshot(groupCached.snapshot);
+            applySnapshot(groupCached.snapshot, {
+              lastSyncedAt: getCacheLastSyncedAt(groupCached),
+            });
             setJoinedDevices(groupCached.snapshot.groupAccess?.joinedDevices || []);
             setBlockedDevices(groupCached.snapshot.groupAccess?.blockedDevices || []);
           }
@@ -5908,25 +6381,72 @@ export default function App() {
     fallbackClose();
   }, []);
 
+  // Keep PrivacyPolicyModal closeable via browser/mobile Back even on google-connect / activation stages
+  useEffect(() => {
+    if (typeof window === 'undefined' || !privacyModalOpen) return;
+    if (stage !== 'google-connect' && stage !== 'activation') return;
+
+    let poppedByBack = false;
+    try {
+      const current = window.history.state as { __atrilPrivacyModal?: boolean } | null;
+      if (!current?.__atrilPrivacyModal) {
+        window.history.pushState({ __atrilPrivacyModal: true }, '', window.location.href);
+      }
+    } catch {
+      // ignore history API restriction
+    }
+
+    const onPop = () => {
+      poppedByBack = true;
+      setPrivacyModalOpen(false);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      if (!poppedByBack) {
+        try {
+          const current = window.history.state as { __atrilPrivacyModal?: boolean } | null;
+          if (current?.__atrilPrivacyModal) {
+            window.history.back();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [privacyModalOpen, stage]);
+
+  // Refresh joined/blocked member counts when opening Papelera y Resumen for a created group
+  useEffect(() => {
+    if (!trashSummaryModalOpen || !isOnline) return;
+    if (session?.mode === 'create-group' && session.isAdmin) {
+      void handleRefreshAccessLists(false);
+    }
+  }, [trashSummaryModalOpen, isOnline, session?.mode, session?.isAdmin, handleRefreshAccessLists]);
+
   // Synchronize internal navigation + modals with browser History API (Mobile Back support)
   useEffect(() => {
     if (typeof window === 'undefined' || isTabSuperseded) return;
     if (stage !== 'hub' && stage !== 'workspace') return;
     if (isApplyingPopstateRef.current) return;
 
-    const topModal: AtrilModalName = shareModalOpen
-      ? 'share'
-      : importPersonalModalOpen
-        ? 'import'
-        : licenseModalOpen
-          ? 'license'
-          : stage === 'hub' && hubModal === 'create'
-            ? 'create-group'
-            : stage === 'hub' && hubModal === 'join'
-              ? 'join-group'
-              : stage === 'workspace' && workspaceNavState.modal !== 'none'
-                ? workspaceNavState.modal
-                : 'none';
+    const topModal: AtrilModalName = privacyModalOpen
+      ? 'privacy'
+      : trashSummaryModalOpen
+        ? 'trash-summary'
+        : shareModalOpen
+          ? 'share'
+          : importPersonalModalOpen
+            ? 'import'
+            : licenseModalOpen
+              ? 'license'
+              : stage === 'hub' && hubModal === 'create'
+                ? 'create-group'
+                : stage === 'hub' && hubModal === 'join'
+                  ? 'join-group'
+                  : stage === 'workspace' && workspaceNavState.modal !== 'none'
+                    ? workspaceNavState.modal
+                    : 'none';
 
     const wsKey =
       stage === 'workspace' && session
@@ -6041,6 +6561,8 @@ export default function App() {
     shareModalOpen,
     importPersonalModalOpen,
     licenseModalOpen,
+    privacyModalOpen,
+    trashSummaryModalOpen,
     isTabSuperseded,
   ]);
 
@@ -6151,6 +6673,7 @@ export default function App() {
           onSignIn={() => {
             void handleGoogleSignIn({ allowRedirect: true });
           }}
+          onOpenPrivacy={() => setPrivacyModalOpen(true)}
         />
       )}
 
@@ -6207,6 +6730,7 @@ export default function App() {
             setHubError(null);
             setAuthError(null);
           }}
+          onOpenPrivacy={() => setPrivacyModalOpen(true)}
         />
       )}
 
@@ -6227,6 +6751,7 @@ export default function App() {
           onToggleTheme={() => setIsDark((d) => !d)}
           isFullscreen={isFullscreen}
           onToggleFullscreen={handleToggleFullscreen}
+          trashCount={trash.length}
           initialNavigation={initialWorkspaceNav}
           externalNavCommand={externalWorkspaceNavCommand}
           onNavigationChange={handleWorkspaceNavigationChange}
@@ -6234,17 +6759,25 @@ export default function App() {
           onReloadFromCloud={() => {
             void handleReloadFromCloud();
           }}
+          onOpenTrashSummary={
+            session.isAdmin ? () => setTrashSummaryModalOpen(true) : undefined
+          }
           onBackToHub={() => {
             if (debounceTimerRef.current) {
               clearTimeout(debounceTimerRef.current);
               debounceTimerRef.current = null;
               flushCoalescedCloudSync();
             }
+            const fallback = getFallbackStageForAuthState();
             activeWorkspaceKeyRef.current = '';
             setWorkspaceSyncNotice(null);
+            setTrashSummaryModalOpen(false);
             cleanSharedGroupUrlInSameTab();
             resetWorkspaceNavState();
-            setStage('hub');
+            if (fallback !== 'hub') {
+              setSession(null);
+            }
+            setStage(fallback);
           }}
           onOpenShareModal={() => setShareModalOpen(true)}
           onDeleteGroup={
@@ -6323,6 +6856,31 @@ export default function App() {
         activationCode={generatedCode}
         supportPhone={supportPhone}
         onClose={() => closeModalViaHistory(() => setLicenseModalOpen(false))}
+      />
+
+      <TrashAndSummaryModal
+        isOpen={trashSummaryModalOpen && !isTabSuperseded && Boolean(session?.isAdmin)}
+        workspaceName={session?.workspaceName || 'Mi Repertorio'}
+        isGroup={session?.mode === 'create-group'}
+        isSyncing={isSyncing}
+        isOnline={isOnline}
+        lastSyncedAt={lastDriveSyncAt}
+        songs={songs}
+        repertorios={repertorios}
+        trash={trash}
+        joinedCount={joinedDevices.length}
+        blockedCount={blockedDevices.length}
+        onRestoreSong={handleRestoreTrashSong}
+        onPermanentDeleteSong={handlePermanentDeleteTrashSong}
+        onSyncNow={() => {
+          void handleReloadFromCloud();
+        }}
+        onClose={() => setTrashSummaryModalOpen(false)}
+      />
+
+      <PrivacyPolicyModal
+        isOpen={privacyModalOpen && !isTabSuperseded}
+        onClose={() => setPrivacyModalOpen(false)}
       />
 
       <ConfirmActionDialog

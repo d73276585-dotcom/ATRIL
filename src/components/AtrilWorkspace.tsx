@@ -70,6 +70,8 @@ interface AtrilWorkspaceProps {
   onBackToHub: () => void;
   onOpenShareModal: () => void;
   onDeleteGroup?: () => void;
+  trashCount?: number;
+  onOpenTrashSummary?: () => void;
   onOpenImportModal?: () => void;
   importButtonLabel?: string;
   onSaveSong: (draft: {
@@ -112,6 +114,8 @@ export function AtrilWorkspace({
   onBackToHub,
   onOpenShareModal,
   onDeleteGroup,
+  trashCount = 0,
+  onOpenTrashSummary,
   onOpenImportModal,
   importButtonLabel,
   onSaveSong,
@@ -785,6 +789,8 @@ export function AtrilWorkspace({
             onDeleteGroup={
               session.mode === 'create-group' && isAdminActive ? onDeleteGroup : undefined
             }
+            trashCount={trashCount}
+            onOpenTrashSummary={onOpenTrashSummary}
             onResetNavigation={() => {
               setSearchTerm('');
               setCurrentView('generos');

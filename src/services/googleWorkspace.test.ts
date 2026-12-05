@@ -871,3 +871,196 @@ test('createRepertoireSpreadsheet builds valid JSON file for personal use withou
     invalidateSpreadsheetCache();
   }
 });
+
+test('findOrCreateGroupSpreadsheet ensures anyone/reader permission on pre-existing groups and saveSpreadsheetSnapshot clears empty trash', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ method: string; url: string; body?: string }> = [];
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    requests.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
+
+    if (url.includes('drive/v3/files?q=') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          files: [
+            {
+              id: 'drv-existing-202',
+              name: 'Grupo: ORQUESTA REAL.json',
+              webViewLink: 'https://drive.google.com/file/d/drv-existing-202/view',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/permissions') && method === 'GET') {
+      return new Response(JSON.stringify({ permissions: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/permissions') && method === 'POST') {
+      return new Response(JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'reader' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('uploadType=media') && method === 'PATCH') {
+      return new Response(JSON.stringify({ id: 'drv-existing-202' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res = await findOrCreateGroupSpreadsheet('tok-admin', 'ORQUESTA REAL');
+    assert.equal(res.createdNew, false);
+    assert.equal(res.sheet.id, 'drv-existing-202');
+    assert.equal(
+      requests.some((r) => r.method === 'POST' && r.url.includes('/drv-existing-202/permissions')),
+      true
+    );
+
+    // First save with one item in trash, then save with explicit empty trash: []
+    await saveSpreadsheetSnapshot('tok-admin', 'drv-existing-202', {
+      songs: [],
+      repertorios: {},
+      ritmosOrder: ['CUMBIA'],
+      trash: [
+        {
+          id: '50',
+          orden: 1,
+          titulo: 'BORRADA TEMPORAL',
+          tonoOriginal: 'C',
+          modalidad: 'MAYOR',
+          genero: 'CUMBIA',
+          ritmo: 'CUMBIA',
+          letraConAcordes: '[C]Test',
+          tonosCantantes: {},
+          deletedAt: '2026-12-05T10:00:00Z',
+        },
+      ],
+    });
+    await saveSpreadsheetSnapshot('tok-admin', 'drv-existing-202', {
+      songs: [],
+      repertorios: {},
+      ritmosOrder: ['CUMBIA'],
+      trash: [],
+    });
+
+    const patches = requests.filter((r) => r.method === 'PATCH');
+    assert.equal(patches.length, 2);
+    const firstPayload = JSON.parse(patches[0].body || '{}');
+    const secondPayload = JSON.parse(patches[1].body || '{}');
+    assert.equal(firstPayload.deletedSongsBackup.length, 1);
+    assert.equal(secondPayload.deletedSongsBackup, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
+test('loadPublicGroupSpreadsheet falls back to Zero-PII Firestore mirror when Drive public API returns 403/404 and throws GroupDeletedError when mirror says DELETED', async () => {
+  const originalFetch = globalThis.fetch;
+  const mirrorGroupId = '1MirrorTestGroupId2026AbCdEfGhIjKl';
+  const deletedMirrorId = '1DeletedMirrorId2026AbCdEfGhIjKl';
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+
+    if (url.includes('googleapis.com/drive/v3')) {
+      return new Response('Forbidden', { status: 403 });
+    }
+
+    if (url.includes(`/shared_groups/${mirrorGroupId}/meta/main`)) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            groupId: { stringValue: mirrorGroupId },
+            title: { stringValue: 'Grupo: Banda Mirror.json' },
+            status: { stringValue: 'ACTIVE' },
+            restrictedToMembers: { booleanValue: false },
+            ritmosOrder: { arrayValue: { values: [{ stringValue: 'CUMBIA' }] } },
+            songIds: { arrayValue: { values: [{ stringValue: '1' }] } },
+            repertoireIds: { arrayValue: {} },
+            blockedDeviceIds: { arrayValue: {} },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes(`/shared_groups/${mirrorGroupId}:runQuery`)) {
+      return new Response(
+        JSON.stringify([
+          {
+            document: {
+              fields: {
+                groupId: { stringValue: mirrorGroupId },
+                id: { stringValue: '1' },
+                orden: { integerValue: '1' },
+                titulo: { stringValue: 'TEMA DESDE ESPEJO' },
+                tonoOriginal: { stringValue: 'D' },
+                modalidad: { stringValue: 'MAYOR' },
+                genero: { stringValue: 'CUMBIA' },
+                ritmo: { stringValue: 'CUMBIA' },
+                letraConAcordes: { stringValue: '[D]Vivo' },
+                tonosCantantes: { mapValue: { fields: {} } },
+              },
+            },
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes(`/shared_groups/${deletedMirrorId}/meta/main`)) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            groupId: { stringValue: deletedMirrorId },
+            title: { stringValue: 'Grupo Eliminado' },
+            status: { stringValue: 'DELETED' },
+            restrictedToMembers: { booleanValue: false },
+            ritmosOrder: { arrayValue: {} },
+            songIds: { arrayValue: {} },
+            repertoireIds: { arrayValue: {} },
+            blockedDeviceIds: { arrayValue: {} },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res = await loadPublicGroupSpreadsheet(mirrorGroupId, null, {
+      forceRefresh: true,
+    });
+    assert.equal(res.title, 'Grupo: Banda Mirror.json');
+    assert.equal(res.snapshot.songs.length, 1);
+    assert.equal(res.snapshot.songs[0].titulo, 'TEMA DESDE ESPEJO');
+
+    await assert.rejects(
+      () => loadPublicGroupSpreadsheet(deletedMirrorId, null, { forceRefresh: true }),
+      (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});

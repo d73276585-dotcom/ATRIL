@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
-  ExternalLink,
   Link2,
   MessageCircle,
   RefreshCw,
@@ -17,14 +16,13 @@ import {
 } from 'lucide-react';
 import type { GroupDeviceEntry } from '../types/repertoire';
 import { buildGroupInviteUrl } from '../services/googleSheetsPublic';
-import { buildDriveFileViewUrl } from '../services/googleWorkspace';
 import { formatGroupDisplayName, isLocalPendingGroupId } from '../utils/activation';
 
 interface ShareGroupModalProps {
   isOpen: boolean;
   groupName: string;
   spreadsheetId: string | null;
-  spreadsheetUrl: string | null;
+  spreadsheetUrl?: string | null;
   isPublicReadOnly: boolean;
   isEnablingShare: boolean;
   isOnline?: boolean;
@@ -58,7 +56,6 @@ export function ShareGroupModal({
   isOpen,
   groupName,
   spreadsheetId,
-  spreadsheetUrl,
   isPublicReadOnly,
   isEnablingShare,
   isOnline = true,
@@ -73,7 +70,7 @@ export function ShareGroupModal({
   onUnblockDevice,
   onClose,
 }: ShareGroupModalProps) {
-  const [copiedType, setCopiedType] = useState<'invite' | 'sheet' | null>(null);
+  const [copied, setCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const onRefreshAccessListsRef = useRef(onRefreshAccessLists);
   onRefreshAccessListsRef.current = onRefreshAccessLists;
@@ -146,14 +143,12 @@ export function ShareGroupModal({
 
   const cleanName = formatGroupDisplayName(groupName) || 'GRUPO';
   const inviteUrl = buildGroupInviteUrl(spreadsheetId, cleanName);
-  const sheetLink =
-    spreadsheetUrl || buildDriveFileViewUrl(spreadsheetId);
 
-  const copyText = async (text: string, type: 'invite' | 'sheet') => {
+  const copyInviteUrl = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedType(type);
-      setTimeout(() => setCopiedType(null), 2000);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
     } catch {
       // ignore
     }
@@ -278,10 +273,10 @@ export function ShareGroupModal({
                 />
                 <button
                   type="button"
-                  onClick={() => copyText(inviteUrl, 'invite')}
+                  onClick={() => void copyInviteUrl(inviteUrl)}
                   className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-3 sm:px-3.5 py-1.5 text-xs font-bold hover:opacity-90 whitespace-nowrap shrink-0"
                 >
-                  {copiedType === 'invite' ? (
+                  {copied ? (
                     <>
                       <Check className="h-3.5 w-3.5" />
                       Copiado
@@ -295,7 +290,7 @@ export function ShareGroupModal({
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2 pt-1">
                 <a
                   href={whatsappShareUrl}
                   target="_blank"
@@ -305,18 +300,6 @@ export function ShareGroupModal({
                   <MessageCircle className="h-4 w-4" />
                   Enviar enlace por WhatsApp
                 </a>
-
-                {!isDemoGroup && (
-                  <a
-                    href={sheetLink}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline"
-                  >
-                    Ver archivo en Drive
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                )}
               </div>
             </>
           )}

@@ -46,6 +46,7 @@ interface ModeHubScreenProps {
   onClearError?: () => void;
   activeModal?: 'none' | 'create' | 'join';
   onActiveModalChange?: (modal: 'none' | 'create' | 'join') => void;
+  onOpenPrivacy?: () => void;
 }
 
 export function ModeHubScreen({
@@ -75,6 +76,7 @@ export function ModeHubScreen({
   onClearError,
   activeModal: controlledModal,
   onActiveModalChange,
+  onOpenPrivacy,
 }: ModeHubScreenProps) {
   const shortUserName = formatShortPersonName(userName) || userEmail || '';
   const [internalModal, setInternalModal] = useState<'none' | 'create' | 'join'>('none');
@@ -609,14 +611,13 @@ export function ModeHubScreen({
           <AtrilBrandIcon alt="" className="h-5 w-5 rounded-md" />
           <span className="font-semibold text-slate-600 dark:text-slate-300">ATRIL</span>
           <span aria-hidden="true">·</span>
-          <a
-            href="./privacy.html"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="hover:text-slate-800 dark:hover:text-slate-200 underline underline-offset-4 transition-colors"
+          <button
+            type="button"
+            onClick={onOpenPrivacy}
+            className="hover:text-slate-800 dark:hover:text-slate-200 underline underline-offset-4 transition-colors cursor-pointer"
           >
             Política de Privacidad
-          </a>
+          </button>
         </footer>
       </div>
     </div>

@@ -361,3 +361,46 @@ test('Production firestore.rules and blueprint validate GroupPresenceDeviceDoc w
   );
   assert.equal(piiFieldRejected.allowed, false);
 });
+
+test('Production firestore.rules and blueprint validate SharedGroupMetaDoc without PII', () => {
+  const rulesText = fs.readFileSync('firestore.rules', 'utf8');
+  assert.match(rulesText, /match \/shared_groups\/\{groupId\}/);
+  assert.match(rulesText, /isValidSharedGroupMeta/);
+  assert.match(rulesText, /isValidSharedGroupSong/);
+  assert.match(rulesText, /isValidSharedGroupRepertoire/);
+
+  const validMeta = validatePayloadAgainstBlueprint(
+    'SharedGroupMetaDoc',
+    {
+      groupId: '1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE',
+      title: 'Grupo: Banda Viva.json',
+      status: 'ACTIVE',
+      restrictedToMembers: false,
+      ritmosOrder: ['CUMBIA'],
+      songIds: ['1'],
+      repertoireIds: ['rep1'],
+      blockedDeviceIds: [],
+      updatedAt: 't',
+    },
+    { uid: '', emailVerified: false }
+  );
+  assert.equal(validMeta.allowed, true);
+
+  const piiRejected = validatePayloadAgainstBlueprint(
+    'SharedGroupMetaDoc',
+    {
+      groupId: '1GwlDvznRkgtLQgs1MzH-sJZu08MBHHkvZPH0gl_ZCgE',
+      title: 'Grupo: Banda Viva.json',
+      ownerEmail: 'admin@banda.com',
+      status: 'ACTIVE',
+      restrictedToMembers: false,
+      ritmosOrder: ['CUMBIA'],
+      songIds: ['1'],
+      repertoireIds: ['rep1'],
+      blockedDeviceIds: [],
+      updatedAt: 't',
+    },
+    { uid: '', emailVerified: false }
+  );
+  assert.equal(piiRejected.allowed, false);
+});

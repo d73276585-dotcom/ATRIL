@@ -1,4 +1,5 @@
 import type {
+  AtrilDeletedSongBackup,
   AtrilRepertoireSnapshot,
   GroupAccessConfig,
   GroupDeviceEntry,
@@ -280,6 +281,64 @@ function mergeGroupAccess(
   };
 }
 
+function getTrashEntryKey(item: AtrilDeletedSongBackup): string {
+  return `${String(item.id)}::${item.deletedAt || ''}`;
+}
+
+function serializeTrashItem(item: AtrilDeletedSongBackup): string {
+  return JSON.stringify({
+    song: serializeSongContent(item),
+    deletedAt: item.deletedAt || '',
+  });
+}
+
+function mergeTrash(
+  baseTrash: AtrilDeletedSongBackup[] | undefined,
+  localTrash: AtrilDeletedSongBackup[] | undefined,
+  cloudTrash: AtrilDeletedSongBackup[] | undefined
+): AtrilDeletedSongBackup[] {
+  const baseMap = new Map<string, AtrilDeletedSongBackup>(
+    (baseTrash || []).map((item) => [getTrashEntryKey(item), item])
+  );
+  const localMap = new Map<string, AtrilDeletedSongBackup>(
+    (localTrash || []).map((item) => [getTrashEntryKey(item), item])
+  );
+  const cloudMap = new Map<string, AtrilDeletedSongBackup>(
+    (cloudTrash || []).map((item) => [getTrashEntryKey(item), item])
+  );
+
+  const orderedKeys: string[] = [];
+  const seen = new Set<string>();
+  const pushKey = (k: string) => {
+    if (!seen.has(k)) {
+      seen.add(k);
+      orderedKeys.push(k);
+    }
+  };
+  for (const item of localTrash || []) pushKey(getTrashEntryKey(item));
+  for (const item of cloudTrash || []) pushKey(getTrashEntryKey(item));
+
+  const merged: AtrilDeletedSongBackup[] = [];
+  for (const key of orderedKeys) {
+    const bItem = baseMap.get(key);
+    const lItem = localMap.get(key);
+    const cItem = cloudMap.get(key);
+
+    if (lItem && cItem) {
+      merged.push(lItem);
+    } else if (lItem && !cItem) {
+      if (!bItem) {
+        merged.push(lItem);
+      }
+    } else if (cItem && !lItem) {
+      if (!bItem) {
+        merged.push(cItem);
+      }
+    }
+  }
+  return merged;
+}
+
 export function areSnapshotsEqual(
   a: AtrilRepertoireSnapshot | undefined,
   b: AtrilRepertoireSnapshot | undefined
@@ -302,6 +361,14 @@ export function areSnapshotsEqual(
   if (JSON.stringify(a.ritmosOrder) !== JSON.stringify(b.ritmosOrder)) return false;
   if (JSON.stringify(a.groupAccess || null) !== JSON.stringify(b.groupAccess || null)) {
     return false;
+  }
+  const trashA = a.trash || [];
+  const trashB = b.trash || [];
+  if (trashA.length !== trashB.length) return false;
+  for (let i = 0; i < trashA.length; i++) {
+    if (serializeTrashItem(trashA[i]) !== serializeTrashItem(trashB[i])) {
+      return false;
+    }
   }
   return true;
 }
@@ -444,11 +511,14 @@ export function reconcileAtrilSnapshots(params: {
     cloud.groupAccess
   );
 
+  const mergedTrash = mergeTrash(base?.trash, local.trash, cloud.trash);
+
   const merged: AtrilRepertoireSnapshot = {
     songs: mergedSongs,
     repertorios: mergedRepertorios,
     ritmosOrder: mergedRitmos,
     ...(mergedGroupAccess ? { groupAccess: mergedGroupAccess } : {}),
+    ...(mergedTrash.length > 0 ? { trash: mergedTrash } : {}),
   };
 
   return {
