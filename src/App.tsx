@@ -417,8 +417,17 @@ export default function App() {
         setWorkspaceSyncNotice((prev) => (prev?.needsReconnect ? null : prev));
         return renewed;
       }
-      if (!opts?.force && accessTokenRef.current) {
-        return accessTokenRef.current;
+      if (!opts?.force) {
+        const cachedValid = await getAccessToken(email);
+        if (cachedValid) {
+          accessTokenRef.current = cachedValid;
+          return cachedValid;
+        }
+        if (accessTokenRef.current) {
+          accessTokenRef.current = null;
+          setAccessToken(null);
+        }
+        return null;
       }
       return await getAccessToken(email);
     },
@@ -1580,7 +1589,12 @@ export default function App() {
             let latestOwnedPool = loadOwnedGroupsCache().filter(
               (g) => !deletedGroupIdsRef.current.has(g.id)
             );
-            const liveTok = accessTokenRef.current || tok;
+            const rawTok = accessTokenRef.current || tok;
+            const liveTok = rawTok ? await getAccessToken(emailForCheck) : null;
+            if (!liveTok && accessTokenRef.current) {
+              accessTokenRef.current = null;
+              if (mounted) setAccessToken(null);
+            }
             if (!ownedMatch && liveTok && !isTabSupersededRef.current) {
               try {
                 const driveGroups = await listUserGroupSpreadsheets(liveTok);
@@ -4078,7 +4092,13 @@ export default function App() {
       void (async () => {
         try {
           let latestOwnedPool = ownedPool;
-          const liveTok = accessTokenRef.current;
+          const liveTok = accessTokenRef.current
+            ? await getAccessToken(activeUserEmail)
+            : null;
+          if (!liveTok && accessTokenRef.current) {
+            accessTokenRef.current = null;
+            setAccessToken(null);
+          }
           if (liveTok && !isTabSupersededRef.current) {
             try {
               const driveGroups = await listUserGroupSpreadsheets(liveTok);
@@ -4855,7 +4875,15 @@ export default function App() {
       isJoinedSyncInFlightRef.current = true;
       lastJoinedSyncAtRef.current = now;
       try {
-        const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
+        const bgMemberEmail = boundAccountRef.current?.email ?? getCurrentAuthUser()?.email ?? null;
+        const verifiedBgTok = accessTokenRef.current
+          ? await getAccessToken(bgMemberEmail)
+          : null;
+        if (!verifiedBgTok && accessTokenRef.current) {
+          accessTokenRef.current = null;
+          setAccessToken(null);
+        }
+        const loaded = await loadPublicGroupSpreadsheet(sheetId, verifiedBgTok, {
           forceRefresh: true,
           preferPublicFirst: true,
           skipTitleProbe: reason === 'poll',
@@ -5059,9 +5087,16 @@ export default function App() {
           return;
         }
         invalidateSpreadsheetCache(session.spreadsheetId);
+        const verifiedJoinTok = accessTokenRef.current
+          ? await getAccessToken(activeUserEmail)
+          : null;
+        if (!verifiedJoinTok && accessTokenRef.current) {
+          accessTokenRef.current = null;
+          setAccessToken(null);
+        }
         const loaded = await loadPublicGroupSpreadsheet(
           session.spreadsheetId,
-          accessTokenRef.current,
+          verifiedJoinTok,
           { forceRefresh: true, preferPublicFirst: true }
         );
         const accessCheck = checkGroupMemberAccess(
@@ -6862,9 +6897,6 @@ export default function App() {
         isOpen={trashSummaryModalOpen && !isTabSuperseded && Boolean(session?.isAdmin)}
         workspaceName={session?.workspaceName || 'Mi Repertorio'}
         isGroup={session?.mode === 'create-group'}
-        isSyncing={isSyncing}
-        isOnline={isOnline}
-        lastSyncedAt={lastDriveSyncAt}
         songs={songs}
         repertorios={repertorios}
         trash={trash}
@@ -6872,8 +6904,20 @@ export default function App() {
         blockedCount={blockedDevices.length}
         onRestoreSong={handleRestoreTrashSong}
         onPermanentDeleteSong={handlePermanentDeleteTrashSong}
-        onSyncNow={() => {
-          void handleReloadFromCloud();
+        onSelectSong={(song) => {
+          setTrashSummaryModalOpen(false);
+          externalCommandSeqRef.current += 1;
+          setExternalWorkspaceNavCommand({
+            view: 'visor',
+            activeContextMode: 'generos',
+            activeGenero: song.genero,
+            activeRitmo: song.ritmo,
+            activeRepertorio: 'rep1',
+            activeSongId: song.id,
+            currentPlayingIndex: -1,
+            modal: 'none',
+            seq: externalCommandSeqRef.current,
+          });
         }}
         onClose={() => setTrashSummaryModalOpen(false)}
       />

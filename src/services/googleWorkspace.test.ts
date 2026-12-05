@@ -1064,3 +1064,171 @@ test('loadPublicGroupSpreadsheet falls back to Zero-PII Firestore mirror when Dr
     invalidateSpreadsheetCache();
   }
 });
+
+test('loadPublicGroupSpreadsheet ignores invalid/non-owner tokens, avoids bad Authorization headers, and falls back to public JSON when private Drive returns 403/404', async () => {
+  const originalFetch = globalThis.fetch;
+  const authHeadersSeen: Array<{ url: string; auth: string | null }> = [];
+  const groupId = '1NonOwnerSharedGroup2026AbCdEfGhIj';
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    const auth = headers.get('Authorization');
+    authHeadersSeen.push({ url, auth });
+
+    if (auth) {
+      // Simulate Google Drive drive.file rejecting a non-owner member token with 404/403
+      return new Response('Not Found for non-owner drive.file token', { status: 404 });
+    }
+
+    if (url.includes(`drive/v3/files/${groupId}`) && url.includes('alt=media')) {
+      return new Response(
+        JSON.stringify({
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: Banda Publica.json',
+          songs: [
+            {
+              id: '1',
+              orden: 1,
+              titulo: 'CANCION COMPARTIDA OK',
+              tonoOriginal: 'Am',
+              modalidad: 'MENOR',
+              genero: 'FOLKLORE',
+              ritmo: 'MORENADA',
+              letraConAcordes: '[Am]Listo',
+              tonosCantantes: {},
+            },
+          ],
+          repertorios: {},
+          ritmosOrder: ['MORENADA'],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes(`drive/v3/files/${groupId}`) && url.includes('fields=')) {
+      return new Response(
+        JSON.stringify({
+          id: groupId,
+          name: 'Grupo: Banda Publica.json',
+          trashed: false,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1) Malformed token ('null') must NEVER be sent as Authorization: Bearer null
+    const fromBadToken = await loadPublicGroupSpreadsheet(groupId, 'null', {
+      forceRefresh: true,
+    });
+    assert.equal(fromBadToken.snapshot.songs[0].titulo, 'CANCION COMPARTIDA OK');
+    assert.equal(
+      authHeadersSeen.some((entry) => entry.auth?.includes('null')),
+      false
+    );
+
+    // 2) Even if caller passes a valid non-owner token with preferOwnerFirst: true (which gets 404 from drive.file),
+    // loadPublicGroupSpreadsheet must cleanly fall back to public anyone/reader JSON instead of throwing GroupDeletedError.
+    authHeadersSeen.length = 0;
+    invalidateSpreadsheetCache(groupId);
+    const fromNonOwner = await loadPublicGroupSpreadsheet(groupId, 'other-user-token', {
+      forceRefresh: true,
+      preferOwnerFirst: true,
+      preferPublicFirst: false,
+    });
+    assert.equal(fromNonOwner.title, 'Grupo: Banda Publica.json');
+    assert.equal(fromNonOwner.snapshot.songs[0].titulo, 'CANCION COMPARTIDA OK');
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
+test('saveSpreadsheetSnapshot restores and caches anyone/reader permission for public groups on update', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ method: string; url: string; body?: string }> = [];
+  const groupId = 'drv-group-perm-check';
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    requests.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
+
+    if (url.includes(`uploadType=media`) && method === 'PATCH') {
+      return new Response(JSON.stringify({ id: groupId }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes(`/drive/v3/files/${groupId}/permissions`) && method === 'GET') {
+      return new Response(JSON.stringify({ permissions: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes(`/drive/v3/files/${groupId}/permissions`) && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'reader' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await saveSpreadsheetSnapshot('tok-admin', groupId, {
+      songs: [],
+      repertorios: {},
+      ritmosOrder: ['CUMBIA'],
+      groupAccess: {
+        ownerEmail: 'admin@banda.com',
+        restrictedToMembers: false,
+        members: [],
+        blockedEmails: [],
+      },
+    });
+
+    const permPost = requests.find(
+      (r) => r.method === 'POST' && r.url.includes(`/drive/v3/files/${groupId}/permissions`)
+    );
+    assert.ok(permPost);
+    assert.deepEqual(JSON.parse(permPost.body || '{}'), {
+      role: 'reader',
+      type: 'anyone',
+    });
+
+    // Second save within the same session should NOT re-query or re-POST permissions once verified
+    requests.length = 0;
+    await saveSpreadsheetSnapshot('tok-admin', groupId, {
+      songs: [],
+      repertorios: {},
+      ritmosOrder: ['CUMBIA'],
+      groupAccess: {
+        ownerEmail: 'admin@banda.com',
+        restrictedToMembers: false,
+        members: [],
+        blockedEmails: [],
+      },
+    });
+    assert.equal(
+      requests.some((r) => r.url.includes('/permissions')),
+      false
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+

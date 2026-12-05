@@ -147,6 +147,8 @@ const inFlightConfigAccessReads = new Map<
   Promise<{ groupAccess?: GroupAccessConfig; ritmosOrder: string[] }>
 >();
 
+const verifiedPublicAnyoneGroupIds = new Set<string>();
+
 export function getSheetsRateLimitState(): {
   isCoolingDown: boolean;
   remainingMs: number;
@@ -169,6 +171,7 @@ export function resetSheetsRateLimitState(): void {
   consecutive429Count = 0;
   public429CooldownUntilMs = 0;
   publicConsecutive429Count = 0;
+  verifiedPublicAnyoneGroupIds.clear();
 }
 
 export function invalidateSpreadsheetCache(fileId?: string): void {
@@ -209,11 +212,26 @@ function enqueueDriveRequest<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
+function isUsableBearerToken(token?: string | null): token is string {
+  if (typeof token !== 'string') return false;
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  return lower !== 'null' && lower !== 'undefined';
+}
+
 async function googleFetch(
   url: string,
   accessToken: string,
   init?: RequestInit
 ): Promise<Response> {
+  if (!isUsableBearerToken(accessToken)) {
+    throw new GoogleWorkspaceError(
+      'No hay un token válido de Google Drive para realizar esta solicitud.',
+      401
+    );
+  }
+  const cleanToken = accessToken.trim();
   const isDriveCall = url.startsWith(DRIVE_FILES_API) || url.startsWith(DRIVE_UPLOAD_API);
   const execute = async (): Promise<Response> => {
     const remainingCooldown = driveCooldownUntilMs - Date.now();
@@ -229,7 +247,7 @@ async function googleFetch(
     const res = await fetch(url, {
       ...init,
       headers: {
-        Authorization: `Bearer ${accessToken}`,
+        Authorization: `Bearer ${cleanToken}`,
         'Content-Type': 'application/json',
         ...(init?.headers ?? {}),
       },
@@ -778,6 +796,7 @@ export async function trashDriveSpreadsheet(
 ): Promise<void> {
   const cleanId = fileId.trim();
   invalidateSpreadsheetCache(cleanId);
+  verifiedPublicAnyoneGroupIds.delete(cleanId);
   const deletedAtIso = new Date().toISOString();
 
   // 1) Mark deleted: true / status: "DELETED" inside the JSON file before trashing in Drive
@@ -935,10 +954,12 @@ async function grantAnyoneReaderPermission(
   fileId: string,
   options?: { skipExistingCheck?: boolean; throwOnError?: boolean }
 ): Promise<void> {
-  const cleanId = encodeURIComponent(fileId.trim());
+  const trimmedId = fileId.trim();
+  const cleanId = encodeURIComponent(trimmedId);
   if (!options?.skipExistingCheck) {
     const existing = await listSpreadsheetPermissions(accessToken, fileId).catch(() => null);
     if (existing?.isPublicAnyone) {
+      verifiedPublicAnyoneGroupIds.add(trimmedId);
       return;
     }
   }
@@ -958,6 +979,7 @@ async function grantAnyoneReaderPermission(
         }
       );
       if (res.ok) {
+        verifiedPublicAnyoneGroupIds.add(trimmedId);
         return;
       }
       lastErrText = await res.text().catch(() => '');
@@ -995,10 +1017,12 @@ export async function disableAnyonePublicSharing(
   accessToken: string,
   fileId: string
 ): Promise<void> {
+  const trimmedId = fileId.trim();
+  verifiedPublicAnyoneGroupIds.delete(trimmedId);
   const perms = await listSpreadsheetPermissions(accessToken, fileId);
   if (!perms.anyonePermissionId) return;
   const res = await googleFetch(
-    `${DRIVE_FILES_API}/${encodeURIComponent(fileId.trim())}/permissions/${encodeURIComponent(perms.anyonePermissionId)}`,
+    `${DRIVE_FILES_API}/${encodeURIComponent(trimmedId)}/permissions/${encodeURIComponent(perms.anyonePermissionId)}`,
     accessToken,
     { method: 'DELETE' }
   );
@@ -1264,6 +1288,18 @@ export async function saveSpreadsheetSnapshot(
     );
   }
 
+  if (
+    fileType === 'group' &&
+    !snapshot.groupAccess?.restrictedToMembers &&
+    !snapshot.groupAccess?.deleted &&
+    snapshot.groupAccess?.status !== 'DELETED' &&
+    !verifiedPublicAnyoneGroupIds.has(cleanId)
+  ) {
+    await grantAnyoneReaderPermission(accessToken, cleanId, {
+      skipExistingCheck: false,
+    }).catch(() => {});
+  }
+
   const cachedSnapshot: AtrilRepertoireSnapshot =
     backups.length > 0
       ? { ...snapshot, trash: backups }
@@ -1507,6 +1543,7 @@ export async function loadPublicGroupSpreadsheet(
     skipTitleProbe?: boolean;
     minIntervalMs?: number;
     preferPublicFirst?: boolean;
+    preferOwnerFirst?: boolean;
   }
 ): Promise<{ title: string; snapshot: AtrilRepertoireSnapshot }> {
   const cleanId = fileId.trim();
@@ -1527,13 +1564,18 @@ export async function loadPublicGroupSpreadsheet(
     return existingInFlight;
   }
 
+  const validToken = isUsableBearerToken(accessToken) ? accessToken.trim() : null;
+
   const fetchTask = (async (): Promise<{
     title: string;
     snapshot: AtrilRepertoireSnapshot;
   }> => {
-    if (accessToken && !options?.preferPublicFirst) {
+    // Only use authenticated Drive call first if explicitly requested by owner flows.
+    // Otherwise always read public (anyone/reader) endpoint first without Authorization headers
+    // so non-owner or expired tokens never trigger spurious 401/403/404 failures.
+    if (validToken && options?.preferOwnerFirst && options.preferPublicFirst === false) {
       try {
-        const result = await loadSpreadsheetSnapshot(accessToken, cleanId, {
+        const result = await loadSpreadsheetSnapshot(validToken, cleanId, {
           forceRefresh: options?.forceRefresh,
         });
         publicGroupMemoryCache.set(cleanId, {
@@ -1542,14 +1584,10 @@ export async function loadPublicGroupSpreadsheet(
         });
         return result;
       } catch (err) {
-        if (err instanceof GroupDeletedError) {
-          publicGroupMemoryCache.delete(cleanId);
-          throw err;
-        }
         if (err instanceof GoogleWorkspaceError && err.status === 429) {
           throw err;
         }
-        // Fall back to public Drive JSON reader when token lacks access
+        // Fall back to public Drive JSON reader & Firestore mirror cleanly
       }
     }
 
@@ -1594,7 +1632,7 @@ export async function loadPublicGroupSpreadsheet(
       );
     }
 
-    const isDriveNotFound =
+    const isPublicDriveNotFound =
       mediaRes.status === 404 ||
       mediaRes.status === 410 ||
       metaRes?.status === 404 ||
@@ -1647,27 +1685,6 @@ export async function loadPublicGroupSpreadsheet(
       }
     }
 
-    if (accessToken && options?.preferPublicFirst) {
-      try {
-        const result = await loadSpreadsheetSnapshot(accessToken, cleanId, {
-          forceRefresh: options?.forceRefresh,
-        });
-        publicGroupMemoryCache.set(cleanId, {
-          ...result,
-          fetchedAt: Date.now(),
-        });
-        return result;
-      } catch (err) {
-        if (err instanceof GroupDeletedError && !isDriveNotFound) {
-          publicGroupMemoryCache.delete(cleanId);
-          throw err;
-        }
-        if (err instanceof GoogleWorkspaceError && err.status === 429) {
-          throw err;
-        }
-      }
-    }
-
     // Cross-account / unauthenticated fallback: Zero-PII Firestore shared group mirror
     const mirror = await fetchSharedGroupFromStore(cleanId, {
       forceRefresh: options?.forceRefresh,
@@ -1676,12 +1693,6 @@ export async function loadPublicGroupSpreadsheet(
     if (mirror?.status === 'DELETED') {
       publicGroupMemoryCache.delete(cleanId);
       throw new GroupDeletedError('El administrador eliminó este grupo.');
-    }
-
-    if (mirror?.status === 'RESTRICTED') {
-      throw new Error(
-        'Este grupo está restringido solo a integrantes autorizados por el administrador.'
-      );
     }
 
     if (mirror?.status === 'ACTIVE') {
@@ -1702,13 +1713,40 @@ export async function loadPublicGroupSpreadsheet(
       return result;
     }
 
-    if (isDriveNotFound) {
+    // Only attempt authenticated private read if we have a valid bearer token
+    // (e.g., restricted group opened by its owner or Drive-authorized user).
+    // Never treat a non-owner 401/403/404 from drive.file as GroupDeletedError unless public Drive also returned 404.
+    if (validToken) {
+      try {
+        const result = await loadSpreadsheetSnapshot(validToken, cleanId, {
+          forceRefresh: options?.forceRefresh,
+        });
+        publicGroupMemoryCache.set(cleanId, {
+          ...result,
+          fetchedAt: Date.now(),
+        });
+        return result;
+      } catch (err) {
+        if (err instanceof GoogleWorkspaceError && err.status === 429) {
+          throw err;
+        }
+        // Ignore 401/403/404 from non-owner drive.file token
+      }
+    }
+
+    if (mirror?.status === 'RESTRICTED') {
+      throw new Error(
+        'Este grupo está restringido solo a integrantes autorizados por el administrador.'
+      );
+    }
+
+    if (isPublicDriveNotFound) {
       publicGroupMemoryCache.delete(cleanId);
       throw new GroupDeletedError('El administrador eliminó este grupo.');
     }
 
     throw new Error(
-      'El archivo del grupo requiere permiso de visualización público en Google Drive o iniciar sesión con una cuenta autorizada.'
+      'No se pudo leer el archivo del grupo. Verifica que tenga permiso público ("Cualquier persona con el enlace") en Google Drive.'
     );
   })();
 
