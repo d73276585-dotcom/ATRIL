@@ -296,6 +296,8 @@ export default function App() {
   const isJoinedSyncInFlightRef = useRef(false);
   const lastJoinedSyncAtRef = useRef(0);
   const joinedSyncCooldownUntilRef = useRef(0);
+  const [haltedJoinedSyncSheetId, setHaltedJoinedSyncSheetId] = useState<string | null>(null);
+  const haltedJoinedSyncSheetIdRef = useRef<string | null>(null);
   const promotedGroupIdMapRef = useRef<Record<string, string>>({});
   const inFlightGroupPromotionsRef = useRef<Map<string, Promise<DriveSheetSummary>>>(new Map());
   const inFlightCreateGroupNamesRef = useRef<Map<string, Promise<void>>>(new Map());
@@ -1806,16 +1808,23 @@ export default function App() {
             }
           } catch (err) {
             if (!mounted || isTabSupersededRef.current) return;
-            if (isGroupDeletedError(err)) {
+            const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
+            if (errStatus === 403 || errStatus === 404 || errStatus === 410 || isGroupDeletedError(err)) {
+              haltedJoinedSyncSheetIdRef.current = targetSheetId;
+              setHaltedJoinedSyncSheetId(targetSheetId);
+            }
+            if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
               evictDeletedGroupForMember(targetSheetId);
               return;
             }
-            if (!hadLocalCache && activeWorkspaceKeyRef.current === expectedWorkspaceKey) {
+            if (activeWorkspaceKeyRef.current === expectedWorkspaceKey && (!hadLocalCache || errStatus === 403)) {
               setWorkspaceSyncNotice({
                 message:
-                  err instanceof Error
-                    ? err.message
-                    : 'No se pudo cargar el repertorio del grupo desde Google Drive.',
+                  errStatus === 403
+                    ? 'No se pudo actualizar automáticamente este grupo (error 403 de acceso). Se muestran los datos locales disponibles.'
+                    : err instanceof Error
+                      ? err.message
+                      : 'No se pudo cargar el repertorio del grupo.',
               });
             }
           } finally {
@@ -4088,6 +4097,8 @@ export default function App() {
 
     const verifyAndApplyJoin = (hadLocalCache: boolean) => {
       if (isOffline || isTabSupersededRef.current) return;
+      haltedJoinedSyncSheetIdRef.current = null;
+      setHaltedJoinedSyncSheetId(null);
       setIsSyncing(true);
       void (async () => {
         try {
@@ -4230,14 +4241,23 @@ export default function App() {
           }
         } catch (err) {
           if (isTabSupersededRef.current) return;
-          if (isGroupDeletedError(err)) {
+          const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
+          if (errStatus === 403 || errStatus === 404 || errStatus === 410 || isGroupDeletedError(err)) {
+            haltedJoinedSyncSheetIdRef.current = sheetId;
+            setHaltedJoinedSyncSheetId(sheetId);
+          }
+          if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
             evictDeletedGroupForMember(sheetId);
             return;
           }
-          if (!hadLocalCache && activeWorkspaceKeyRef.current === workspaceKey) {
+          if (activeWorkspaceKeyRef.current === workspaceKey && (!hadLocalCache || errStatus === 403)) {
             setWorkspaceSyncNotice({
               message:
-                err instanceof Error ? err.message : 'No se pudo abrir el repertorio del grupo.',
+                errStatus === 403
+                  ? 'No se pudo actualizar este grupo (error 403 de acceso). Se detuvieron los reintentos automáticos.'
+                  : err instanceof Error
+                    ? err.message
+                    : 'No se pudo abrir el repertorio del grupo.',
             });
           }
         } finally {
@@ -4741,6 +4761,20 @@ export default function App() {
           if (hasPendingCloudSync()) {
             setNeedsGoogleReconnect(true);
           }
+        } else if (
+          (err instanceof GoogleWorkspaceError &&
+            (err.status === 403 || err.status === 404 || err.status === 410)) ||
+          isGroupDeletedError(err)
+        ) {
+          autoSync401RetriedRef.current = true;
+          queuedAutoSyncRef.current = false;
+          reconnectRetryAttemptRef.current = 3;
+          setWorkspaceSyncNotice({
+            message:
+              err instanceof GoogleWorkspaceError && err.status === 403
+                ? 'Se detuvo la sincronización automática por falta de permisos (403).'
+                : 'No se encontró el archivo del repertorio en la nube (404). Se detuvieron los reintentos automáticos.',
+          });
         } else if (err instanceof GoogleWorkspaceError && err.status === 429) {
           const waitMs = Math.max(4_000, err.retryAfterMs ?? getSheetsRateLimitState().remainingMs);
           if (!rateLimitBackoffTimerRef.current && hasPendingCloudSync()) {
@@ -4840,6 +4874,13 @@ export default function App() {
     void runAutoBackgroundSync(shouldForceHub).catch(() => {});
   }, [isTabSuperseded, isOnline, hasAccessToken, stage, runAutoBackgroundSync, flushPendingGroupJoins]);
 
+  useEffect(() => {
+    if (stage !== 'workspace') {
+      haltedJoinedSyncSheetIdRef.current = null;
+      setHaltedJoinedSyncSheetId(null);
+    }
+  }, [stage]);
+
   const syncJoinedGroupInBackground = useCallback(
     async (reason: 'open' | 'focus' | 'online' | 'poll') => {
       if (isTabSupersededRef.current) return;
@@ -4869,6 +4910,7 @@ export default function App() {
       }
 
       const sheetId = currentSess.spreadsheetId;
+      if (haltedJoinedSyncSheetIdRef.current === sheetId) return;
       const minIntervalMs =
         reason === 'online' ? 2_000 : reason === 'open' ? 0 : reason === 'poll' ? 14_000 : 4_000;
 
@@ -4976,8 +5018,26 @@ export default function App() {
         }
       } catch (err) {
         if (isTabSupersededRef.current) return;
-        if (isGroupDeletedError(err)) {
-          evictDeletedGroupForMember(sheetId);
+        const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
+        const errMsg = err instanceof Error ? err.message : String(err ?? '');
+        const isTerminal403Or404 =
+          errStatus === 403 ||
+          errStatus === 404 ||
+          errStatus === 410 ||
+          isGroupDeletedError(err) ||
+          /\b(403|404)\b|forbidden/i.test(errMsg);
+
+        if (isTerminal403Or404) {
+          haltedJoinedSyncSheetIdRef.current = sheetId;
+          setHaltedJoinedSyncSheetId(sheetId);
+          if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
+            evictDeletedGroupForMember(sheetId);
+            return;
+          }
+          setWorkspaceSyncNotice({
+            message:
+              'Se detuvo la sincronización automática por un error de acceso (403). Se conservan las canciones guardadas en el equipo.',
+          });
           return;
         }
         if (err instanceof GoogleWorkspaceError && err.status === 429) {
@@ -5004,7 +5064,8 @@ export default function App() {
       !session ||
       session.mode !== 'join-group' ||
       session.isDemo ||
-      !session.spreadsheetId
+      !session.spreadsheetId ||
+      haltedJoinedSyncSheetId === session.spreadsheetId
     ) {
       return;
     }
@@ -5052,6 +5113,7 @@ export default function App() {
     session?.isDemo,
     session?.spreadsheetId,
     isOnline,
+    haltedJoinedSyncSheetId,
     syncJoinedGroupInBackground,
   ]);
 
@@ -5086,6 +5148,8 @@ export default function App() {
           });
           return;
         }
+        haltedJoinedSyncSheetIdRef.current = null;
+        setHaltedJoinedSyncSheetId(null);
         invalidateSpreadsheetCache(session.spreadsheetId);
         const verifiedJoinTok = accessTokenRef.current
           ? await getAccessToken(activeUserEmail)
@@ -5097,7 +5161,7 @@ export default function App() {
         const loaded = await loadPublicGroupSpreadsheet(
           session.spreadsheetId,
           verifiedJoinTok,
-          { forceRefresh: true, preferPublicFirst: true }
+          { forceRefresh: true, preferPublicFirst: true, clearErrorHalt: true }
         );
         const accessCheck = checkGroupMemberAccess(
           loaded.snapshot.groupAccess,

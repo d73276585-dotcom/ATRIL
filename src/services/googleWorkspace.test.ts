@@ -388,10 +388,9 @@ test('saveSpreadsheetSnapshot patches JSON content with songs, groupAccess, and 
   }
 });
 
-test('loadPublicGroupSpreadsheet reads public Drive JSON without login, deduplicates polls, respects minIntervalMs, and backs off on 429', async () => {
+test('loadPublicGroupSpreadsheet reads public group via Google Apps Script getGroup without drive/v3/files calls, deduplicates polls, respects minIntervalMs, and backs off on 429', async () => {
   const originalFetch = globalThis.fetch;
-  let fetchCount = 0;
-  let metaProbeCount = 0;
+  let gasFetchCount = 0;
   let currentSongTitle = 'CANCION INICIAL';
   const requestedUrls: string[] = [];
 
@@ -399,63 +398,62 @@ test('loadPublicGroupSpreadsheet reads public Drive JSON without login, deduplic
   invalidateSpreadsheetCache();
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
-    fetchCount += 1;
     const url = String(input);
     requestedUrls.push(url);
 
-    if (url.includes('pub-429')) {
-      return new Response('Too Many Requests', { status: 429 });
-    }
-    if (url.includes('fields=')) {
-      metaProbeCount += 1;
-      return new Response(
-        JSON.stringify({
-          id: 'pub-1',
-          name: 'Grupo: Orquesta Live.json',
-          mimeType: 'application/json',
-          trashed: false,
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-    if (url.includes('alt=media')) {
-      return new Response(
-        JSON.stringify({
-          format: 'atril-json-v1',
-          type: 'group',
-          name: 'Grupo: Orquesta Live.json',
-          songs: [
-            {
-              id: '1',
-              orden: 1,
-              titulo: currentSongTitle,
-              tonoOriginal: 'C',
-              modalidad: 'MAYOR',
-              genero: 'CUMBIA',
-              ritmo: 'CUMBIA',
-              letraConAcordes: '[C]Letra',
-              tonosCantantes: {},
+    if (url.includes('script.google.com') && url.includes('action=getGroup')) {
+      gasFetchCount += 1;
+      if (url.includes('pub-429')) {
+        return new Response('Too Many Requests', { status: 429 });
+      }
+      if (url.includes('fileId=pub-1')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            id: 'pub-1',
+            title: 'Grupo: Orquesta Live.json',
+            status: 'ACTIVE',
+            data: {
+              format: 'atril-json-v1',
+              type: 'group',
+              name: 'Grupo: Orquesta Live.json',
+              songs: [
+                {
+                  id: '1',
+                  orden: 1,
+                  titulo: currentSongTitle,
+                  tonoOriginal: 'C',
+                  modalidad: 'MAYOR',
+                  genero: 'CUMBIA',
+                  ritmo: 'CUMBIA',
+                  letraConAcordes: '[C]Letra',
+                  tonosCantantes: {},
+                },
+              ],
+              repertorios: {},
+              ritmosOrder: ['CUMBIA'],
             },
-          ],
-          repertorios: {},
-          ritmosOrder: ['CUMBIA'],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
     }
     return new Response('', { status: 404 });
   }) as typeof fetch;
 
   try {
-    // Concurrent initial calls share a single alt=media + meta fetch (2 total)
+    // Concurrent initial calls deduplicate to a single Apps Script getGroup fetch
     const [a, b] = await Promise.all([
       loadPublicGroupSpreadsheet('pub-1', null),
       loadPublicGroupSpreadsheet('pub-1', null),
     ]);
     assert.equal(a.title, 'Grupo: Orquesta Live.json');
     assert.equal(b.snapshot.songs[0].titulo, 'CANCION INICIAL');
-    assert.equal(fetchCount, 2);
-    assert.equal(metaProbeCount, 1);
+    assert.equal(gasFetchCount, 1);
+    assert.equal(
+      requestedUrls.some((u) => u.includes('googleapis.com/drive/v3')),
+      false
+    );
     assert.equal(
       requestedUrls.some((u) => u.includes('docs.google.com/spreadsheets')),
       false
@@ -464,7 +462,7 @@ test('loadPublicGroupSpreadsheet reads public Drive JSON without login, deduplic
     // Non-forced call hits cache (0 fetches)
     const cached = await loadPublicGroupSpreadsheet('pub-1', null);
     assert.equal(cached.snapshot.songs[0].titulo, 'CANCION INICIAL');
-    assert.equal(fetchCount, 2);
+    assert.equal(gasFetchCount, 1);
 
     // Forced call gated by minIntervalMs reuses cache
     await loadPublicGroupSpreadsheet('pub-1', null, {
@@ -472,9 +470,9 @@ test('loadPublicGroupSpreadsheet reads public Drive JSON without login, deduplic
       skipTitleProbe: true,
       minIntervalMs: 60_000,
     });
-    assert.equal(fetchCount, 2);
+    assert.equal(gasFetchCount, 1);
 
-    // Forced background poll with skipTitleProbe fetches new JSON in 1 call without hitting meta
+    // Forced background poll fetches new JSON in 1 Apps Script call without touching drive/v3
     currentSongTitle = 'CANCION EDITADA ADMIN';
     const updated = await loadPublicGroupSpreadsheet('pub-1', null, {
       forceRefresh: true,
@@ -482,22 +480,25 @@ test('loadPublicGroupSpreadsheet reads public Drive JSON without login, deduplic
     });
     assert.equal(updated.title, 'Grupo: Orquesta Live.json');
     assert.equal(updated.snapshot.songs[0].titulo, 'CANCION EDITADA ADMIN');
-    assert.equal(metaProbeCount, 1);
-    assert.equal(fetchCount, 3);
+    assert.equal(gasFetchCount, 2);
+    assert.equal(
+      requestedUrls.some((u) => u.includes('googleapis.com/drive/v3')),
+      false
+    );
 
     // 429 enters cooldown and prevents subsequent fetch calls
     await assert.rejects(
       () => loadPublicGroupSpreadsheet('pub-429', null, { forceRefresh: true }),
       (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 429
     );
-    const fetchesAfter429 = fetchCount;
+    const fetchesAfter429 = requestedUrls.length;
     assert.equal(getSheetsRateLimitState().isCoolingDown, true);
 
     await assert.rejects(
       () => loadPublicGroupSpreadsheet('pub-other', null, { forceRefresh: true }),
       (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 429
     );
-    assert.equal(fetchCount, fetchesAfter429);
+    assert.equal(requestedUrls.length, fetchesAfter429);
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();
@@ -505,7 +506,7 @@ test('loadPublicGroupSpreadsheet reads public Drive JSON without login, deduplic
   }
 });
 
-test('loadPublicGroupSpreadsheet with preferPublicFirst queries Drive API public endpoint first even when member has accessToken', async () => {
+test('loadPublicGroupSpreadsheet with preferPublicFirst uses Apps Script getGroup without calling drive/v3 even when member has accessToken', async () => {
   const originalFetch = globalThis.fetch;
   const calledUrls: string[] = [];
 
@@ -516,37 +517,33 @@ test('loadPublicGroupSpreadsheet with preferPublicFirst queries Drive API public
     const url = String(input);
     calledUrls.push(url);
 
-    if (url.includes('alt=media') && url.includes('key=')) {
+    if (url.includes('script.google.com') && url.includes('action=getGroup')) {
       return new Response(
         JSON.stringify({
-          format: 'atril-json-v1',
-          type: 'group',
-          name: 'Grupo: Orquesta Viva.json',
-          songs: [
-            {
-              id: '1',
-              orden: 1,
-              titulo: 'CAMBIO ADMIN VIVO',
-              tonoOriginal: 'D',
-              modalidad: 'MAYOR',
-              genero: 'CUMBIA',
-              ritmo: 'CUMBIA',
-              letraConAcordes: '[D]Vivo',
-              tonosCantantes: {},
-            },
-          ],
-          repertorios: {},
-          ritmosOrder: ['CUMBIA'],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-    if (url.includes('fields=') && url.includes('key=')) {
-      return new Response(
-        JSON.stringify({
+          ok: true,
           id: 'pub-pref',
-          name: 'Grupo: Orquesta Viva.json',
-          trashed: false,
+          title: 'Grupo: Orquesta Viva.json',
+          status: 'ACTIVE',
+          data: {
+            format: 'atril-json-v1',
+            type: 'group',
+            name: 'Grupo: Orquesta Viva.json',
+            songs: [
+              {
+                id: '1',
+                orden: 1,
+                titulo: 'CAMBIO ADMIN VIVO',
+                tonoOriginal: 'D',
+                modalidad: 'MAYOR',
+                genero: 'CUMBIA',
+                ritmo: 'CUMBIA',
+                letraConAcordes: '[D]Vivo',
+                tonosCantantes: {},
+              },
+            ],
+            repertorios: {},
+            ritmosOrder: ['CUMBIA'],
+          },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
@@ -561,11 +558,11 @@ test('loadPublicGroupSpreadsheet with preferPublicFirst queries Drive API public
     });
     assert.equal(res.snapshot.songs[0].titulo, 'CAMBIO ADMIN VIVO');
     assert.equal(
-      calledUrls.some((u) => u.includes('sheets.googleapis.com')),
+      calledUrls.some((u) => u.includes('googleapis.com/drive/v3')),
       false
     );
     assert.equal(
-      calledUrls.some((u) => u.includes('drive/v3/files/pub-pref') && u.includes('alt=media') && u.includes('_ts=')),
+      calledUrls.some((u) => u.includes('script.google.com') && u.includes('action=getGroup') && u.includes('_ts=')),
       true
     );
   } finally {
@@ -575,7 +572,7 @@ test('loadPublicGroupSpreadsheet with preferPublicFirst queries Drive API public
   }
 });
 
-test('trashDriveSpreadsheet writes deleted/DELETED marker in JSON before trashing Drive file, and reads detect GroupDeletedError', async () => {
+test('trashDriveSpreadsheet writes deleted/DELETED marker in JSON before trashing Drive file, and Apps Script / deleted reads detect GroupDeletedError', async () => {
   const originalFetch = globalThis.fetch;
   const sequence: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -613,30 +610,28 @@ test('trashDriveSpreadsheet writes deleted/DELETED marker in JSON before trashin
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.includes('drv-del-marked') && url.includes('alt=media')) {
+    if (url.includes('action=getGroup') && url.includes('drv-del-marked')) {
       return new Response(
         JSON.stringify({
-          format: 'atril-json-v1',
-          type: 'group',
-          name: 'Grupo: Marked.json',
-          deleted: true,
-          status: 'DELETED',
-          songs: [{ id: '1', orden: 1, titulo: 'TEMA', tonoOriginal: 'C', modalidad: 'MAYOR', genero: 'CUMBIA', ritmo: 'CUMBIA', letraConAcordes: '', tonosCantantes: {} }],
-          repertorios: {},
-          ritmosOrder: ['CUMBIA'],
+          ok: true,
+          id: 'drv-del-marked',
+          data: {
+            format: 'atril-json-v1',
+            type: 'group',
+            name: 'Grupo: Marked.json',
+            deleted: true,
+            status: 'DELETED',
+            songs: [{ id: '1', orden: 1, titulo: 'TEMA', tonoOriginal: 'C', modalidad: 'MAYOR', genero: 'CUMBIA', ritmo: 'CUMBIA', letraConAcordes: '', tonosCantantes: {} }],
+            repertorios: {},
+            ritmosOrder: ['CUMBIA'],
+          },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('drv-del-trashed') && url.includes('fields=')) {
-      return new Response(JSON.stringify({ id: 'drv-del-trashed', trashed: true }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    if (url.includes('drv-del-trashed') && url.includes('alt=media')) {
+    if (url.includes('action=getGroup') && url.includes('drv-del-trashed')) {
       return new Response(
-        JSON.stringify({ format: 'atril-json-v1', type: 'group', name: 'Grupo: Old.json', songs: [], repertorios: {}, ritmosOrder: ['CUMBIA'] }),
+        JSON.stringify({ ok: false, deleted: true, status: 'DELETED', httpStatus: 404 }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -968,19 +963,24 @@ test('findOrCreateGroupSpreadsheet ensures anyone/reader permission on pre-exist
   }
 });
 
-test('loadPublicGroupSpreadsheet falls back to Zero-PII Firestore mirror when Drive public API returns 403/404 and throws GroupDeletedError when mirror says DELETED', async () => {
+test('loadPublicGroupSpreadsheet falls back to Zero-PII Firestore mirror when Apps Script lacks getGroup yet, never calls drive/v3 without token, and throws GroupDeletedError when mirror says DELETED', async () => {
   const originalFetch = globalThis.fetch;
   const mirrorGroupId = '1MirrorTestGroupId2026AbCdEfGhIjKl';
   const deletedMirrorId = '1DeletedMirrorId2026AbCdEfGhIjKl';
+  const calledUrls: string[] = [];
 
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
+    calledUrls.push(url);
 
-    if (url.includes('googleapis.com/drive/v3')) {
-      return new Response('Forbidden', { status: 403 });
+    if (url.includes('script.google.com') && url.includes('action=getGroup')) {
+      return new Response(
+        JSON.stringify({ ok: true, service: 'ATRIL Licencias', status: 'ready' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
     }
 
     if (url.includes(`/shared_groups/${mirrorGroupId}/meta/main`)) {
@@ -1053,11 +1053,19 @@ test('loadPublicGroupSpreadsheet falls back to Zero-PII Firestore mirror when Dr
     assert.equal(res.title, 'Grupo: Banda Mirror.json');
     assert.equal(res.snapshot.songs.length, 1);
     assert.equal(res.snapshot.songs[0].titulo, 'TEMA DESDE ESPEJO');
+    assert.equal(
+      calledUrls.some((u) => u.includes('googleapis.com/drive/v3')),
+      false
+    );
 
+    // Subsequent call after legacy Apps Script detection skips Apps Script without extra call
+    const gasCountBefore = calledUrls.filter((u) => u.includes('script.google.com')).length;
     await assert.rejects(
       () => loadPublicGroupSpreadsheet(deletedMirrorId, null, { forceRefresh: true }),
       (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
     );
+    const gasCountAfter = calledUrls.filter((u) => u.includes('script.google.com')).length;
+    assert.equal(gasCountAfter, gasCountBefore);
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();
@@ -1065,10 +1073,12 @@ test('loadPublicGroupSpreadsheet falls back to Zero-PII Firestore mirror when Dr
   }
 });
 
-test('loadPublicGroupSpreadsheet ignores invalid/non-owner tokens, avoids bad Authorization headers, and falls back to public JSON when private Drive returns 403/404', async () => {
+test('loadPublicGroupSpreadsheet halts repeated loops on 403 Forbidden, ignores malformed tokens, and falls back from non-owner Drive 404 to Apps Script getGroup', async () => {
   const originalFetch = globalThis.fetch;
   const authHeadersSeen: Array<{ url: string; auth: string | null }> = [];
+  let forbiddenCalls = 0;
   const groupId = '1NonOwnerSharedGroup2026AbCdEfGhIj';
+  const forbiddenId = '1ForbiddenGroupId2026AbCdEfGhIjKl';
 
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
@@ -1084,37 +1094,46 @@ test('loadPublicGroupSpreadsheet ignores invalid/non-owner tokens, avoids bad Au
       return new Response('Not Found for non-owner drive.file token', { status: 404 });
     }
 
-    if (url.includes(`drive/v3/files/${groupId}`) && url.includes('alt=media')) {
+    if (url.includes('script.google.com') && url.includes(`fileId=${forbiddenId}`)) {
+      forbiddenCalls += 1;
       return new Response(
         JSON.stringify({
-          format: 'atril-json-v1',
-          type: 'group',
-          name: 'Grupo: Banda Publica.json',
-          songs: [
-            {
-              id: '1',
-              orden: 1,
-              titulo: 'CANCION COMPARTIDA OK',
-              tonoOriginal: 'Am',
-              modalidad: 'MENOR',
-              genero: 'FOLKLORE',
-              ritmo: 'MORENADA',
-              letraConAcordes: '[Am]Listo',
-              tonosCantantes: {},
-            },
-          ],
-          repertorios: {},
-          ritmosOrder: ['MORENADA'],
+          ok: false,
+          status: 'FORBIDDEN',
+          httpStatus: 403,
+          reason: 'No tienes permiso para acceder a este grupo (403).',
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes(`drive/v3/files/${groupId}`) && url.includes('fields=')) {
+
+    if (url.includes('script.google.com') && url.includes(`fileId=${groupId}`)) {
       return new Response(
         JSON.stringify({
+          ok: true,
           id: groupId,
-          name: 'Grupo: Banda Publica.json',
-          trashed: false,
+          title: 'Grupo: Banda Publica.json',
+          status: 'ACTIVE',
+          data: {
+            format: 'atril-json-v1',
+            type: 'group',
+            name: 'Grupo: Banda Publica.json',
+            songs: [
+              {
+                id: '1',
+                orden: 1,
+                titulo: 'CANCION COMPARTIDA OK',
+                tonoOriginal: 'Am',
+                modalidad: 'MENOR',
+                genero: 'FOLKLORE',
+                ritmo: 'MORENADA',
+                letraConAcordes: '[Am]Listo',
+                tonosCantantes: {},
+              },
+            ],
+            repertorios: {},
+            ritmosOrder: ['MORENADA'],
+          },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
@@ -1135,7 +1154,7 @@ test('loadPublicGroupSpreadsheet ignores invalid/non-owner tokens, avoids bad Au
     );
 
     // 2) Even if caller passes a valid non-owner token with preferOwnerFirst: true (which gets 404 from drive.file),
-    // loadPublicGroupSpreadsheet must cleanly fall back to public anyone/reader JSON instead of throwing GroupDeletedError.
+    // loadPublicGroupSpreadsheet must cleanly fall back to Apps Script getGroup without throwing GroupDeletedError.
     authHeadersSeen.length = 0;
     invalidateSpreadsheetCache(groupId);
     const fromNonOwner = await loadPublicGroupSpreadsheet(groupId, 'other-user-token', {
@@ -1145,6 +1164,20 @@ test('loadPublicGroupSpreadsheet ignores invalid/non-owner tokens, avoids bad Au
     });
     assert.equal(fromNonOwner.title, 'Grupo: Banda Publica.json');
     assert.equal(fromNonOwner.snapshot.songs[0].titulo, 'CANCION COMPARTIDA OK');
+
+    // 3) On 403 Forbidden, subsequent automatic calls halt immediately without repeating network fetches
+    await assert.rejects(
+      () => loadPublicGroupSpreadsheet(forbiddenId, null, { forceRefresh: true }),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 403
+    );
+    const callsAfterFirst403 = forbiddenCalls;
+    assert.equal(callsAfterFirst403, 1);
+
+    await assert.rejects(
+      () => loadPublicGroupSpreadsheet(forbiddenId, null, { forceRefresh: true }),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 403
+    );
+    assert.equal(forbiddenCalls, callsAfterFirst403);
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();

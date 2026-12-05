@@ -417,10 +417,94 @@ function processSetGroupDeviceStatus_(params) {
   }
 }
 
+function processGetGroup_(params) {
+  var fileId = String(
+    (params && (params.fileId || params.spreadsheetId || params.groupId || params.id)) || ''
+  ).trim();
+  if (!fileId) {
+    return {
+      ok: false,
+      status: 'ERROR',
+      httpStatus: 400,
+      reason: 'Falta fileId para leer el grupo.',
+    };
+  }
+
+  try {
+    var file = DriveApp.getFileById(fileId);
+    if (file.isTrashed()) {
+      return {
+        ok: false,
+        deleted: true,
+        status: 'DELETED',
+        httpStatus: 404,
+        reason: 'El administrador eliminó este grupo.',
+      };
+    }
+
+    var rawText = file.getBlob().getDataAsString('UTF-8');
+    var parsed = JSON.parse(rawText);
+    var topDeleted = Boolean(parsed && parsed.deleted);
+    var topStatus = String((parsed && parsed.status) || '').trim().toUpperCase();
+    var accessDeleted = Boolean(
+      parsed &&
+        parsed.groupAccess &&
+        (parsed.groupAccess.deleted ||
+          String(parsed.groupAccess.status || '').trim().toUpperCase() === 'DELETED')
+    );
+
+    if (topDeleted || topStatus === 'DELETED' || accessDeleted) {
+      return {
+        ok: false,
+        deleted: true,
+        status: 'DELETED',
+        httpStatus: 404,
+        reason: 'El administrador eliminó este grupo.',
+      };
+    }
+
+    return {
+      ok: true,
+      id: file.getId(),
+      title: file.getName(),
+      name: file.getName(),
+      status: 'ACTIVE',
+      data: parsed,
+    };
+  } catch (err) {
+    var msg = String(err || '');
+    var lower = msg.toLowerCase();
+    var isNotFound =
+      lower.indexOf('no item with the given id') !== -1 ||
+      lower.indexOf('not found') !== -1 ||
+      lower.indexOf('deleted') !== -1;
+    var isForbidden =
+      lower.indexOf('permission') !== -1 ||
+      lower.indexOf('access') !== -1 ||
+      lower.indexOf('denied') !== -1 ||
+      lower.indexOf('authorization') !== -1;
+
+    return {
+      ok: false,
+      deleted: isNotFound,
+      status: isNotFound ? 'NOT_FOUND' : isForbidden ? 'FORBIDDEN' : 'ERROR',
+      httpStatus: isNotFound ? 404 : isForbidden ? 403 : 500,
+      reason: isNotFound
+        ? 'El archivo del grupo no existe o fue eliminado.'
+        : isForbidden
+          ? 'No tienes permiso para acceder a este grupo en Drive (403).'
+          : 'Error al leer el archivo del grupo: ' + msg,
+    };
+  }
+}
+
 function doGet(e) {
   var params = (e && e.parameter) || {};
   var action = String(params.action || '').trim();
 
+  if (action === 'getGroup') {
+    return buildJsonResponse_(processGetGroup_(params));
+  }
   if (action === 'registerGroupJoin') {
     return buildJsonResponse_(processRegisterGroupJoin_(params));
   }
@@ -458,6 +542,9 @@ function doPost(e) {
   }
 
   var action = String(body.action || '').trim();
+  if (action === 'getGroup') {
+    return buildJsonResponse_(processGetGroup_(body));
+  }
   if (action === 'registerGroupJoin') {
     return buildJsonResponse_(processRegisterGroupJoin_(body));
   }
@@ -478,3 +565,4 @@ function doPost(e) {
     reason: 'Acción no reconocida en el servicio de licencias: ' + action,
   });
 }
+
