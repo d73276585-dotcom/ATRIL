@@ -9,16 +9,13 @@ export const ADMIN_WHATSAPP_NUMBER = DEFAULT_SUPPORT_PHONE_DIGITS;
 
 export function buildWhatsAppActivationUrl(
   deviceCode: string,
-  userEmail?: string | null,
+  _userEmail?: string | null,
   supportPhone?: string | null
 ): string {
   const cleanCode = deviceCode.trim();
-  const cleanEmail = (userEmail || '').trim().toLowerCase();
   const targetDigits =
     normalizeSupportPhoneDigits(supportPhone) ?? getCachedSupportPhone().digits;
-  const message = cleanEmail
-    ? `Hola, solicito activar mi dispositivo en Atril. Correo: ${cleanEmail} | Mi código es: ${cleanCode}`
-    : `Hola, solicito activar mi dispositivo en Atril. Mi código es: ${cleanCode}`;
+  const message = `Hola, solicito activar mi dispositivo en Atril. Mi código es: ${cleanCode}`;
   return `https://wa.me/${targetDigits}?text=${encodeURIComponent(message)}`;
 }
 

@@ -27,12 +27,13 @@ function makeSong(id: string, orden: number, tonosCantantes: Record<string, stri
   };
 }
 
-test('buildWhatsAppActivationUrl targets +591 64117161 by default and honors dynamic supportPhone', () => {
+test('buildWhatsAppActivationUrl targets +591 64117161 by default, honors dynamic supportPhone, and omits user email', () => {
   const url = buildWhatsAppActivationUrl('ATR-ABC123-XYZ9-12');
   assert.ok(url.startsWith('https://wa.me/59164117161?text='));
   const decoded = decodeURIComponent(url.split('?text=')[1]);
   assert.ok(decoded.includes('ATR-ABC123-XYZ9-12'));
   assert.ok(decoded.includes('Atril'));
+  assert.equal(decoded.includes('Correo:'), false);
 
   const dynamicUrl = buildWhatsAppActivationUrl(
     'ATR-ABC123-XYZ9-12',
@@ -40,6 +41,10 @@ test('buildWhatsAppActivationUrl targets +591 64117161 by default and honors dyn
     '+591 77788899'
   );
   assert.ok(dynamicUrl.startsWith('https://wa.me/59177788899?text='));
+  const dynamicDecoded = decodeURIComponent(dynamicUrl.split('?text=')[1]);
+  assert.ok(dynamicDecoded.includes('ATR-ABC123-XYZ9-12'));
+  assert.equal(dynamicDecoded.includes('user@example.com'), false);
+  assert.equal(dynamicDecoded.includes('Correo:'), false);
 });
 
 test('getNextSongCorrelativeMeta assigns sequential 1, 2, 3 IDs and orden', () => {

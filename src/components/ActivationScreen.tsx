@@ -61,7 +61,7 @@ export function ActivationScreen({
     }
   };
 
-  const whatsappHref = buildWhatsAppActivationUrl(generatedCode, userEmail, supportPhone);
+  const whatsappHref = buildWhatsAppActivationUrl(generatedCode, undefined, supportPhone);
 
   const handleVerify = async () => {
     setErrorMsg(null);

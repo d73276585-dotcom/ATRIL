@@ -1,4 +1,3 @@
-import firebaseConfig from '../../firebase-applet-config.json';
 import {
   clearCachedDriveToken,
   clearDriveLinkFlags,
@@ -33,10 +32,11 @@ export type User = AtrilGoogleUser;
 
 const GIS_USER_STORAGE_KEY = 'atril_gis_auth_user_v1';
 const DRIVE_TOKEN_STORAGE_KEY = 'atril_drive_session_token_v1';
+const DEFAULT_GOOGLE_OAUTH_CLIENT_ID =
+  '969153540084-n2d0icr933jc4ivkrm8b064evp2rdk4g.apps.googleusercontent.com';
 const GOOGLE_CLIENT_ID = (
   import.meta.env?.VITE_GOOGLE_CLIENT_ID ||
-  firebaseConfig.oAuthClientId ||
-  ''
+  DEFAULT_GOOGLE_OAUTH_CLIENT_ID
 ).trim();
 
 interface GisTokenResponse {

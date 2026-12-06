@@ -963,10 +963,9 @@ test('findOrCreateGroupSpreadsheet ensures anyone/reader permission on pre-exist
   }
 });
 
-test('loadPublicGroupSpreadsheet falls back to Zero-PII Firestore mirror when Apps Script lacks getGroup yet, never calls drive/v3 without token, and throws GroupDeletedError when mirror says DELETED', async () => {
+test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v3 without token and halts cleanly when Apps Script lacks getGroup', async () => {
   const originalFetch = globalThis.fetch;
-  const mirrorGroupId = '1MirrorTestGroupId2026AbCdEfGhIjKl';
-  const deletedMirrorId = '1DeletedMirrorId2026AbCdEfGhIjKl';
+  const legacyGroupId = '1LegacyAppsScriptId2026AbCdEfGhIjKl';
   const calledUrls: string[] = [];
 
   resetSheetsRateLimitState();
@@ -983,89 +982,35 @@ test('loadPublicGroupSpreadsheet falls back to Zero-PII Firestore mirror when Ap
       );
     }
 
-    if (url.includes(`/shared_groups/${mirrorGroupId}/meta/main`)) {
-      return new Response(
-        JSON.stringify({
-          fields: {
-            groupId: { stringValue: mirrorGroupId },
-            title: { stringValue: 'Grupo: Banda Mirror.json' },
-            status: { stringValue: 'ACTIVE' },
-            restrictedToMembers: { booleanValue: false },
-            ritmosOrder: { arrayValue: { values: [{ stringValue: 'CUMBIA' }] } },
-            songIds: { arrayValue: { values: [{ stringValue: '1' }] } },
-            repertoireIds: { arrayValue: {} },
-            blockedDeviceIds: { arrayValue: {} },
-          },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-
-    if (url.includes(`/shared_groups/${mirrorGroupId}:runQuery`)) {
-      return new Response(
-        JSON.stringify([
-          {
-            document: {
-              fields: {
-                groupId: { stringValue: mirrorGroupId },
-                id: { stringValue: '1' },
-                orden: { integerValue: '1' },
-                titulo: { stringValue: 'TEMA DESDE ESPEJO' },
-                tonoOriginal: { stringValue: 'D' },
-                modalidad: { stringValue: 'MAYOR' },
-                genero: { stringValue: 'CUMBIA' },
-                ritmo: { stringValue: 'CUMBIA' },
-                letraConAcordes: { stringValue: '[D]Vivo' },
-                tonosCantantes: { mapValue: { fields: {} } },
-              },
-            },
-          },
-        ]),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-
-    if (url.includes(`/shared_groups/${deletedMirrorId}/meta/main`)) {
-      return new Response(
-        JSON.stringify({
-          fields: {
-            groupId: { stringValue: deletedMirrorId },
-            title: { stringValue: 'Grupo Eliminado' },
-            status: { stringValue: 'DELETED' },
-            restrictedToMembers: { booleanValue: false },
-            ritmosOrder: { arrayValue: {} },
-            songIds: { arrayValue: {} },
-            repertoireIds: { arrayValue: {} },
-            blockedDeviceIds: { arrayValue: {} },
-          },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-
     return new Response('', { status: 404 });
   }) as typeof fetch;
 
   try {
-    const res = await loadPublicGroupSpreadsheet(mirrorGroupId, null, {
-      forceRefresh: true,
-    });
-    assert.equal(res.title, 'Grupo: Banda Mirror.json');
-    assert.equal(res.snapshot.songs.length, 1);
-    assert.equal(res.snapshot.songs[0].titulo, 'TEMA DESDE ESPEJO');
+    await assert.rejects(
+      () => loadPublicGroupSpreadsheet(legacyGroupId, null, { forceRefresh: true }),
+      (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
+    );
+    assert.equal(
+      calledUrls.some((u) => u.includes('firestore.googleapis.com')),
+      false
+    );
     assert.equal(
       calledUrls.some((u) => u.includes('googleapis.com/drive/v3')),
       false
     );
 
-    // Subsequent call after legacy Apps Script detection skips Apps Script without extra call
+    // Subsequent call after legacy Apps Script detection does not spam Apps Script or Firestore
     const gasCountBefore = calledUrls.filter((u) => u.includes('script.google.com')).length;
     await assert.rejects(
-      () => loadPublicGroupSpreadsheet(deletedMirrorId, null, { forceRefresh: true }),
+      () => loadPublicGroupSpreadsheet('1AnotherGroupId2026AbCdEfGhIjKlMn', null, { forceRefresh: true }),
       (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
     );
     const gasCountAfter = calledUrls.filter((u) => u.includes('script.google.com')).length;
     assert.equal(gasCountAfter, gasCountBefore);
+    assert.equal(
+      calledUrls.some((u) => u.includes('firestore.googleapis.com')),
+      false
+    );
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();

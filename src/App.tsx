@@ -18,15 +18,6 @@ import {
   verifyLicenseViaAppsScript,
 } from './services/googleSheetsPublic';
 import {
-  listGroupJoinsFromSharedStore,
-  registerGroupJoinInSharedStore,
-  syncGroupDeviceStatusInSharedStore,
-} from './services/groupPresence';
-import {
-  markSharedGroupDeletedInStore,
-  publishSharedGroupToStore,
-} from './services/sharedGroupStore';
-import {
   isGroupNavStorageKey,
   startSingleTabGuard,
 } from './utils/groupNavChannel';
@@ -57,7 +48,6 @@ import {
   addPendingTrashGroupId,
   clearActivationRecord,
   clearLocalTabDriveTokenCache,
-  enqueuePendingGroupJoin,
   getBoundGoogleAccount,
   getOrCreateDeviceIdentity,
   getPendingSyncGroupIds,
@@ -70,7 +60,6 @@ import {
   loadJoinedGroups,
   loadMemberDisplayName,
   loadOwnedGroupsCache,
-  loadPendingGroupJoins,
   loadPendingTrashGroupIds,
   loadPersonalCache,
   loadSavedActivation,
@@ -78,7 +67,6 @@ import {
   refreshWorkspaceCacheFromLocalStorage,
   removeGroupCache,
   removeJoinedGroup,
-  removePendingGroupJoin,
   removePendingTrashGroupId,
   saveActivationRecord,
   saveBoundGoogleAccount,
@@ -1389,55 +1377,6 @@ export default function App() {
         return { allowed: true, entry };
       }
 
-      if (!options?.skipRemote) {
-        const isOfflineNow =
-          typeof navigator !== 'undefined' && navigator.onLine === false;
-        if (isOfflineNow) {
-          enqueuePendingGroupJoin({
-            spreadsheetId: sheetId,
-            deviceId: cleanDevId,
-            name: cleanName,
-            ...(cleanEmail ? { email: cleanEmail } : {}),
-            joinedAt: entry.joinedAt,
-            lastSeenAt: entry.lastSeenAt,
-          });
-        } else {
-          const sharedRes = await registerGroupJoinInSharedStore({
-            spreadsheetId: sheetId,
-            deviceId: cleanDevId,
-            name: cleanName,
-            joinedAt: entry.joinedAt,
-            lastSeenAt: entry.lastSeenAt,
-          });
-          if (!sharedRes.allowed) {
-            return {
-              allowed: false,
-              reason:
-                sharedRes.reason ??
-                'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.',
-            };
-          }
-          if (sharedRes.ok) {
-            removePendingGroupJoin(sheetId, cleanDevId);
-            if (sharedRes.entry) {
-              entry = {
-                ...sharedRes.entry,
-                ...(cleanEmail ? { email: cleanEmail } : {}),
-              };
-            }
-          } else if (sharedRes.transientFailure) {
-            enqueuePendingGroupJoin({
-              spreadsheetId: sheetId,
-              deviceId: cleanDevId,
-              name: cleanName,
-              ...(cleanEmail ? { email: cleanEmail } : {}),
-              joinedAt: entry.joinedAt,
-              lastSeenAt: entry.lastSeenAt,
-            });
-          }
-        }
-      }
-
       const latestCached = loadGroupCache(sheetId);
       const baseSnap = latestCached?.snapshot ?? options?.snapshot;
       if (baseSnap) {
@@ -1463,56 +1402,6 @@ export default function App() {
     },
     []
   );
-
-  const flushPendingGroupJoins = useCallback(async () => {
-    if (isTabSupersededRef.current) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    const pending = loadPendingGroupJoins();
-    if (pending.length === 0) return;
-
-    for (const item of pending) {
-      if (isTabSupersededRef.current) return;
-      if (isLocalPendingGroupId(item.spreadsheetId)) {
-        removePendingGroupJoin(item.spreadsheetId, item.deviceId);
-        continue;
-      }
-      const res = await registerGroupJoinInSharedStore(item);
-      if (!res.allowed) {
-        removePendingGroupJoin(item.spreadsheetId, item.deviceId);
-        const existingCache = loadGroupCache(item.spreadsheetId);
-        if (existingCache) {
-          saveGroupCache(item.spreadsheetId, {
-            ...existingCache,
-            lastAccessBlocked: true,
-          });
-        }
-        const activeSess = sessionRef.current;
-        if (
-          activeSess?.mode === 'join-group' &&
-          activeSess.spreadsheetId === item.spreadsheetId
-        ) {
-          const blockedMsg =
-            res.reason ??
-            'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.';
-          const fallback = getFallbackStageForAuthState();
-          activeWorkspaceKeyRef.current = '';
-          setShareModalOpen(false);
-          setTrashSummaryModalOpen(false);
-          setSession(null);
-          setStage(fallback);
-          if (fallback === 'hub') {
-            setHubError(blockedMsg);
-          } else if (fallback === 'activation') {
-            setActivationNotice(blockedMsg);
-          } else {
-            setAuthError(blockedMsg);
-          }
-        }
-      } else if (res.ok) {
-        removePendingGroupJoin(item.spreadsheetId, item.deviceId);
-      }
-    }
-  }, [getFallbackStageForAuthState]);
 
   // Initialize device identity, activation check, permanent bound Google account, URL params (?grupo= / ?autostart=1)
   useEffect(() => {
@@ -2528,13 +2417,6 @@ export default function App() {
           lastSyncedAt: nowPromoIso,
           pendingSync: false,
         });
-        if (!params.snapshot.groupAccess?.deleted && params.snapshot.groupAccess?.status !== 'DELETED') {
-          void publishSharedGroupToStore({
-            groupId: mappedId,
-            title: cleanName,
-            snapshot: params.snapshot,
-          });
-        }
         return {
           sheet: existingSheet,
           resolvedSnapshot: params.snapshot,
@@ -2567,13 +2449,6 @@ export default function App() {
           lastSyncedAt: nowInFlightIso,
           pendingSync: false,
         });
-        if (!params.snapshot.groupAccess?.deleted && params.snapshot.groupAccess?.status !== 'DELETED') {
-          void publishSharedGroupToStore({
-            groupId: sheet.id,
-            title: cleanName,
-            snapshot: params.snapshot,
-          });
-        }
         return { sheet, resolvedSnapshot: params.snapshot, isPublicReadOnly: isPublic };
       }
 
@@ -2672,7 +2547,6 @@ export default function App() {
         ) {
           deletedGroupIdsRef.current.add(sheet.id);
           addPendingTrashGroupId(sheet.id);
-          void markSharedGroupDeletedInStore(sheet.id);
           void trashDriveSpreadsheet(params.token, sheet.id)
             .then(() => removePendingTrashGroupId(sheet.id))
             .catch(() => {});
@@ -2691,13 +2565,6 @@ export default function App() {
           lastSyncedAt: promoSyncIso,
           pendingSync: false,
         });
-        if (!resolvedSnapshot.groupAccess?.deleted && resolvedSnapshot.groupAccess?.status !== 'DELETED') {
-          void publishSharedGroupToStore({
-            groupId: sheet.id,
-            title: cleanName,
-            snapshot: resolvedSnapshot,
-          });
-        }
 
         const trashBlocked = new Set([
           ...deletedGroupIdsRef.current,
@@ -2769,7 +2636,6 @@ export default function App() {
         }
         try {
           await trashDriveSpreadsheet(token, trashId);
-          void markSharedGroupDeletedInStore(trashId);
           removePendingTrashGroupId(trashId);
           remainingTrashIds.add(trashId);
         } catch (err) {
@@ -3072,17 +2938,6 @@ export default function App() {
             lastSyncedAt: groupSyncIso,
             pendingSync: false,
           });
-          if (
-            (pushG || syncAllCachedGroups) &&
-            !mergedG.groupAccess?.deleted &&
-            mergedG.groupAccess?.status !== 'DELETED'
-          ) {
-            void publishSharedGroupToStore({
-              groupId: g.id,
-              title: groupTitle,
-              snapshot: mergedG,
-            });
-          }
         } catch (err) {
           if (err instanceof GoogleWorkspaceError && err.status === 401) {
             invalidateAccessToken();
@@ -3793,13 +3648,6 @@ export default function App() {
             lastSyncedAt: nowIso,
             pendingSync: false,
           });
-          if (!mergedWithAccess.groupAccess?.deleted && mergedWithAccess.groupAccess?.status !== 'DELETED') {
-            void publishSharedGroupToStore({
-              groupId: sheet.id,
-              title: cleanName,
-              snapshot: mergedWithAccess,
-            });
-          }
 
           enterGroupWorkspace(
             mergedWithAccess,
@@ -4477,13 +4325,6 @@ export default function App() {
             resolvedSnapshot,
             syncedNow
           );
-          if (!resolvedSnapshot.groupAccess?.deleted && resolvedSnapshot.groupAccess?.status !== 'DELETED') {
-            void publishSharedGroupToStore({
-              groupId: sheet.id,
-              title: targetSession.workspaceName,
-              snapshot: resolvedSnapshot,
-            });
-          }
         } else {
           await saveSpreadsheetSnapshot(tok, effectiveId, nextSnapshot, deletedSongBackup);
           let isPublicReadOnly = Boolean(targetSession.isPublicReadOnly);
@@ -4521,13 +4362,6 @@ export default function App() {
             nextSnapshot,
             syncedNow
           );
-          if (!nextSnapshot.groupAccess?.deleted && nextSnapshot.groupAccess?.status !== 'DELETED') {
-            void publishSharedGroupToStore({
-              groupId: effectiveId,
-              title: targetSession.workspaceName,
-              snapshot: nextSnapshot,
-            });
-          }
         }
       }
     };
@@ -4863,7 +4697,6 @@ export default function App() {
       }
       return;
     }
-    void flushPendingGroupJoins().catch(() => {});
     if (stage !== 'hub' && stage !== 'workspace') return;
     if (autoSync401RetriedRef.current) return;
     reconnectRetryAttemptRef.current = 0;
@@ -4872,7 +4705,7 @@ export default function App() {
       hasRefreshedHubFromDriveRef.current = true;
     }
     void runAutoBackgroundSync(shouldForceHub).catch(() => {});
-  }, [isTabSuperseded, isOnline, hasAccessToken, stage, runAutoBackgroundSync, flushPendingGroupJoins]);
+  }, [isTabSuperseded, isOnline, hasAccessToken, stage, runAutoBackgroundSync]);
 
   useEffect(() => {
     if (stage !== 'workspace') {
@@ -5345,13 +5178,6 @@ export default function App() {
               lastSyncedAt: groupSyncIso,
               pendingSync: false,
             });
-            if (!merged.groupAccess?.deleted && merged.groupAccess?.status !== 'DELETED') {
-              void publishSharedGroupToStore({
-                groupId: activeId,
-                title: groupTitle,
-                snapshot: merged,
-              });
-            }
           }
           const refreshedGroupCache = loadGroupCache(activeId);
           if (refreshedGroupCache) {
@@ -5881,39 +5707,27 @@ export default function App() {
 
           let cloudAccess: GroupAccessConfig | undefined;
           let cloudSnap: AtrilRepertoireSnapshot | undefined;
-          let sharedJoined: GroupDeviceEntry[] | undefined;
-          let sharedBlocked: GroupDeviceEntry[] | undefined;
 
-          if (!isLocalPendingGroupId(targetId) && isOnline) {
-            const canHitSheets = Boolean(tok) && !getSheetsRateLimitState().isCoolingDown;
-            const [sharedRes, sheetAccessRes] = await Promise.all([
-              listGroupJoinsFromSharedStore(targetId, {
-                forceRefresh,
-                minIntervalMs: forceRefresh ? 0 : 3_000,
-              }).catch(() => null),
-              canHitSheets && tok
-                ? forceRefresh
-                  ? loadSpreadsheetSnapshot(tok, targetId, { forceRefresh: true })
-                      .then((res) => {
-                        cloudSnap = res.snapshot;
-                        return res.snapshot.groupAccess;
-                      })
-                      .catch(() => undefined)
-                  : loadGroupAccessFromSheet(tok, targetId, {
-                      forceRefresh: true,
-                      minIntervalMs: 12_000,
+          if (!isLocalPendingGroupId(targetId) && isOnline && tok) {
+            const canHitDrive = !getSheetsRateLimitState().isCoolingDown;
+            if (canHitDrive) {
+              const sheetAccessRes = forceRefresh
+                ? await loadSpreadsheetSnapshot(tok, targetId, { forceRefresh: true })
+                    .then((res) => {
+                      cloudSnap = res.snapshot;
+                      return res.snapshot.groupAccess;
                     })
-                      .then((res) => res.groupAccess)
-                      .catch(() => undefined)
-                : Promise.resolve(undefined),
-            ]);
+                    .catch(() => undefined)
+                : await loadGroupAccessFromSheet(tok, targetId, {
+                    forceRefresh: true,
+                    minIntervalMs: 12_000,
+                  })
+                    .then((res) => res.groupAccess)
+                    .catch(() => undefined);
 
-            if (sharedRes) {
-              sharedJoined = sharedRes.joinedDevices;
-              sharedBlocked = sharedRes.blockedDevices;
-            }
-            if (sheetAccessRes) {
-              cloudAccess = sheetAccessRes;
+              if (sheetAccessRes) {
+                cloudAccess = sheetAccessRes;
+              }
             }
           }
 
@@ -5922,17 +5736,8 @@ export default function App() {
             cached?.snapshot.groupAccess?.blockedDevices ??
             currentAccess.blockedDevices ??
             [];
-          const activeInSharedSet = new Set(
-            (sharedJoined ?? []).map((d) => d.deviceId.trim().toUpperCase())
-          );
           const mergedBlockedMap = new Map<string, GroupDeviceEntry>();
           for (const b of baseBlocked) {
-            const id = b.deviceId.trim().toUpperCase();
-            if (id && !activeInSharedSet.has(id)) {
-              mergedBlockedMap.set(id, { ...b, deviceId: id });
-            }
-          }
-          for (const b of sharedBlocked ?? []) {
             const id = b.deviceId.trim().toUpperCase();
             if (id) {
               mergedBlockedMap.set(id, { ...b, deviceId: id });
@@ -5959,7 +5764,6 @@ export default function App() {
           const mergedJoined = excludeOwnerEntriesFromJoinedDevices(
             mergeJoinedDeviceLists(
               [
-                sharedJoined,
                 cloudAccess?.joinedDevices,
                 cached?.snapshot.groupAccess?.joinedDevices,
                 currentAccess.joinedDevices,
@@ -6084,11 +5888,6 @@ export default function App() {
           trash,
         };
         await syncSnapshotToDrive(nextSnap);
-        void publishSharedGroupToStore({
-          groupId: session.spreadsheetId,
-          title: session.workspaceName,
-          snapshot: nextSnap,
-        });
         setSession((prev) => (prev ? { ...prev, isPublicReadOnly: true } : prev));
       }
       setGroupAccess(nextAccess);
@@ -6139,28 +5938,7 @@ export default function App() {
             groupAccess: nextAccess,
             trash,
           };
-          const sharedStatusPromise =
-            !session.isDemo &&
-            session.spreadsheetId &&
-            !isLocalPendingGroupId(session.spreadsheetId)
-              ? Promise.allSettled([
-                  syncGroupDeviceStatusInSharedStore({
-                    spreadsheetId: session.spreadsheetId,
-                    deviceId: device.deviceId,
-                    name: device.name,
-                    status: 'BLOCKED',
-                  }),
-                  publishSharedGroupToStore({
-                    groupId: session.spreadsheetId,
-                    title: session.workspaceName,
-                    snapshot: nextSnap,
-                  }),
-                ])
-              : Promise.resolve();
-          await Promise.allSettled([
-            syncSnapshotToCloud(session, nextSnap),
-            sharedStatusPromise,
-          ]);
+          await syncSnapshotToCloud(session, nextSnap);
           setConfirmDialog((d) => ({ ...d, isOpen: false }));
         } finally {
           setIsConfirmBusy(false);
@@ -6207,19 +5985,6 @@ export default function App() {
       groupAccess: nextAccess,
       trash,
     };
-    if (!session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
-      await syncGroupDeviceStatusInSharedStore({
-        spreadsheetId: session.spreadsheetId,
-        deviceId: device.deviceId,
-        name: device.name,
-        status: 'ACTIVE',
-      }).catch(() => false);
-      void publishSharedGroupToStore({
-        groupId: session.spreadsheetId,
-        title: session.workspaceName,
-        snapshot: nextSnap,
-      });
-    }
     queueBackgroundSync(nextSnap);
   };
 
@@ -6310,9 +6075,8 @@ export default function App() {
         setStage('hub');
         setConfirmDialog((d) => ({ ...d, isOpen: false }));
 
-        // Background Drive trash + shared mirror tombstoning strictly without popups / COOP calls
+        // Background Drive trash strictly without popups / COOP calls
         if (isDriveGroup) {
-          void markSharedGroupDeletedInStore(targetId);
           void (async () => {
             const isOfflineNow =
               typeof navigator !== 'undefined' && navigator.onLine === false;

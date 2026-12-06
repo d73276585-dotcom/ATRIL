@@ -13,7 +13,6 @@ import {
 } from '../data/seedRepertoire';
 import { formatGroupDisplayName, GAS_WEB_APP_URL } from '../utils/activation';
 import { sortSongsCorrelative } from '../utils/correlativeOrder';
-import { fetchSharedGroupFromStore } from './sharedGroupStore';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
@@ -1712,7 +1711,7 @@ export async function loadPublicGroupSpreadsheet(
         if (err instanceof GoogleWorkspaceError && err.status === 429) {
           throw err;
         }
-        // Fall through to CORS-enabled Apps Script getGroup & Firestore mirror
+        // Fall through to CORS-enabled Apps Script getGroup
       }
     }
 
@@ -1728,14 +1727,9 @@ export async function loadPublicGroupSpreadsheet(
 
     const cacheBust = Boolean(options?.forceRefresh);
 
-    // 2) Guest / Read-only mode: read via Google Apps Script (?action=getGroup) AND Zero-PII Firestore mirror.
-    // Never make unauthenticated calls to https://www.googleapis.com/drive/v3/files (which trigger 403 Forbidden loops).
-    const [gasRes, mirror] = await Promise.all([
-      fetchGroupFromAppsScript(cleanId, cacheBust),
-      fetchSharedGroupFromStore(cleanId, {
-        forceRefresh: options?.forceRefresh,
-      }).catch(() => null),
-    ]);
+    // 2) Guest / Read-only mode: read strictly via Google Apps Script (?action=getGroup) reading Drive JSON.
+    // Never call Cloud Firestore or unauthenticated drive/v3/files (which trigger 403 Forbidden loops).
+    const gasRes = await fetchGroupFromAppsScript(cleanId, cacheBust);
 
     if (gasRes.kind === 'rate_limited') {
       const waitMs = gasRes.retryAfterMs ?? getSheetsRateLimitState().remainingMs;
@@ -1745,13 +1739,6 @@ export async function loadPublicGroupSpreadsheet(
         429,
         waitMs
       );
-    }
-
-    if (mirror?.status === 'DELETED') {
-      publicGroupMemoryCache.delete(cleanId);
-      const errEntry = { status: 404 as const, message: 'El administrador eliminó este grupo.' };
-      haltedPublicGroupErrors.set(cleanId, errEntry);
-      throwHaltedError(errEntry);
     }
 
     if (gasRes.kind === 'deleted') {
@@ -1773,22 +1760,6 @@ export async function loadPublicGroupSpreadsheet(
         ...result,
         deletedSongsBackup: gasRes.parsed.deletedSongsBackup,
         fileType: gasRes.parsed.fileType ?? 'group',
-        fetchedAt: Date.now(),
-      });
-      return result;
-    }
-
-    if (mirror?.status === 'ACTIVE') {
-      publicConsecutive429Count = 0;
-      public429CooldownUntilMs = 0;
-      haltedPublicGroupErrors.delete(cleanId);
-      const result = {
-        title: mirror.title,
-        snapshot: mirror.snapshot,
-      };
-      publicGroupMemoryCache.set(cleanId, {
-        ...result,
-        fileType: 'group',
         fetchedAt: Date.now(),
       });
       return result;
@@ -1830,11 +1801,8 @@ export async function loadPublicGroupSpreadsheet(
       }
     }
 
-    if (mirror?.status === 'RESTRICTED' || gasRes.kind === 'forbidden') {
-      const msg =
-        gasRes.kind === 'forbidden'
-          ? gasRes.reason
-          : 'Este grupo está restringido solo a integrantes autorizados por el administrador.';
+    if (gasRes.kind === 'forbidden') {
+      const msg = gasRes.reason;
       haltedPublicGroupErrors.set(cleanId, { status: 403, message: msg });
       throw new GoogleWorkspaceError(msg, 403);
     }
