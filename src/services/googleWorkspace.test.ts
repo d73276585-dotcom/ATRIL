@@ -1332,3 +1332,101 @@ test('saveSpreadsheetSnapshot restores and caches anyone/reader permission for p
   }
 });
 
+test('loadPublicGroupSpreadsheet uses direct public Drive download fallback when Apps Script getGroup returns FORBIDDEN', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalConsoleError = console.error;
+  const loggedErrors: unknown[][] = [];
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args);
+  };
+
+  const crossAccountId = '1CrossAccountPublicGroup2026AbCdEf';
+  const privateId = '1TrulyPrivateGroup2026AbCdEfGhIjKl';
+  const calledUrls: string[] = [];
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calledUrls.push(url);
+
+    if (url.includes('script.google.com') && url.includes('action=getGroup')) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          status: 'FORBIDDEN',
+          httpStatus: 403,
+          reason: 'No se puede acceder al archivo del grupo en Drive. Verifica que el enlace público esté activo.',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (
+      url.includes('drive.usercontent.google.com/download') &&
+      url.includes(`id=${crossAccountId}`)
+    ) {
+      return new Response(
+        JSON.stringify({
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: CrossAccount.json',
+          songs: [
+            {
+              id: '1',
+              orden: 1,
+              titulo: 'RESPALDO PUBLICO DIRECTO',
+              tonoOriginal: 'G',
+              modalidad: 'MAYOR',
+              genero: 'CUMBIA',
+              ritmo: 'CUMBIA',
+              letraConAcordes: '[G]Funciona',
+              tonosCantantes: {},
+            },
+          ],
+          repertorios: {},
+          ritmosOrder: ['CUMBIA'],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('drive.usercontent.google.com/download') && url.includes(`id=${privateId}`)) {
+      return new Response('<!DOCTYPE html><html><title>Sign in</title></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const recovered = await loadPublicGroupSpreadsheet(crossAccountId, null, {
+      forceRefresh: true,
+    });
+    assert.equal(recovered.title, 'Grupo: CrossAccount.json');
+    assert.equal(recovered.snapshot.songs[0].titulo, 'RESPALDO PUBLICO DIRECTO');
+    assert.equal(
+      calledUrls.some((u) => u.includes('googleapis.com/drive/v3/files')),
+      false
+    );
+
+    await assert.rejects(
+      () => loadPublicGroupSpreadsheet(privateId, null, { forceRefresh: true }),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 403
+    );
+    assert.equal(
+      loggedErrors.some((args) => JSON.stringify(args).includes(`drive.google.com/file/d/${privateId}/view`)),
+      true
+    );
+  } finally {
+    console.error = originalConsoleError;
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
+

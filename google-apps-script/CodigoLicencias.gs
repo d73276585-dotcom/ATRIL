@@ -417,6 +417,158 @@ function processSetGroupDeviceStatus_(params) {
   }
 }
 
+function extractDriveConfirmDownloadUrl_(htmlText, fileId) {
+  var text = String(htmlText || '');
+  var confirmMatch = text.match(/confirm=([0-9A-Za-z_-]+)/);
+  var uuidMatch = text.match(/name="uuid"\s+value="([^"]+)"/i) || text.match(/uuid=([0-9A-Za-z_-]+)/);
+  if (confirmMatch || uuidMatch) {
+    var url =
+      'https://drive.usercontent.google.com/download?id=' +
+      encodeURIComponent(fileId) +
+      '&export=download&confirm=' +
+      encodeURIComponent(confirmMatch ? confirmMatch[1] : 't');
+    if (uuidMatch) {
+      url += '&uuid=' + encodeURIComponent(uuidMatch[1]);
+    }
+    return url;
+  }
+  return null;
+}
+
+function fetchPublicDriveJsonViaUrlFetch_(fileId) {
+  var candidates = [
+    'https://drive.usercontent.google.com/download?id=' +
+      encodeURIComponent(fileId) +
+      '&export=download&confirm=t',
+    'https://drive.google.com/uc?export=download&id=' + encodeURIComponent(fileId),
+  ];
+
+  var lastStatus = 0;
+  var sawLoginWall = false;
+
+  for (var i = 0; i < candidates.length; i++) {
+    try {
+      var res = UrlFetchApp.fetch(candidates[i], {
+        muteHttpExceptions: true,
+        followRedirects: true,
+      });
+      var code = res.getResponseCode();
+      lastStatus = code;
+      var body = res.getContentText('UTF-8') || '';
+
+      if (code === 200) {
+        var trimmed = body.trim();
+        if (trimmed && (trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[')) {
+          try {
+            var parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === 'object') {
+              return { ok: true, parsed: parsed };
+            }
+          } catch (jsonErr) {
+            // continue checking interstitials
+          }
+        }
+
+        var confirmUrl = extractDriveConfirmDownloadUrl_(body, fileId);
+        if (confirmUrl) {
+          var confirmRes = UrlFetchApp.fetch(confirmUrl, {
+            muteHttpExceptions: true,
+            followRedirects: true,
+          });
+          if (confirmRes.getResponseCode() === 200) {
+            var confirmText = (confirmRes.getContentText('UTF-8') || '').trim();
+            if (confirmText && (confirmText.charAt(0) === '{' || confirmText.charAt(0) === '[')) {
+              try {
+                var parsedConfirm = JSON.parse(confirmText);
+                if (parsedConfirm && typeof parsedConfirm === 'object') {
+                  return { ok: true, parsed: parsedConfirm };
+                }
+              } catch (jsonErr2) {
+                // ignore
+              }
+            }
+          }
+        }
+
+        var lowerBody = body.toLowerCase();
+        if (
+          lowerBody.indexOf('accounts.google.com') !== -1 ||
+          lowerBody.indexOf('servicelogin') !== -1 ||
+          lowerBody.indexOf('request access') !== -1 ||
+          lowerBody.indexOf('solicitar acceso') !== -1 ||
+          lowerBody.indexOf('need access') !== -1
+        ) {
+          sawLoginWall = true;
+        }
+      } else if (code === 401 || code === 403) {
+        sawLoginWall = true;
+      } else if (code === 404) {
+        // Keep checking next URL before declaring 404
+      }
+    } catch (fetchErr) {
+      // Try next public URL
+    }
+  }
+
+  return {
+    ok: false,
+    httpStatus: lastStatus,
+    sawLoginWall: sawLoginWall,
+  };
+}
+
+function buildActiveGroupPayload_(fileId, title, parsed, params, source) {
+  var topDeleted = Boolean(parsed && parsed.deleted);
+  var topStatus = String((parsed && parsed.status) || '').trim().toUpperCase();
+  var accessDeleted = Boolean(
+    parsed &&
+      parsed.groupAccess &&
+      (parsed.groupAccess.deleted ||
+        String(parsed.groupAccess.status || '').trim().toUpperCase() === 'DELETED')
+  );
+
+  if (topDeleted || topStatus === 'DELETED' || accessDeleted) {
+    return {
+      ok: false,
+      deleted: true,
+      status: 'DELETED',
+      httpStatus: 404,
+      reason: 'El administrador eliminó este grupo.',
+    };
+  }
+
+  if (params && params.deviceId) {
+    var joinCheck = processRegisterGroupJoin_({
+      spreadsheetId: fileId,
+      deviceId: params.deviceId,
+      name: params.name,
+      email: params.email,
+    });
+    if (joinCheck && joinCheck.allowed === false) {
+      return {
+        ok: false,
+        deleted: false,
+        status: 'FORBIDDEN',
+        httpStatus: 403,
+        reason:
+          joinCheck.reason ||
+          'Este dispositivo no tiene autorización para acceder a este grupo.',
+      };
+    }
+  }
+
+  var resolvedTitle = String(title || (parsed && parsed.name) || 'Grupo Compartido - Atril').trim();
+  return {
+    ok: true,
+    id: fileId,
+    title: resolvedTitle,
+    name: resolvedTitle,
+    status: 'ACTIVE',
+    source: source || 'driveapp',
+    data: parsed,
+  };
+}
+
 function processGetGroup_(params) {
   var fileId = String(
     (params && (params.fileId || params.spreadsheetId || params.groupId || params.id)) || ''
@@ -430,6 +582,8 @@ function processGetGroup_(params) {
       reason: 'Falta fileId para leer el grupo.',
     };
   }
+
+  var driveViewUrl = 'https://drive.google.com/file/d/' + encodeURIComponent(fileId) + '/view';
 
   try {
     var file = DriveApp.getFileById(fileId);
@@ -445,54 +599,21 @@ function processGetGroup_(params) {
 
     var rawText = file.getBlob().getDataAsString('UTF-8');
     var parsed = JSON.parse(rawText);
-    var topDeleted = Boolean(parsed && parsed.deleted);
-    var topStatus = String((parsed && parsed.status) || '').trim().toUpperCase();
-    var accessDeleted = Boolean(
-      parsed &&
-        parsed.groupAccess &&
-        (parsed.groupAccess.deleted ||
-          String(parsed.groupAccess.status || '').trim().toUpperCase() === 'DELETED')
-    );
-
-    if (topDeleted || topStatus === 'DELETED' || accessDeleted) {
-      return {
-        ok: false,
-        deleted: true,
-        status: 'DELETED',
-        httpStatus: 404,
-        reason: 'El administrador eliminó este grupo.',
-      };
-    }
-
-    if (params && params.deviceId) {
-      var joinCheck = processRegisterGroupJoin_({
-        spreadsheetId: file.getId(),
-        deviceId: params.deviceId,
-        name: params.name,
-        email: params.email,
-      });
-      if (joinCheck && joinCheck.allowed === false) {
-        return {
-          ok: false,
-          deleted: false,
-          status: 'FORBIDDEN',
-          httpStatus: 403,
-          reason:
-            joinCheck.reason ||
-            'Este dispositivo no tiene autorización para acceder a este grupo.',
-        };
-      }
-    }
-
-    return {
-      ok: true,
-      id: file.getId(),
-      title: file.getName(),
-      name: file.getName(),
-      status: 'ACTIVE',
-      data: parsed,
-    };
+    return buildActiveGroupPayload_(file.getId(), file.getName(), parsed, params, 'driveapp');
   } catch (err) {
+    // Fallback para grupos creados por otros usuarios con permiso público "anyone/reader":
+    // DriveApp.getFileById puede fallar entre cuentas distintas, pero UrlFetchApp lee la descarga pública.
+    var publicFallback = fetchPublicDriveJsonViaUrlFetch_(fileId);
+    if (publicFallback && publicFallback.ok && publicFallback.parsed) {
+      return buildActiveGroupPayload_(
+        fileId,
+        publicFallback.parsed.name || 'Grupo Compartido - Atril',
+        publicFallback.parsed,
+        params,
+        'public-download'
+      );
+    }
+
     var msg = String(err || '');
     var lower = msg.toLowerCase();
     var isScriptAuthError =
@@ -512,12 +633,24 @@ function processGetGroup_(params) {
       lower.indexOf('trashed') !== -1 ||
       lower.indexOf('papelera') !== -1;
 
+    if (publicFallback && publicFallback.httpStatus === 404 && !publicFallback.sawLoginWall) {
+      return {
+        ok: false,
+        deleted: true,
+        status: 'DELETED',
+        httpStatus: 404,
+        driveUrl: driveViewUrl,
+        reason: 'El administrador eliminó este grupo o el archivo no existe en Drive.',
+      };
+    }
+
     if (isScriptAuthError) {
       return {
         ok: false,
         deleted: false,
         status: 'FORBIDDEN',
         httpStatus: 403,
+        driveUrl: driveViewUrl,
         reason:
           'El script de Google Apps Script necesita autorización para leer archivos de Drive (403): ' +
           msg,
@@ -530,18 +663,21 @@ function processGetGroup_(params) {
         deleted: true,
         status: 'DELETED',
         httpStatus: 404,
+        driveUrl: driveViewUrl,
         reason: 'El administrador eliminó este grupo.',
       };
     }
 
-    if (isCombinedMissingOrPrivate) {
+    if (isCombinedMissingOrPrivate || (publicFallback && publicFallback.sawLoginWall)) {
       return {
         ok: false,
         deleted: false,
         status: 'FORBIDDEN',
         httpStatus: 403,
+        driveUrl: driveViewUrl,
         reason:
-          'No se puede acceder al archivo del grupo en Drive. Verifica que el enlace público ("Cualquier persona con el enlace") esté activo en el archivo.',
+          'No se puede acceder al archivo del grupo en Drive. Verifica que el enlace público ("Cualquier persona con el enlace" como Lector) esté activo: ' +
+          driveViewUrl,
       };
     }
 
@@ -550,6 +686,7 @@ function processGetGroup_(params) {
       deleted: false,
       status: 'ERROR',
       httpStatus: 500,
+      driveUrl: driveViewUrl,
       reason: 'Error al leer el archivo del grupo: ' + msg,
     };
   }

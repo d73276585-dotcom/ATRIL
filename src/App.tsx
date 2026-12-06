@@ -1699,8 +1699,10 @@ export default function App() {
           } catch (err) {
             if (!mounted || isTabSupersededRef.current) return;
             const exactReason = err instanceof Error && err.message ? err.message : '';
+            const driveUrl = buildDriveFileViewUrl(targetSheetId);
             console.error('[ATRIL] Error al abrir grupo desde enlace compartido (?g=):', exactReason || err, {
               fileId: targetSheetId,
+              driveUrl,
               reason: exactReason,
               error: err,
             });
@@ -1713,17 +1715,41 @@ export default function App() {
               evictDeletedGroupForMember(targetSheetId, exactReason || undefined);
               return;
             }
-            if (
-              activeWorkspaceKeyRef.current === expectedWorkspaceKey &&
-              (!hadLocalCache || errStatus === 403 || errStatus === 502 || errStatus === 503)
-            ) {
-              setWorkspaceSyncNotice({
-                message:
-                  exactReason ||
-                  (errStatus === 403
-                    ? 'No se pudo actualizar automáticamente este grupo (error 403 de acceso). Verifica que el archivo tenga permiso público.'
-                    : 'No se pudo cargar el repertorio del grupo.'),
-              });
+            const clearNoticeMessage =
+              exactReason && exactReason.includes('drive.google.com')
+                ? exactReason
+                : exactReason
+                  ? errStatus === 403
+                    ? `${exactReason} (${driveUrl})`
+                    : exactReason
+                  : errStatus === 403
+                    ? `No se puede acceder al archivo del grupo en Drive. Verifica que el enlace público esté activo: ${driveUrl}`
+                    : 'No se pudo cargar el repertorio del grupo.';
+
+            if (activeWorkspaceKeyRef.current === expectedWorkspaceKey) {
+              if (!hadLocalCache) {
+                const fallback = getFallbackStageForAuthState();
+                activeWorkspaceKeyRef.current = '';
+                setShareModalOpen(false);
+                setTrashSummaryModalOpen(false);
+                setSession(null);
+                setWorkspaceSyncNotice(null);
+                cleanSharedGroupUrlInSameTab();
+                setStage(fallback);
+                if (fallback === 'hub') {
+                  setHubError(clearNoticeMessage);
+                } else if (fallback === 'activation') {
+                  setActivationNotice(clearNoticeMessage);
+                } else {
+                  setAuthError(clearNoticeMessage);
+                }
+                return;
+              }
+              if (errStatus === 403 || errStatus === 502 || errStatus === 503) {
+                setWorkspaceSyncNotice({
+                  message: clearNoticeMessage,
+                });
+              }
             }
           } finally {
             if (mounted && !isTabSupersededRef.current) {
@@ -2609,6 +2635,12 @@ export default function App() {
                 }
               : prev
           );
+          if (!isPublicReadOnly && !resolvedSnapshot.groupAccess?.restrictedToMembers) {
+            setWorkspaceSyncNotice({
+              message:
+                'El grupo se creó en Drive, pero aún no se pudo activar el enlace público ("Cualquier persona con el enlace"). Abre Compartir para activarlo.',
+            });
+          }
         }
 
         return sheet;
@@ -4080,8 +4112,10 @@ export default function App() {
         } catch (err) {
           if (isTabSupersededRef.current) return;
           const exactReason = err instanceof Error && err.message ? err.message : '';
+          const driveUrl = buildDriveFileViewUrl(sheetId);
           console.error('[ATRIL] Error al unirse al grupo compartido:', exactReason || err, {
             fileId: sheetId,
+            driveUrl,
             reason: exactReason,
             error: err,
           });
@@ -4094,17 +4128,41 @@ export default function App() {
             evictDeletedGroupForMember(sheetId, exactReason || undefined);
             return;
           }
-          if (
-            activeWorkspaceKeyRef.current === workspaceKey &&
-            (!hadLocalCache || errStatus === 403 || errStatus === 502 || errStatus === 503)
-          ) {
-            setWorkspaceSyncNotice({
-              message:
-                exactReason ||
-                (errStatus === 403
-                  ? 'No se pudo actualizar este grupo (error 403 de acceso). Se detuvieron los reintentos automáticos.'
-                  : 'No se pudo abrir el repertorio del grupo.'),
-            });
+          const clearNoticeMessage =
+            exactReason && exactReason.includes('drive.google.com')
+              ? exactReason
+              : exactReason
+                ? errStatus === 403
+                  ? `${exactReason} (${driveUrl})`
+                  : exactReason
+                : errStatus === 403
+                  ? `No se puede acceder al archivo del grupo en Drive. Verifica que el enlace público esté activo: ${driveUrl}`
+                  : 'No se pudo abrir el repertorio del grupo.';
+
+          if (activeWorkspaceKeyRef.current === workspaceKey) {
+            if (!hadLocalCache) {
+              const fallback = getFallbackStageForAuthState();
+              activeWorkspaceKeyRef.current = '';
+              setShareModalOpen(false);
+              setTrashSummaryModalOpen(false);
+              setSession(null);
+              setWorkspaceSyncNotice(null);
+              cleanSharedGroupUrlInSameTab();
+              setStage(fallback);
+              if (fallback === 'hub') {
+                setHubError(clearNoticeMessage);
+              } else if (fallback === 'activation') {
+                setActivationNotice(clearNoticeMessage);
+              } else {
+                setAuthError(clearNoticeMessage);
+              }
+              return;
+            }
+            if (errStatus === 403 || errStatus === 502 || errStatus === 503) {
+              setWorkspaceSyncNotice({
+                message: clearNoticeMessage,
+              });
+            }
           }
         } finally {
           if (!isTabSupersededRef.current) {

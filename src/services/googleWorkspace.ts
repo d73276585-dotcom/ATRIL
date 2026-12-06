@@ -637,17 +637,24 @@ export async function createRepertoireSpreadsheet(
   }
 
   const created = (await createRes.json()) as {
-    id: string;
+    id?: string;
     name?: string;
     webViewLink?: string;
   };
+  const realFileId = typeof created?.id === 'string' ? created.id.trim() : '';
+  if (!realFileId) {
+    throw new GoogleWorkspaceError(
+      'Google Drive no devolvió un fileId válido al crear el archivo JSON del grupo.',
+      500
+    );
+  }
 
   if (fileType === 'group' && !snapshot.groupAccess?.restrictedToMembers) {
-    await grantAnyoneReaderPermission(accessToken, created.id, {
+    await grantAnyoneReaderPermission(accessToken, realFileId, {
       skipExistingCheck: true,
     }).catch((err) => {
       console.error('[ATRIL Drive] No se pudo asignar permiso público anyone/reader al crear grupo:', {
-        fileId: created.id,
+        fileId: realFileId,
         title: driveFileName,
         error: err,
       });
@@ -655,13 +662,13 @@ export async function createRepertoireSpreadsheet(
   }
 
   const resolvedTitle = created.name || driveFileName;
-  snapshotMemoryCache.set(created.id, {
+  snapshotMemoryCache.set(realFileId, {
     title: resolvedTitle,
     snapshot,
     fileType,
     fetchedAt: Date.now(),
   });
-  configAccessMemoryCache.set(created.id, {
+  configAccessMemoryCache.set(realFileId, {
     fetchedAt: Date.now(),
     groupAccess: snapshot.groupAccess,
     ritmosOrder:
@@ -671,9 +678,9 @@ export async function createRepertoireSpreadsheet(
   });
 
   return {
-    id: created.id,
+    id: realFileId,
     name: resolvedTitle,
-    webViewLink: created.webViewLink ?? buildDriveFileViewUrl(created.id),
+    webViewLink: created.webViewLink ?? buildDriveFileViewUrl(realFileId),
   };
 }
 
@@ -1704,6 +1711,67 @@ function throwHaltedError(entry: { status: 403 | 404; message: string }): never 
   throw new GoogleWorkspaceError(entry.message, 403);
 }
 
+function getOptionalPublicDriveApiKey(): string {
+  try {
+    const env = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env;
+    return typeof env?.VITE_GOOGLE_API_KEY === 'string' ? env.VITE_GOOGLE_API_KEY.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function tryDirectPublicDriveJsonFallback(
+  fileId: string
+): Promise<
+  | { kind: 'active'; title: string; parsed: ReturnType<typeof parseAtrilSnapshotFromJson> }
+  | { kind: 'deleted'; reason: string }
+  | null
+> {
+  const cleanId = fileId.trim();
+  const candidates: string[] = [];
+  const apiKey = getOptionalPublicDriveApiKey();
+  if (apiKey) {
+    candidates.push(
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}`
+    );
+  }
+  candidates.push(
+    `https://drive.usercontent.google.com/download?id=${encodeURIComponent(cleanId)}&export=download&confirm=t`
+  );
+
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        mode: 'cors',
+        cache: 'no-store',
+      });
+      if (!res.ok) continue;
+      const rawText = (await res.text().catch(() => '')).trim();
+      if (!rawText || (!rawText.startsWith('{') && !rawText.startsWith('['))) {
+        continue;
+      }
+      const rawJson = JSON.parse(rawText) as unknown;
+      if (!rawJson || typeof rawJson !== 'object') continue;
+      const parsed = parseAtrilSnapshotFromJson(rawJson);
+      if (parsed.deleted) {
+        return {
+          kind: 'deleted',
+          reason: 'El administrador eliminó este grupo.',
+        };
+      }
+      return {
+        kind: 'active',
+        title: parsed.title || 'Grupo Compartido - Atril',
+        parsed,
+      };
+    } catch {
+      // Expected if browser CORS or network blocks direct public download; try next or surface clean reason
+    }
+  }
+  return null;
+}
+
 export async function loadPublicGroupSpreadsheet(
   fileId: string,
   _accessToken?: string | null,
@@ -1798,8 +1866,42 @@ export async function loadPublicGroupSpreadsheet(
       return result;
     }
 
+    // Fallback de lectura directa para archivos públicos de Drive si Apps Script devolvió FORBIDDEN o unsupported
+    if (gasRes.kind === 'forbidden' || gasRes.kind === 'unsupported') {
+      const directRes = await tryDirectPublicDriveJsonFallback(cleanId);
+      if (directRes?.kind === 'deleted') {
+        publicGroupMemoryCache.delete(cleanId);
+        const errEntry = { status: 404 as const, message: directRes.reason };
+        haltedPublicGroupErrors.set(cleanId, errEntry);
+        throwHaltedError(errEntry);
+      }
+      if (directRes?.kind === 'active') {
+        publicConsecutive429Count = 0;
+        public429CooldownUntilMs = 0;
+        haltedPublicGroupErrors.delete(cleanId);
+        const result = {
+          title: directRes.title,
+          snapshot: directRes.parsed.snapshot,
+        };
+        publicGroupMemoryCache.set(cleanId, {
+          ...result,
+          deletedSongsBackup: directRes.parsed.deletedSongsBackup,
+          fileType: directRes.parsed.fileType ?? 'group',
+          fetchedAt: Date.now(),
+        });
+        return result;
+      }
+    }
+
+    const driveViewUrl = buildDriveFileViewUrl(cleanId);
+
     if (gasRes.kind === 'forbidden') {
       const msg = gasRes.reason;
+      console.error('[ATRIL getGroup] Acceso denegado (FORBIDDEN) y respaldo público directo no disponible:', {
+        fileId: cleanId,
+        driveUrl: driveViewUrl,
+        reason: msg,
+      });
       haltedPublicGroupErrors.set(cleanId, { status: 403, message: msg });
       throw new GoogleWorkspaceError(msg, 403);
     }
@@ -1807,6 +1909,7 @@ export async function loadPublicGroupSpreadsheet(
     if (gasRes.kind === 'unsupported') {
       console.error('[ATRIL getGroup] Lectura detenida: Apps Script aún no soporta action=getGroup.', {
         fileId: cleanId,
+        driveUrl: driveViewUrl,
         reason: gasRes.reason,
       });
       throw new GoogleWorkspaceError(gasRes.reason, 503);
@@ -1814,6 +1917,7 @@ export async function loadPublicGroupSpreadsheet(
 
     console.error('[ATRIL getGroup] Lectura temporalmente no disponible (sin evicción como eliminado):', {
       fileId: cleanId,
+      driveUrl: driveViewUrl,
       reason: gasRes.reason,
     });
     throw new GoogleWorkspaceError(gasRes.reason, 502);
