@@ -5,6 +5,7 @@ import {
   buildDriveFileViewUrl,
   compute429BackoffMs,
   createRepertoireSpreadsheet,
+  enableGroupLinkSharing,
   findOrCreateGroupSpreadsheet,
   findOrCreatePersonalSpreadsheet,
   getSheetsRateLimitState,
@@ -572,7 +573,7 @@ test('loadPublicGroupSpreadsheet with preferPublicFirst uses Apps Script getGrou
   }
 });
 
-test('trashDriveSpreadsheet writes deleted/DELETED marker in JSON before trashing Drive file, and Apps Script / deleted reads detect GroupDeletedError', async () => {
+test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive file with atrilDeleted metadata, and Apps Script / deleted reads detect GroupDeletedError', async () => {
   const originalFetch = globalThis.fetch;
   const sequence: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -584,26 +585,6 @@ test('trashDriveSpreadsheet writes deleted/DELETED marker in JSON before trashin
     const method = (init?.method || 'GET').toUpperCase();
     sequence.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
 
-    if (url.includes('/drive/v3/files/drv-del-1?alt=media') && method === 'GET') {
-      return new Response(
-        JSON.stringify({
-          format: 'atril-json-v1',
-          type: 'group',
-          name: 'Grupo: Demo.json',
-          songs: [],
-          repertorios: {},
-          ritmosOrder: ['CUMBIA'],
-          groupAccess: { restrictedToMembers: false, members: [], blockedEmails: [] },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-    if (url.includes('/upload/drive/v3/files/drv-del-1?uploadType=media') && method === 'PATCH') {
-      return new Response(JSON.stringify({ id: 'drv-del-1' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
     if (url.endsWith('/drive/v3/files/drv-del-1') && method === 'PATCH') {
       return new Response(JSON.stringify({ id: 'drv-del-1', trashed: true }), {
         status: 200,
@@ -631,7 +612,13 @@ test('trashDriveSpreadsheet writes deleted/DELETED marker in JSON before trashin
     }
     if (url.includes('action=getGroup') && url.includes('drv-del-trashed')) {
       return new Response(
-        JSON.stringify({ ok: false, deleted: true, status: 'DELETED', httpStatus: 404 }),
+        JSON.stringify({
+          ok: false,
+          deleted: true,
+          status: 'DELETED',
+          httpStatus: 404,
+          reason: 'Archivo en papelera exacto desde Apps Script',
+        }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -643,15 +630,12 @@ test('trashDriveSpreadsheet writes deleted/DELETED marker in JSON before trashin
 
   try {
     await trashDriveSpreadsheet('tok-admin', 'drv-del-1');
-    assert.equal(sequence.length, 3);
-    assert.equal(sequence[0].method, 'GET');
-    assert.equal(sequence[1].method, 'PATCH');
-    assert.ok(sequence[1].url.includes('uploadType=media'));
-    assert.ok(sequence[1].body?.includes('"deleted":true'));
-    assert.ok(sequence[1].body?.includes('"status":"DELETED"'));
-    assert.equal(sequence[2].method, 'PATCH');
-    assert.ok(sequence[2].body?.includes('"trashed":true'));
-    assert.ok(sequence[2].body?.includes('"atrilDeleted":"true"'));
+    assert.equal(sequence.length, 1);
+    assert.equal(sequence[0].method, 'PATCH');
+    assert.ok(sequence[0].url.endsWith('/drive/v3/files/drv-del-1'));
+    assert.ok(sequence[0].body?.includes('"trashed":true'));
+    assert.ok(sequence[0].body?.includes('"atrilDeleted":"true"'));
+    assert.ok(sequence[0].body?.includes('"atrilStatus":"DELETED"'));
 
     await assert.rejects(
       () =>
@@ -1085,9 +1069,14 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v
   }
 });
 
-test('loadPublicGroupSpreadsheet halts repeated loops on 403 Forbidden, ignores malformed tokens, and falls back from non-owner Drive 404 to Apps Script getGroup', async () => {
+test('loadPublicGroupSpreadsheet strictly queries Apps Script getGroup without drive/v3/files calls, halts on 403, and preserves exact getGroup ok:false reason', async () => {
   const originalFetch = globalThis.fetch;
-  const authHeadersSeen: Array<{ url: string; auth: string | null }> = [];
+  const originalConsoleError = console.error;
+  const loggedErrors: unknown[][] = [];
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args);
+  };
+  const requestsSeen: Array<{ url: string; auth: string | null }> = [];
   let forbiddenCalls = 0;
   const groupId = '1NonOwnerSharedGroup2026AbCdEfGhIj';
   const forbiddenId = '1ForbiddenGroupId2026AbCdEfGhIjKl';
@@ -1099,11 +1088,10 @@ test('loadPublicGroupSpreadsheet halts repeated loops on 403 Forbidden, ignores 
     const url = String(input);
     const headers = new Headers(init?.headers);
     const auth = headers.get('Authorization');
-    authHeadersSeen.push({ url, auth });
+    requestsSeen.push({ url, auth });
 
-    if (auth) {
-      // Simulate Google Drive drive.file rejecting a non-owner member token with 404/403
-      return new Response('Not Found for non-owner drive.file token', { status: 404 });
+    if (url.includes('googleapis.com/drive/v3/files')) {
+      throw new Error(`Unexpected direct drive/v3/files call: ${url}`);
     }
 
     if (url.includes('script.google.com') && url.includes(`fileId=${forbiddenId}`)) {
@@ -1113,7 +1101,7 @@ test('loadPublicGroupSpreadsheet halts repeated loops on 403 Forbidden, ignores 
           ok: false,
           status: 'FORBIDDEN',
           httpStatus: 403,
-          reason: 'No tienes permiso para acceder a este grupo (403).',
+          reason: 'Archivo sin permiso público (403 exacto desde GAS).',
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
@@ -1155,19 +1143,16 @@ test('loadPublicGroupSpreadsheet halts repeated loops on 403 Forbidden, ignores 
   }) as typeof fetch;
 
   try {
-    // 1) Malformed token ('null') must NEVER be sent as Authorization: Bearer null
+    // 1) Even if caller passes a token (valid or 'null'), loadPublicGroupSpreadsheet goes strictly to Apps Script getGroup
     const fromBadToken = await loadPublicGroupSpreadsheet(groupId, 'null', {
       forceRefresh: true,
     });
     assert.equal(fromBadToken.snapshot.songs[0].titulo, 'CANCION COMPARTIDA OK');
     assert.equal(
-      authHeadersSeen.some((entry) => entry.auth?.includes('null')),
+      requestsSeen.some((entry) => entry.url.includes('googleapis.com/drive/v3/files')),
       false
     );
 
-    // 2) Even if caller passes a valid non-owner token with preferOwnerFirst: true (which gets 404 from drive.file),
-    // loadPublicGroupSpreadsheet must cleanly fall back to Apps Script getGroup without throwing GroupDeletedError.
-    authHeadersSeen.length = 0;
     invalidateSpreadsheetCache(groupId);
     const fromNonOwner = await loadPublicGroupSpreadsheet(groupId, 'other-user-token', {
       forceRefresh: true,
@@ -1176,11 +1161,22 @@ test('loadPublicGroupSpreadsheet halts repeated loops on 403 Forbidden, ignores 
     });
     assert.equal(fromNonOwner.title, 'Grupo: Banda Publica.json');
     assert.equal(fromNonOwner.snapshot.songs[0].titulo, 'CANCION COMPARTIDA OK');
+    assert.equal(
+      requestsSeen.some((entry) => entry.url.includes('googleapis.com/drive/v3/files')),
+      false
+    );
 
-    // 3) On 403 Forbidden, subsequent automatic calls halt immediately without repeating network fetches
+    // 2) On ok: false (403), logs and throws exact reason from getGroup and halts repeated calls
     await assert.rejects(
-      () => loadPublicGroupSpreadsheet(forbiddenId, null, { forceRefresh: true }),
-      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 403
+      () => loadPublicGroupSpreadsheet(forbiddenId, 'other-user-token', { forceRefresh: true }),
+      (err: unknown) =>
+        err instanceof GoogleWorkspaceError &&
+        err.status === 403 &&
+        err.message === 'Archivo sin permiso público (403 exacto desde GAS).'
+    );
+    assert.equal(
+      loggedErrors.some((args) => JSON.stringify(args).includes('Archivo sin permiso público (403 exacto desde GAS).')),
+      true
     );
     const callsAfterFirst403 = forbiddenCalls;
     assert.equal(callsAfterFirst403, 1);
@@ -1190,6 +1186,65 @@ test('loadPublicGroupSpreadsheet halts repeated loops on 403 Forbidden, ignores 
       (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 403
     );
     assert.equal(forbiddenCalls, callsAfterFirst403);
+  } finally {
+    console.error = originalConsoleError;
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
+test('findOrCreateGroupSpreadsheet with skipExistingSearch creates JSON + anyone/reader in 2 calls without files.list or duplicate GET permissions', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ method: string; url: string }> = [];
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    requests.push({ method, url });
+
+    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          id: 'drv-fast-999',
+          name: 'Grupo: FLASH.json',
+          webViewLink: 'https://drive.google.com/file/d/drv-fast-999/view',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/drv-fast-999/permissions') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'reader' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(`Unexpected call: ${method} ${url}`, { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const { sheet, createdNew } = await findOrCreateGroupSpreadsheet(
+      'tok-admin',
+      'FLASH',
+      undefined,
+      { skipExistingSearch: true }
+    );
+    assert.equal(createdNew, true);
+    assert.equal(sheet.id, 'drv-fast-999');
+    await enableGroupLinkSharing('tok-admin', sheet.id);
+
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].method, 'POST');
+    assert.ok(requests[0].url.includes('uploadType=multipart'));
+    assert.equal(requests[1].method, 'POST');
+    assert.ok(requests[1].url.includes('/drv-fast-999/permissions'));
+    assert.equal(
+      requests.some((r) => r.method === 'GET'),
+      false
+    );
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();

@@ -762,19 +762,22 @@ export async function listUserGroupSpreadsheets(
 export async function findOrCreateGroupSpreadsheet(
   accessToken: string,
   groupName: string,
-  initialSnapshot?: AtrilRepertoireSnapshot
+  initialSnapshot?: AtrilRepertoireSnapshot,
+  options?: { skipExistingSearch?: boolean }
 ): Promise<{ sheet: DriveSheetSummary; createdNew: boolean }> {
   const safeName = formatGroupDisplayName(groupName) || 'MI BANDA';
   const title = `Grupo: ${safeName}.json`;
-  const existingGroups = await listUserGroupSpreadsheets(accessToken);
-  const existingMatch = existingGroups.find(
-    (g) => formatGroupDisplayName(g.name) === safeName
-  );
-  if (existingMatch) {
-    if (!initialSnapshot?.groupAccess?.restrictedToMembers) {
-      await enableGroupLinkSharing(accessToken, existingMatch.id).catch(() => {});
+  if (!options?.skipExistingSearch) {
+    const existingGroups = await listUserGroupSpreadsheets(accessToken);
+    const existingMatch = existingGroups.find(
+      (g) => formatGroupDisplayName(g.name) === safeName
+    );
+    if (existingMatch) {
+      if (!initialSnapshot?.groupAccess?.restrictedToMembers) {
+        await enableGroupLinkSharing(accessToken, existingMatch.id).catch(() => {});
+      }
+      return { sheet: existingMatch, createdNew: false };
     }
-    return { sheet: existingMatch, createdNew: false };
   }
 
   const sheet = await createRepertoireSpreadsheet(
@@ -804,91 +807,8 @@ export async function trashDriveSpreadsheet(
   const cleanId = fileId.trim();
   invalidateSpreadsheetCache(cleanId);
   verifiedPublicAnyoneGroupIds.delete(cleanId);
-  const deletedAtIso = new Date().toISOString();
 
-  // 1) Mark deleted: true / status: "DELETED" inside the JSON file before trashing in Drive
-  try {
-    const readRes = await googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media`,
-      accessToken
-    );
-    if (readRes.status === 401) {
-      throw new GoogleWorkspaceError(
-        'No se pudo confirmar la conexión con Google Drive para eliminar el grupo.',
-        401
-      );
-    }
-    if (readRes.status === 404 || readRes.status === 410) {
-      return;
-    }
-
-    let nextPayload: AtrilDriveFilePayload | Record<string, unknown>;
-    if (readRes.ok) {
-      const raw = (await readRes.json().catch(() => null)) as Record<string, unknown> | null;
-      const prevAccess = normalizeGroupAccess(raw?.groupAccess, {
-        deleted: true,
-        status: 'DELETED',
-        deletedAt: deletedAtIso,
-      });
-      nextPayload = {
-        ...(raw ?? {
-          format: 'atril-json-v1',
-          type: 'group',
-          name: 'Grupo Eliminado.json',
-          songs: [],
-          repertorios: {},
-          ritmosOrder: [...DEFAULT_RITMOS_ORDER],
-        }),
-        updatedAt: deletedAtIso,
-        deleted: true,
-        status: 'DELETED',
-        deletedAt: deletedAtIso,
-        groupAccess: prevAccess,
-      };
-    } else {
-      nextPayload = {
-        format: 'atril-json-v1',
-        type: 'group',
-        name: 'Grupo Eliminado.json',
-        updatedAt: deletedAtIso,
-        deleted: true,
-        status: 'DELETED',
-        deletedAt: deletedAtIso,
-        songs: [],
-        repertorios: {},
-        ritmosOrder: [...DEFAULT_RITMOS_ORDER],
-        groupAccess: {
-          restrictedToMembers: false,
-          members: [],
-          blockedEmails: [],
-          joinedDevices: [],
-          blockedDevices: [],
-          deleted: true,
-          status: 'DELETED',
-          deletedAt: deletedAtIso,
-        },
-      };
-    }
-
-    await googleFetch(
-      `${DRIVE_UPLOAD_API}/${encodeURIComponent(cleanId)}?uploadType=media`,
-      accessToken,
-      {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json; charset=UTF-8',
-        },
-        body: JSON.stringify(nextPayload),
-      }
-    ).catch(() => {});
-  } catch (err) {
-    if (err instanceof GoogleWorkspaceError && err.status === 401) {
-      throw err;
-    }
-    // Continue trashing in Drive even if media update fails
-  }
-
-  // 2) Mark Drive file appProperties + move file to Drive Trash (trashed: true)
+  // Single direct Drive PATCH to mark as deleted and move to Drive Trash (no slow GET/PATCH pre-steps)
   const res = await googleFetch(
     `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}`,
     accessToken,
@@ -962,6 +882,9 @@ async function grantAnyoneReaderPermission(
   options?: { skipExistingCheck?: boolean; throwOnError?: boolean }
 ): Promise<void> {
   const trimmedId = fileId.trim();
+  if (verifiedPublicAnyoneGroupIds.has(trimmedId)) {
+    return;
+  }
   const cleanId = encodeURIComponent(trimmedId);
   if (!options?.skipExistingCheck) {
     const existing = await listSpreadsheetPermissions(accessToken, fileId).catch(() => null);
@@ -1654,53 +1577,57 @@ async function fetchGroupFromAppsScript(
         : '';
 
     if (rawPayload.deleted === true || rawStatus === 'DELETED') {
-      console.error('[ATRIL getGroup] Grupo marcado como eliminado en Drive/Apps Script:', {
+      const resolvedReason = reason || 'El administrador eliminó este grupo.';
+      console.error('[ATRIL getGroup] ok:false ->', resolvedReason, {
         fileId: cleanFileId,
         rawStatus,
-        reason,
+        reason: resolvedReason,
       });
       return {
         kind: 'deleted',
-        reason: reason || 'El administrador eliminó este grupo.',
+        reason: resolvedReason,
       };
     }
 
     if (rawPayload.ok === false) {
       if (httpStatus === 403 || rawStatus === 'FORBIDDEN') {
-        console.error('[ATRIL getGroup] Permiso denegado en Drive al leer el grupo:', {
+        const resolvedReason =
+          reason ||
+          'No tienes permiso para acceder a este grupo (403). Verifica que el archivo tenga acceso público de lectura.';
+        console.error('[ATRIL getGroup] ok:false ->', resolvedReason, {
           fileId: cleanFileId,
           httpStatus,
           rawStatus,
-          reason,
+          reason: resolvedReason,
         });
         return {
           kind: 'forbidden',
-          reason:
-            reason ||
-            'No tienes permiso para acceder a este grupo (403). Verifica que el archivo tenga acceso público de lectura.',
+          reason: resolvedReason,
         };
       }
       if ((httpStatus === 404 || rawStatus === 'NOT_FOUND') && rawPayload.deleted !== false) {
-        console.error('[ATRIL getGroup] Archivo no encontrado en Drive según Apps Script:', {
+        const resolvedReason = reason || 'El administrador eliminó este grupo o no existe.';
+        console.error('[ATRIL getGroup] ok:false ->', resolvedReason, {
           fileId: cleanFileId,
           httpStatus,
           rawStatus,
-          reason,
+          reason: resolvedReason,
         });
         return {
           kind: 'deleted',
-          reason: reason || 'El administrador eliminó este grupo o no existe.',
+          reason: resolvedReason,
         };
       }
-      console.error('[ATRIL getGroup] Apps Script devolvió ok=false:', {
+      const resolvedReason = reason || 'No se pudo leer el archivo del grupo en Google Drive.';
+      console.error('[ATRIL getGroup] ok:false ->', resolvedReason, {
         fileId: cleanFileId,
         httpStatus,
         rawStatus,
-        reason,
+        reason: resolvedReason,
       });
       return {
         kind: 'unavailable',
-        reason: reason || 'No se pudo leer el archivo del grupo en Google Drive.',
+        reason: resolvedReason,
       };
     }
 
@@ -1779,7 +1706,7 @@ function throwHaltedError(entry: { status: 403 | 404; message: string }): never 
 
 export async function loadPublicGroupSpreadsheet(
   fileId: string,
-  accessToken?: string | null,
+  _accessToken?: string | null,
   options?: {
     forceRefresh?: boolean;
     skipTitleProbe?: boolean;
@@ -1817,32 +1744,10 @@ export async function loadPublicGroupSpreadsheet(
     return existingInFlight;
   }
 
-  const validToken = isUsableBearerToken(accessToken) ? accessToken.trim() : null;
-
   const fetchTask = (async (): Promise<{
     title: string;
     snapshot: AtrilRepertoireSnapshot;
   }> => {
-    // 1) Use Drive API (drive/v3) ONLY when the authenticated owner explicitly requests owner-first read with their own token.
-    if (validToken && options?.preferOwnerFirst && options.preferPublicFirst === false) {
-      try {
-        const result = await loadSpreadsheetSnapshot(validToken, cleanId, {
-          forceRefresh: options?.forceRefresh,
-        });
-        publicGroupMemoryCache.set(cleanId, {
-          ...result,
-          fetchedAt: Date.now(),
-        });
-        haltedPublicGroupErrors.delete(cleanId);
-        return result;
-      } catch (err) {
-        if (err instanceof GoogleWorkspaceError && err.status === 429) {
-          throw err;
-        }
-        // Fall through to CORS-enabled Apps Script getGroup
-      }
-    }
-
     const remainingPublicCooldown = public429CooldownUntilMs - Date.now();
     if (remainingPublicCooldown > 0) {
       const secs = Math.max(1, Math.ceil(remainingPublicCooldown / 1000));
@@ -1855,8 +1760,8 @@ export async function loadPublicGroupSpreadsheet(
 
     const cacheBust = Boolean(options?.forceRefresh);
 
-    // 2) Guest / Read-only mode: read strictly via Google Apps Script (?action=getGroup) reading Drive JSON.
-    // Never call Cloud Firestore or unauthenticated drive/v3/files (which trigger 403 Forbidden loops).
+    // Strictly read shared/public groups via Google Apps Script (?action=getGroup&fileId=...).
+    // Never call googleapis.com/drive/v3/files/...appProperties (404/403 under drive.file for non-owners).
     const gasRes = await fetchGroupFromAppsScript(cleanId, cacheBust);
 
     if (gasRes.kind === 'rate_limited') {
@@ -1891,53 +1796,6 @@ export async function loadPublicGroupSpreadsheet(
         fetchedAt: Date.now(),
       });
       return result;
-    }
-
-    // 3) Only if guest readers didn't return an active group AND an authenticated OAuth token is present,
-    // allow authenticated Drive API read (e.g., restricted group opened by its owner or authorized Drive email).
-    if (validToken) {
-      try {
-        const result = await loadSpreadsheetSnapshot(validToken, cleanId, {
-          forceRefresh: options?.forceRefresh,
-        });
-        publicGroupMemoryCache.set(cleanId, {
-          ...result,
-          fetchedAt: Date.now(),
-        });
-        haltedPublicGroupErrors.delete(cleanId);
-        return result;
-      } catch (err) {
-        console.error('[ATRIL getGroup] Fallback autenticado a Drive v3 falló:', {
-          fileId: cleanId,
-          gasKind: gasRes.kind,
-          error: err,
-        });
-        if (err instanceof GoogleWorkspaceError && err.status === 429) {
-          throw err;
-        }
-        if (err instanceof GoogleWorkspaceError && err.status === 403) {
-          const errEntry = {
-            status: 403 as const,
-            message: 'No tienes permiso (403) para leer este grupo en Google Drive.',
-          };
-          haltedPublicGroupErrors.set(cleanId, errEntry);
-          throwHaltedError(errEntry);
-        }
-        // IMPORTANT: With drive.file scope, Drive API returns 404 for files created by other users.
-        // Only treat Drive 404 as deleted if Apps Script didn't fail due to unsupported/unavailable transport.
-        if (
-          isGroupDeletedError(err) &&
-          gasRes.kind !== 'unsupported' &&
-          gasRes.kind !== 'unavailable'
-        ) {
-          const errEntry = {
-            status: 404 as const,
-            message: 'El administrador eliminó este grupo o no existe en Google Drive.',
-          };
-          haltedPublicGroupErrors.set(cleanId, errEntry);
-          throwHaltedError(errEntry);
-        }
-      }
     }
 
     if (gasRes.kind === 'forbidden') {

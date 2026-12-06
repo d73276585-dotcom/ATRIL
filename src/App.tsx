@@ -1501,37 +1501,13 @@ export default function App() {
         if (!isOnlineNow || isTabSupersededRef.current) return;
         void (async () => {
           try {
-            // Check Drive owned groups in parallel if not matched locally yet
-            let latestOwnedPool = loadOwnedGroupsCache().filter(
+            const latestOwnedPool = loadOwnedGroupsCache().filter(
               (g) => !deletedGroupIdsRef.current.has(g.id)
             );
-            const rawTok = accessTokenRef.current || tok;
-            const liveTok = rawTok ? await getAccessToken(emailForCheck) : null;
-            if (!liveTok && accessTokenRef.current) {
-              accessTokenRef.current = null;
-              if (mounted) setAccessToken(null);
-            }
-            if (!ownedMatch && liveTok && !isTabSupersededRef.current) {
-              try {
-                const driveGroups = await listUserGroupSpreadsheets(liveTok);
-                if (driveGroups.length > 0) {
-                  latestOwnedPool = dedupeGroupSummaries([
-                    ...driveGroups,
-                    ...latestOwnedPool.filter((g) => isLocalPendingGroupId(g.id)),
-                  ]).filter((g) => !deletedGroupIdsRef.current.has(g.id));
-                  saveOwnedGroupsCache(latestOwnedPool);
-                  if (mounted && !isTabSupersededRef.current) {
-                    setExistingGroups(latestOwnedPool);
-                  }
-                }
-              } catch {
-                // ignore Drive listing error and verify publicly
-              }
-            }
 
             if (!mounted || isTabSupersededRef.current) return;
 
-            const loaded = await loadPublicGroupSpreadsheet(targetSheetId, liveTok, {
+            const loaded = await loadPublicGroupSpreadsheet(targetSheetId, null, {
               forceRefresh: true,
               preferPublicFirst: true,
               skipTitleProbe: false,
@@ -1722,8 +1698,10 @@ export default function App() {
             }
           } catch (err) {
             if (!mounted || isTabSupersededRef.current) return;
-            console.error('[ATRIL] Error al abrir grupo desde enlace compartido (?g=):', {
+            const exactReason = err instanceof Error && err.message ? err.message : '';
+            console.error('[ATRIL] Error al abrir grupo desde enlace compartido (?g=):', exactReason || err, {
               fileId: targetSheetId,
+              reason: exactReason,
               error: err,
             });
             const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
@@ -1732,7 +1710,7 @@ export default function App() {
               setHaltedJoinedSyncSheetId(targetSheetId);
             }
             if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
-              evictDeletedGroupForMember(targetSheetId);
+              evictDeletedGroupForMember(targetSheetId, exactReason || undefined);
               return;
             }
             if (
@@ -1741,11 +1719,10 @@ export default function App() {
             ) {
               setWorkspaceSyncNotice({
                 message:
-                  errStatus === 403
+                  exactReason ||
+                  (errStatus === 403
                     ? 'No se pudo actualizar automáticamente este grupo (error 403 de acceso). Verifica que el archivo tenga permiso público.'
-                    : err instanceof Error
-                      ? err.message
-                      : 'No se pudo cargar el repertorio del grupo.',
+                    : 'No se pudo cargar el repertorio del grupo.'),
               });
             }
           } finally {
@@ -2413,6 +2390,7 @@ export default function App() {
       groupName: string;
       snapshot: AtrilRepertoireSnapshot;
       deletedSongBackup?: Song;
+      skipExistingSearch?: boolean;
     }): Promise<{
       sheet: DriveSheetSummary;
       resolvedSnapshot: AtrilRepertoireSnapshot;
@@ -2491,7 +2469,8 @@ export default function App() {
         const { sheet, createdNew } = await findOrCreateGroupSpreadsheet(
           params.token,
           cleanName,
-          params.snapshot
+          params.snapshot,
+          { skipExistingSearch: params.skipExistingSearch }
         );
         const sheetUrl =
           sheet.webViewLink ?? buildDriveFileViewUrl(sheet.id);
@@ -3512,6 +3491,7 @@ export default function App() {
               localId: localGroupId,
               groupName: cleanName,
               snapshot: latestSnap,
+              skipExistingSearch: true,
             });
           })
           .catch((err) => {
@@ -3982,33 +3962,11 @@ export default function App() {
       setIsSyncing(true);
       void (async () => {
         try {
-          let latestOwnedPool = ownedPool;
-          const liveTok = accessTokenRef.current
-            ? await getAccessToken(activeUserEmail)
-            : null;
-          if (!liveTok && accessTokenRef.current) {
-            accessTokenRef.current = null;
-            setAccessToken(null);
-          }
-          if (liveTok && !isTabSupersededRef.current) {
-            try {
-              const driveGroups = await listUserGroupSpreadsheets(liveTok);
-              if (driveGroups.length > 0) {
-                latestOwnedPool = dedupeGroupSummaries([
-                  ...driveGroups,
-                  ...latestOwnedPool.filter((g) => isLocalPendingGroupId(g.id)),
-                ]).filter((g) => !deletedGroupIdsRef.current.has(g.id));
-                saveOwnedGroupsCache(latestOwnedPool);
-                setExistingGroups(latestOwnedPool);
-              }
-            } catch {
-              // Continue with public/cache verification
-            }
-          }
+          const latestOwnedPool = ownedPool;
 
           if (isTabSupersededRef.current) return;
 
-          const loaded = await loadPublicGroupSpreadsheet(sheetId, liveTok, {
+          const loaded = await loadPublicGroupSpreadsheet(sheetId, null, {
             forceRefresh: true,
             preferPublicFirst: true,
             skipTitleProbe: false,
@@ -4121,8 +4079,10 @@ export default function App() {
           }
         } catch (err) {
           if (isTabSupersededRef.current) return;
-          console.error('[ATRIL] Error al unirse al grupo compartido:', {
+          const exactReason = err instanceof Error && err.message ? err.message : '';
+          console.error('[ATRIL] Error al unirse al grupo compartido:', exactReason || err, {
             fileId: sheetId,
+            reason: exactReason,
             error: err,
           });
           const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
@@ -4131,7 +4091,7 @@ export default function App() {
             setHaltedJoinedSyncSheetId(sheetId);
           }
           if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
-            evictDeletedGroupForMember(sheetId);
+            evictDeletedGroupForMember(sheetId, exactReason || undefined);
             return;
           }
           if (
@@ -4140,11 +4100,10 @@ export default function App() {
           ) {
             setWorkspaceSyncNotice({
               message:
-                errStatus === 403
+                exactReason ||
+                (errStatus === 403
                   ? 'No se pudo actualizar este grupo (error 403 de acceso). Se detuvieron los reintentos automáticos.'
-                  : err instanceof Error
-                    ? err.message
-                    : 'No se pudo abrir el repertorio del grupo.',
+                  : 'No se pudo abrir el repertorio del grupo.'),
             });
           }
         } finally {
@@ -4789,15 +4748,7 @@ export default function App() {
       isJoinedSyncInFlightRef.current = true;
       lastJoinedSyncAtRef.current = now;
       try {
-        const bgMemberEmail = boundAccountRef.current?.email ?? getCurrentAuthUser()?.email ?? null;
-        const verifiedBgTok = accessTokenRef.current
-          ? await getAccessToken(bgMemberEmail)
-          : null;
-        if (!verifiedBgTok && accessTokenRef.current) {
-          accessTokenRef.current = null;
-          setAccessToken(null);
-        }
-        const loaded = await loadPublicGroupSpreadsheet(sheetId, verifiedBgTok, {
+        const loaded = await loadPublicGroupSpreadsheet(sheetId, null, {
           forceRefresh: true,
           preferPublicFirst: true,
           skipTitleProbe: reason === 'poll',
@@ -4890,9 +4841,11 @@ export default function App() {
         }
       } catch (err) {
         if (isTabSupersededRef.current) return;
-        console.error('[ATRIL] Error al sincronizar grupo compartido en segundo plano:', {
+        const exactReason = err instanceof Error && err.message ? err.message : '';
+        console.error('[ATRIL] Error al sincronizar grupo compartido en segundo plano:', exactReason || err, {
           fileId: sheetId,
           reason,
+          errorMessage: exactReason,
           error: err,
         });
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
@@ -4906,11 +4859,12 @@ export default function App() {
           haltedJoinedSyncSheetIdRef.current = sheetId;
           setHaltedJoinedSyncSheetId(sheetId);
           if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
-            evictDeletedGroupForMember(sheetId);
+            evictDeletedGroupForMember(sheetId, exactReason || undefined);
             return;
           }
           setWorkspaceSyncNotice({
             message:
+              exactReason ||
               'Se detuvo la sincronización automática por un error de acceso (403). Se conservan las canciones guardadas en el equipo.',
           });
           return;
@@ -4918,9 +4872,8 @@ export default function App() {
         if (errStatus === 502 || errStatus === 503) {
           setWorkspaceSyncNotice({
             message:
-              err instanceof Error
-                ? err.message
-                : 'No se pudo conectar con Google Apps Script para actualizar el grupo.',
+              exactReason ||
+              'No se pudo conectar con Google Apps Script para actualizar el grupo.',
           });
           return;
         }
@@ -5035,16 +4988,9 @@ export default function App() {
         haltedJoinedSyncSheetIdRef.current = null;
         setHaltedJoinedSyncSheetId(null);
         invalidateSpreadsheetCache(session.spreadsheetId);
-        const verifiedJoinTok = accessTokenRef.current
-          ? await getAccessToken(activeUserEmail)
-          : null;
-        if (!verifiedJoinTok && accessTokenRef.current) {
-          accessTokenRef.current = null;
-          setAccessToken(null);
-        }
         const loaded = await loadPublicGroupSpreadsheet(
           session.spreadsheetId,
-          verifiedJoinTok,
+          null,
           { forceRefresh: true, preferPublicFirst: true, clearErrorHalt: true }
         );
         const accessCheck = checkGroupMemberAccess(
@@ -5275,13 +5221,15 @@ export default function App() {
         }
       }
     } catch (err) {
-      console.error('[ATRIL] Error al recargar desde la nube:', {
+      const exactReason = err instanceof Error && err.message ? err.message : '';
+      console.error('[ATRIL] Error al recargar desde la nube:', exactReason || err, {
         mode: session.mode,
         spreadsheetId: session.spreadsheetId,
+        reason: exactReason,
         error: err,
       });
       if (session.mode === 'join-group' && session.spreadsheetId && isGroupDeletedError(err)) {
-        evictDeletedGroupForMember(session.spreadsheetId);
+        evictDeletedGroupForMember(session.spreadsheetId, exactReason || undefined);
         return;
       }
       if (err instanceof GoogleWorkspaceError && err.status === 401) {
