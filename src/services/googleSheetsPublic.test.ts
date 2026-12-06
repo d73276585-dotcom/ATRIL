@@ -8,9 +8,12 @@ import {
   fetchRemoteSupportConfig,
   isDeletedDriveHtml,
   isInvalidSheetCsvResponse,
+  listGroupJoinsViaAppsScript,
   probePublicSheetDeleted,
+  registerGroupJoinViaAppsScript,
   resetLicenseVerifyStateForTests,
   resetSupportConfigFetchStateForTests,
+  setGroupDeviceStatusViaAppsScript,
   verifyLicenseViaAppsScript,
 } from './googleSheetsPublic';
 import { extractShareGroupPayload } from '../utils/activation';
@@ -254,6 +257,120 @@ test('verifyLicenseViaAppsScript queries ?action=verifyLicense&codigo=..., detec
     });
   } finally {
     resetLicenseVerifyStateForTests();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('registerGroupJoinViaAppsScript, listGroupJoinsViaAppsScript, and setGroupDeviceStatusViaAppsScript handle active, blocked, and legacy responses cleanly', async () => {
+  const originalFetch = globalThis.fetch;
+  const calledUrls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calledUrls.push(url);
+
+    if (url.includes('action=registerGroupJoin') && url.includes('DEV-BLOCKED')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          allowed: false,
+          blocked: true,
+          status: 'BLOCKED',
+          reason: 'Este dispositivo está bloqueado.',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('action=registerGroupJoin')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          allowed: true,
+          status: 'ACTIVE',
+          entry: {
+            deviceId: 'DEV-OK-1',
+            name: 'Carlos',
+            joinedAt: '2026-12-06T10:00:00Z',
+            lastSeenAt: '2026-12-06T10:01:00Z',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('action=listGroupJoins')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          joinedDevices: [
+            {
+              deviceId: 'dev-ok-1',
+              name: 'Carlos',
+              joinedAt: '2026-12-06T10:00:00Z',
+              lastSeenAt: '2026-12-06T10:01:00Z',
+            },
+          ],
+          blockedDevices: [
+            {
+              deviceId: 'dev-blocked',
+              name: 'Ex',
+              joinedAt: '2026-12-05T10:00:00Z',
+              lastSeenAt: '2026-12-05T10:00:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('action=setGroupDeviceStatus')) {
+      return new Response(JSON.stringify({ ok: true, status: 'BLOCKED' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const okJoin = await registerGroupJoinViaAppsScript({
+      spreadsheetId: 'group-f-id',
+      deviceId: 'dev-ok-1',
+      name: 'Carlos',
+    });
+    assert.equal(okJoin.allowed, true);
+    assert.equal(okJoin.entry?.deviceId, 'DEV-OK-1');
+
+    const blockedJoin = await registerGroupJoinViaAppsScript({
+      spreadsheetId: 'group-f-id',
+      deviceId: 'dev-blocked',
+      name: 'Ex',
+    });
+    assert.equal(blockedJoin.allowed, false);
+    assert.equal(blockedJoin.reason, 'Este dispositivo está bloqueado.');
+
+    const list = await listGroupJoinsViaAppsScript('group-f-id');
+    assert.ok(list);
+    assert.equal(list.joinedDevices[0].deviceId, 'DEV-OK-1');
+    assert.equal(list.blockedDevices[0].deviceId, 'DEV-BLOCKED');
+
+    await setGroupDeviceStatusViaAppsScript({
+      spreadsheetId: 'group-f-id',
+      deviceId: 'dev-ok-1',
+      status: 'BLOCKED',
+      name: 'Carlos',
+    });
+    assert.ok(
+      calledUrls.some(
+        (u) =>
+          u.includes('action=setGroupDeviceStatus') &&
+          u.includes('deviceId=DEV-OK-1') &&
+          u.includes('status=BLOCKED')
+      )
+    );
+  } finally {
     globalThis.fetch = originalFetch;
   }
 });

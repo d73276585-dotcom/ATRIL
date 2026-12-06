@@ -963,21 +963,59 @@ test('findOrCreateGroupSpreadsheet ensures anyone/reader permission on pre-exist
   }
 });
 
-test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v3 without token and halts cleanly when Apps Script lacks getGroup', async () => {
+test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v3 without token and throws 503/502 (NOT GroupDeletedError) when Apps Script lacks getGroup or returns HTML/CORS errors', async () => {
   const originalFetch = globalThis.fetch;
+  const originalConsoleError = console.error;
+  const loggedErrors: unknown[][] = [];
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args);
+  };
+
   const legacyGroupId = '1LegacyAppsScriptId2026AbCdEfGhIjKl';
+  const htmlGroupId = '1HtmlRedirectGroupId2026AbCdEfGhIj';
   const calledUrls: string[] = [];
+  let mode: 'legacy' | 'html' | 'active' = 'legacy';
 
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
 
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     calledUrls.push(url);
+    const headers = new Headers(init?.headers);
+    if (headers.get('Authorization')) {
+      // Simulate non-owner drive.file token getting 404 for another user's file
+      return new Response('Not Found for non-owner token', { status: 404 });
+    }
 
     if (url.includes('script.google.com') && url.includes('action=getGroup')) {
+      if (mode === 'legacy') {
+        return new Response(
+          JSON.stringify({ ok: true, service: 'ATRIL Licencias', status: 'ready' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (mode === 'html') {
+        return new Response('<!DOCTYPE html><html><title>Sign in</title></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
       return new Response(
-        JSON.stringify({ ok: true, service: 'ATRIL Licencias', status: 'ready' }),
+        JSON.stringify({
+          ok: true,
+          id: htmlGroupId,
+          title: 'Grupo: F.json',
+          status: 'ACTIVE',
+          data: {
+            format: 'atril-json-v1',
+            type: 'group',
+            name: 'Grupo: F.json',
+            songs: [],
+            repertorios: {},
+            ritmosOrder: ['CUMBIA'],
+          },
+        }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -988,7 +1026,10 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v
   try {
     await assert.rejects(
       () => loadPublicGroupSpreadsheet(legacyGroupId, null, { forceRefresh: true }),
-      (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
+      (err: unknown) =>
+        err instanceof GoogleWorkspaceError &&
+        err.status === 503 &&
+        !isGroupDeletedError(err)
     );
     assert.equal(
       calledUrls.some((u) => u.includes('firestore.googleapis.com')),
@@ -998,12 +1039,16 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v
       calledUrls.some((u) => u.includes('googleapis.com/drive/v3')),
       false
     );
+    assert.ok(loggedErrors.length >= 1);
 
-    // Subsequent call after legacy Apps Script detection does not spam Apps Script or Firestore
+    // Subsequent automatic call respects brief unsupported cooldown without spamming Apps Script or Firestore
     const gasCountBefore = calledUrls.filter((u) => u.includes('script.google.com')).length;
     await assert.rejects(
       () => loadPublicGroupSpreadsheet('1AnotherGroupId2026AbCdEfGhIjKlMn', null, { forceRefresh: true }),
-      (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
+      (err: unknown) =>
+        err instanceof GoogleWorkspaceError &&
+        err.status === 503 &&
+        !isGroupDeletedError(err)
     );
     const gasCountAfter = calledUrls.filter((u) => u.includes('script.google.com')).length;
     assert.equal(gasCountAfter, gasCountBefore);
@@ -1011,7 +1056,29 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v
       calledUrls.some((u) => u.includes('firestore.googleapis.com')),
       false
     );
+
+    // HTML response + non-owner token 404 must throw 502 (NEVER GroupDeletedError), and clearErrorHalt recovers once Apps Script is fixed
+    mode = 'html';
+    await assert.rejects(
+      () =>
+        loadPublicGroupSpreadsheet(htmlGroupId, 'member-non-owner-token', {
+          forceRefresh: true,
+          clearErrorHalt: true,
+        }),
+      (err: unknown) =>
+        err instanceof GoogleWorkspaceError &&
+        err.status === 502 &&
+        !isGroupDeletedError(err)
+    );
+
+    mode = 'active';
+    const recovered = await loadPublicGroupSpreadsheet(htmlGroupId, null, {
+      forceRefresh: true,
+      clearErrorHalt: true,
+    });
+    assert.equal(recovered.title, 'Grupo: F.json');
   } finally {
+    console.error = originalConsoleError;
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();

@@ -424,6 +424,7 @@ function processGetGroup_(params) {
   if (!fileId) {
     return {
       ok: false,
+      deleted: false,
       status: 'ERROR',
       httpStatus: 400,
       reason: 'Falta fileId para leer el grupo.',
@@ -463,6 +464,26 @@ function processGetGroup_(params) {
       };
     }
 
+    if (params && params.deviceId) {
+      var joinCheck = processRegisterGroupJoin_({
+        spreadsheetId: file.getId(),
+        deviceId: params.deviceId,
+        name: params.name,
+        email: params.email,
+      });
+      if (joinCheck && joinCheck.allowed === false) {
+        return {
+          ok: false,
+          deleted: false,
+          status: 'FORBIDDEN',
+          httpStatus: 403,
+          reason:
+            joinCheck.reason ||
+            'Este dispositivo no tiene autorización para acceder a este grupo.',
+        };
+      }
+    }
+
     return {
       ok: true,
       id: file.getId(),
@@ -474,26 +495,62 @@ function processGetGroup_(params) {
   } catch (err) {
     var msg = String(err || '');
     var lower = msg.toLowerCase();
-    var isNotFound =
+    var isScriptAuthError =
+      lower.indexOf('driveapp.getfilebyid') !== -1 ||
+      lower.indexOf('specified permissions') !== -1 ||
+      lower.indexOf('permisos suficientes') !== -1 ||
+      ((lower.indexOf('permission') !== -1 || lower.indexOf('permiso') !== -1) &&
+        lower.indexOf('no item') === -1 &&
+        lower.indexOf('no se ha encontrado') === -1);
+    var isCombinedMissingOrPrivate =
       lower.indexOf('no item with the given id') !== -1 ||
-      lower.indexOf('not found') !== -1 ||
-      lower.indexOf('deleted') !== -1;
-    var isForbidden =
-      lower.indexOf('permission') !== -1 ||
-      lower.indexOf('access') !== -1 ||
-      lower.indexOf('denied') !== -1 ||
-      lower.indexOf('authorization') !== -1;
+      lower.indexOf('no se ha encontrado ningún elemento') !== -1 ||
+      lower.indexOf('not found') !== -1;
+    var isConfirmedDeleted =
+      lower.indexOf('deleted') !== -1 ||
+      lower.indexOf('eliminado') !== -1 ||
+      lower.indexOf('trashed') !== -1 ||
+      lower.indexOf('papelera') !== -1;
+
+    if (isScriptAuthError) {
+      return {
+        ok: false,
+        deleted: false,
+        status: 'FORBIDDEN',
+        httpStatus: 403,
+        reason:
+          'El script de Google Apps Script necesita autorización para leer archivos de Drive (403): ' +
+          msg,
+      };
+    }
+
+    if (isConfirmedDeleted) {
+      return {
+        ok: false,
+        deleted: true,
+        status: 'DELETED',
+        httpStatus: 404,
+        reason: 'El administrador eliminó este grupo.',
+      };
+    }
+
+    if (isCombinedMissingOrPrivate) {
+      return {
+        ok: false,
+        deleted: false,
+        status: 'FORBIDDEN',
+        httpStatus: 403,
+        reason:
+          'No se puede acceder al archivo del grupo en Drive. Verifica que el enlace público ("Cualquier persona con el enlace") esté activo en el archivo.',
+      };
+    }
 
     return {
       ok: false,
-      deleted: isNotFound,
-      status: isNotFound ? 'NOT_FOUND' : isForbidden ? 'FORBIDDEN' : 'ERROR',
-      httpStatus: isNotFound ? 404 : isForbidden ? 403 : 500,
-      reason: isNotFound
-        ? 'El archivo del grupo no existe o fue eliminado.'
-        : isForbidden
-          ? 'No tienes permiso para acceder a este grupo en Drive (403).'
-          : 'Error al leer el archivo del grupo: ' + msg,
+      deleted: false,
+      status: 'ERROR',
+      httpStatus: 500,
+      reason: 'Error al leer el archivo del grupo: ' + msg,
     };
   }
 }

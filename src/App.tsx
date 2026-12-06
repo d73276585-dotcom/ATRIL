@@ -15,6 +15,9 @@ import {
 import {
   buildGroupInviteUrl,
   fetchRemoteSupportConfig,
+  listGroupJoinsViaAppsScript,
+  registerGroupJoinViaAppsScript,
+  setGroupDeviceStatusViaAppsScript,
   verifyLicenseViaAppsScript,
 } from './services/googleSheetsPublic';
 import {
@@ -1377,6 +1380,28 @@ export default function App() {
         return { allowed: true, entry };
       }
 
+      if (!options?.skipRemote) {
+        const remoteJoin = await registerGroupJoinViaAppsScript({
+          spreadsheetId: sheetId,
+          deviceId: cleanDevId,
+          name: cleanName,
+          email: cleanEmail,
+          joinedAt: entry.joinedAt,
+          lastSeenAt: entry.lastSeenAt,
+        });
+        if (!remoteJoin.allowed) {
+          return {
+            allowed: false,
+            reason:
+              remoteJoin.reason ||
+              'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.',
+          };
+        }
+        if (remoteJoin.entry) {
+          entry = remoteJoin.entry;
+        }
+      }
+
       const latestCached = loadGroupCache(sheetId);
       const baseSnap = latestCached?.snapshot ?? options?.snapshot;
       if (baseSnap) {
@@ -1697,6 +1722,10 @@ export default function App() {
             }
           } catch (err) {
             if (!mounted || isTabSupersededRef.current) return;
+            console.error('[ATRIL] Error al abrir grupo desde enlace compartido (?g=):', {
+              fileId: targetSheetId,
+              error: err,
+            });
             const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
             if (errStatus === 403 || errStatus === 404 || errStatus === 410 || isGroupDeletedError(err)) {
               haltedJoinedSyncSheetIdRef.current = targetSheetId;
@@ -1706,11 +1735,14 @@ export default function App() {
               evictDeletedGroupForMember(targetSheetId);
               return;
             }
-            if (activeWorkspaceKeyRef.current === expectedWorkspaceKey && (!hadLocalCache || errStatus === 403)) {
+            if (
+              activeWorkspaceKeyRef.current === expectedWorkspaceKey &&
+              (!hadLocalCache || errStatus === 403 || errStatus === 502 || errStatus === 503)
+            ) {
               setWorkspaceSyncNotice({
                 message:
                   errStatus === 403
-                    ? 'No se pudo actualizar automáticamente este grupo (error 403 de acceso). Se muestran los datos locales disponibles.'
+                    ? 'No se pudo actualizar automáticamente este grupo (error 403 de acceso). Verifica que el archivo tenga permiso público.'
                     : err instanceof Error
                       ? err.message
                       : 'No se pudo cargar el repertorio del grupo.',
@@ -4089,6 +4121,10 @@ export default function App() {
           }
         } catch (err) {
           if (isTabSupersededRef.current) return;
+          console.error('[ATRIL] Error al unirse al grupo compartido:', {
+            fileId: sheetId,
+            error: err,
+          });
           const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
           if (errStatus === 403 || errStatus === 404 || errStatus === 410 || isGroupDeletedError(err)) {
             haltedJoinedSyncSheetIdRef.current = sheetId;
@@ -4098,7 +4134,10 @@ export default function App() {
             evictDeletedGroupForMember(sheetId);
             return;
           }
-          if (activeWorkspaceKeyRef.current === workspaceKey && (!hadLocalCache || errStatus === 403)) {
+          if (
+            activeWorkspaceKeyRef.current === workspaceKey &&
+            (!hadLocalCache || errStatus === 403 || errStatus === 502 || errStatus === 503)
+          ) {
             setWorkspaceSyncNotice({
               message:
                 errStatus === 403
@@ -4851,14 +4890,17 @@ export default function App() {
         }
       } catch (err) {
         if (isTabSupersededRef.current) return;
+        console.error('[ATRIL] Error al sincronizar grupo compartido en segundo plano:', {
+          fileId: sheetId,
+          reason,
+          error: err,
+        });
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-        const errMsg = err instanceof Error ? err.message : String(err ?? '');
         const isTerminal403Or404 =
           errStatus === 403 ||
           errStatus === 404 ||
           errStatus === 410 ||
-          isGroupDeletedError(err) ||
-          /\b(403|404)\b|forbidden/i.test(errMsg);
+          isGroupDeletedError(err);
 
         if (isTerminal403Or404) {
           haltedJoinedSyncSheetIdRef.current = sheetId;
@@ -4870,6 +4912,15 @@ export default function App() {
           setWorkspaceSyncNotice({
             message:
               'Se detuvo la sincronización automática por un error de acceso (403). Se conservan las canciones guardadas en el equipo.',
+          });
+          return;
+        }
+        if (errStatus === 502 || errStatus === 503) {
+          setWorkspaceSyncNotice({
+            message:
+              err instanceof Error
+                ? err.message
+                : 'No se pudo conectar con Google Apps Script para actualizar el grupo.',
           });
           return;
         }
@@ -5224,6 +5275,11 @@ export default function App() {
         }
       }
     } catch (err) {
+      console.error('[ATRIL] Error al recargar desde la nube:', {
+        mode: session.mode,
+        spreadsheetId: session.spreadsheetId,
+        error: err,
+      });
       if (session.mode === 'join-group' && session.spreadsheetId && isGroupDeletedError(err)) {
         evictDeletedGroupForMember(session.spreadsheetId);
         return;
@@ -5707,6 +5763,10 @@ export default function App() {
 
           let cloudAccess: GroupAccessConfig | undefined;
           let cloudSnap: AtrilRepertoireSnapshot | undefined;
+          const appsScriptJoins =
+            !isLocalPendingGroupId(targetId) && isOnline
+              ? await listGroupJoinsViaAppsScript(targetId).catch(() => null)
+              : null;
 
           if (!isLocalPendingGroupId(targetId) && isOnline && tok) {
             const canHitDrive = !getSheetsRateLimitState().isCoolingDown;
@@ -5731,11 +5791,13 @@ export default function App() {
             }
           }
 
-          const baseBlocked =
-            cloudAccess?.blockedDevices ??
-            cached?.snapshot.groupAccess?.blockedDevices ??
-            currentAccess.blockedDevices ??
-            [];
+          const baseBlocked = [
+            ...(cloudAccess?.blockedDevices ??
+              cached?.snapshot.groupAccess?.blockedDevices ??
+              currentAccess.blockedDevices ??
+              []),
+            ...(appsScriptJoins?.blockedDevices ?? []),
+          ];
           const mergedBlockedMap = new Map<string, GroupDeviceEntry>();
           for (const b of baseBlocked) {
             const id = b.deviceId.trim().toUpperCase();
@@ -5765,6 +5827,7 @@ export default function App() {
             mergeJoinedDeviceLists(
               [
                 cloudAccess?.joinedDevices,
+                appsScriptJoins?.joinedDevices,
                 cached?.snapshot.groupAccess?.joinedDevices,
                 currentAccess.joinedDevices,
               ],
@@ -5939,6 +6002,19 @@ export default function App() {
             trash,
           };
           await syncSnapshotToCloud(session, nextSnap);
+          if (
+            !session.isDemo &&
+            session.spreadsheetId &&
+            !isLocalPendingGroupId(session.spreadsheetId)
+          ) {
+            void setGroupDeviceStatusViaAppsScript({
+              spreadsheetId: session.spreadsheetId,
+              deviceId: device.deviceId,
+              status: 'BLOCKED',
+              name: device.name,
+              email: device.email,
+            });
+          }
           setConfirmDialog((d) => ({ ...d, isOpen: false }));
         } finally {
           setIsConfirmBusy(false);
@@ -5986,6 +6062,15 @@ export default function App() {
       trash,
     };
     queueBackgroundSync(nextSnap);
+    if (!session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
+      void setGroupDeviceStatusViaAppsScript({
+        spreadsheetId: session.spreadsheetId,
+        deviceId: device.deviceId,
+        status: 'ACTIVE',
+        name: device.name,
+        email: device.email,
+      });
+    }
   };
 
   const handleDeleteCurrentGroup = () => {

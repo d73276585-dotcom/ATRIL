@@ -383,3 +383,209 @@ export async function verifyLicenseViaAppsScript(params: {
   inFlightVerifyLicensePromise = runPromise;
   return runPromise;
 }
+
+export interface AppsScriptGroupJoinDevice {
+  deviceId: string;
+  name: string;
+  email?: string;
+  joinedAt: string;
+  lastSeenAt: string;
+}
+
+export async function registerGroupJoinViaAppsScript(params: {
+  spreadsheetId: string;
+  deviceId: string;
+  name?: string;
+  email?: string;
+  joinedAt?: string;
+  lastSeenAt?: string;
+}): Promise<{ allowed: boolean; reason?: string; entry?: AppsScriptGroupJoinDevice }> {
+  const spreadsheetId = params.spreadsheetId.trim();
+  const deviceId = params.deviceId.trim().toUpperCase();
+  if (!spreadsheetId || !deviceId) {
+    return { allowed: true };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { allowed: true };
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 4_000) : null;
+
+  try {
+    const url = new URL(GAS_WEB_APP_URL);
+    url.searchParams.set('action', 'registerGroupJoin');
+    url.searchParams.set('spreadsheetId', spreadsheetId);
+    url.searchParams.set('deviceId', deviceId);
+    if (params.name?.trim()) url.searchParams.set('name', params.name.trim());
+    if (params.email?.trim()) url.searchParams.set('email', params.email.trim().toLowerCase());
+    if (params.joinedAt?.trim()) url.searchParams.set('joinedAt', params.joinedAt.trim());
+    if (params.lastSeenAt?.trim()) url.searchParams.set('lastSeenAt', params.lastSeenAt.trim());
+
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      mode: 'cors',
+      redirect: 'follow',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) {
+      return { allowed: true };
+    }
+    const rawText = await res.text().catch(() => '');
+    const parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+    if (!parsed || typeof parsed !== 'object') {
+      return { allowed: true };
+    }
+    if (parsed.allowed === false) {
+      return {
+        allowed: false,
+        reason:
+          typeof parsed.reason === 'string' && parsed.reason.trim()
+            ? parsed.reason.trim()
+            : 'El administrador retiró la autorización de este dispositivo.',
+      };
+    }
+    const rawEntry =
+      parsed.entry && typeof parsed.entry === 'object'
+        ? (parsed.entry as Record<string, unknown>)
+        : null;
+    if (rawEntry && typeof rawEntry.deviceId === 'string') {
+      return {
+        allowed: true,
+        entry: {
+          deviceId: rawEntry.deviceId.trim().toUpperCase(),
+          name:
+            typeof rawEntry.name === 'string' && rawEntry.name.trim()
+              ? rawEntry.name.trim()
+              : params.name?.trim() || 'Integrante',
+          ...(typeof rawEntry.email === 'string' && rawEntry.email.trim()
+            ? { email: rawEntry.email.trim().toLowerCase() }
+            : {}),
+          joinedAt:
+            typeof rawEntry.joinedAt === 'string' && rawEntry.joinedAt.trim()
+              ? rawEntry.joinedAt.trim()
+              : params.joinedAt || new Date().toISOString(),
+          lastSeenAt:
+            typeof rawEntry.lastSeenAt === 'string' && rawEntry.lastSeenAt.trim()
+              ? rawEntry.lastSeenAt.trim()
+              : params.lastSeenAt || new Date().toISOString(),
+        },
+      };
+    }
+    return { allowed: true };
+  } catch {
+    return { allowed: true };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function listGroupJoinsViaAppsScript(
+  spreadsheetId: string
+): Promise<{
+  joinedDevices: AppsScriptGroupJoinDevice[];
+  blockedDevices: AppsScriptGroupJoinDevice[];
+} | null> {
+  const cleanId = spreadsheetId.trim();
+  if (!cleanId) return null;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 4_000) : null;
+
+  try {
+    const url = new URL(GAS_WEB_APP_URL);
+    url.searchParams.set('action', 'listGroupJoins');
+    url.searchParams.set('spreadsheetId', cleanId);
+
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      mode: 'cors',
+      redirect: 'follow',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) return null;
+    const rawText = await res.text().catch(() => '');
+    const parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+    if (!parsed || typeof parsed !== 'object' || parsed.ok !== true) return null;
+
+    const toEntries = (arr: unknown): AppsScriptGroupJoinDevice[] => {
+      if (!Array.isArray(arr)) return [];
+      const out: AppsScriptGroupJoinDevice[] = [];
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.deviceId !== 'string' || !rec.deviceId.trim()) continue;
+        const nowIso = new Date().toISOString();
+        out.push({
+          deviceId: rec.deviceId.trim().toUpperCase(),
+          name:
+            typeof rec.name === 'string' && rec.name.trim()
+              ? rec.name.trim()
+              : 'Integrante',
+          ...(typeof rec.email === 'string' && rec.email.trim()
+            ? { email: rec.email.trim().toLowerCase() }
+            : {}),
+          joinedAt:
+            typeof rec.joinedAt === 'string' && rec.joinedAt.trim() ? rec.joinedAt.trim() : nowIso,
+          lastSeenAt:
+            typeof rec.lastSeenAt === 'string' && rec.lastSeenAt.trim()
+              ? rec.lastSeenAt.trim()
+              : nowIso,
+        });
+      }
+      return out;
+    };
+
+    return {
+      joinedDevices: toEntries(parsed.joinedDevices),
+      blockedDevices: toEntries(parsed.blockedDevices),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function setGroupDeviceStatusViaAppsScript(params: {
+  spreadsheetId: string;
+  deviceId: string;
+  status: 'ACTIVE' | 'BLOCKED';
+  name?: string;
+  email?: string;
+}): Promise<void> {
+  const spreadsheetId = params.spreadsheetId.trim();
+  const deviceId = params.deviceId.trim().toUpperCase();
+  if (!spreadsheetId || !deviceId) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 4_000) : null;
+
+  try {
+    const url = new URL(GAS_WEB_APP_URL);
+    url.searchParams.set('action', 'setGroupDeviceStatus');
+    url.searchParams.set('spreadsheetId', spreadsheetId);
+    url.searchParams.set('deviceId', deviceId);
+    url.searchParams.set('status', params.status);
+    if (params.name?.trim()) url.searchParams.set('name', params.name.trim());
+    if (params.email?.trim()) url.searchParams.set('email', params.email.trim().toLowerCase());
+
+    await fetch(url.toString(), {
+      method: 'GET',
+      mode: 'cors',
+      redirect: 'follow',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch {
+    // Non-blocking best effort
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
