@@ -15,9 +15,6 @@ import {
 import {
   buildGroupInviteUrl,
   fetchRemoteSupportConfig,
-  listGroupJoinsViaAppsScript,
-  registerGroupJoinViaAppsScript,
-  setGroupDeviceStatusViaAppsScript,
   verifyLicenseViaAppsScript,
 } from './services/googleSheetsPublic';
 import {
@@ -701,7 +698,10 @@ export default function App() {
       } catch {
         // ignore browser focus restriction
       }
-      if (stageRef.current === 'hub' || stageRef.current === 'workspace') {
+      if (
+        (stageRef.current === 'hub' || stageRef.current === 'workspace') &&
+        (isActivatedRef.current || sessionRef.current?.isDemo)
+      ) {
         void handleJoinGroupRef.current(rawUrl).catch(() => {});
       } else {
         pendingSharedGroupRef.current = rawUrl;
@@ -1358,7 +1358,7 @@ export default function App() {
       const existingEntry = (baseAccess?.joinedDevices || []).find(
         (d) => d.deviceId.trim().toUpperCase() === cleanDevId
       );
-      let entry: GroupDeviceEntry = {
+      const entry: GroupDeviceEntry = {
         deviceId: cleanDevId,
         name: cleanName,
         ...(cleanEmail ? { email: cleanEmail } : {}),
@@ -1378,28 +1378,6 @@ export default function App() {
           };
         }
         return { allowed: true, entry };
-      }
-
-      if (!options?.skipRemote) {
-        const remoteJoin = await registerGroupJoinViaAppsScript({
-          spreadsheetId: sheetId,
-          deviceId: cleanDevId,
-          name: cleanName,
-          email: cleanEmail,
-          joinedAt: entry.joinedAt,
-          lastSeenAt: entry.lastSeenAt,
-        });
-        if (!remoteJoin.allowed) {
-          return {
-            allowed: false,
-            reason:
-              remoteJoin.reason ||
-              'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.',
-          };
-        }
-        if (remoteJoin.entry) {
-          entry = remoteJoin.entry;
-        }
       }
 
       const latestCached = loadGroupCache(sheetId);
@@ -2070,6 +2048,47 @@ export default function App() {
         return check.valid;
       };
 
+      const validateLicenseBeforeSharedGroupOpen = async (
+        targetEmail: string,
+        pendingLink: string
+      ): Promise<boolean> => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          return true;
+        }
+        const storedCode = normalizeActivationCode(
+          savedActivation?.codigo || savedActivation?.requestCode || ''
+        );
+        if (!storedCode) return true;
+
+        const result = await verifyLicenseViaAppsScript({
+          code: storedCode,
+          minIntervalMs: 0,
+        });
+        if (!mounted) return false;
+        if (result.outcome !== 'revoked') {
+          return true;
+        }
+
+        clearActivationRecord();
+        isActivatedRef.current = false;
+        setIsActivated(false);
+        pendingSharedGroupRef.current = pendingLink;
+        const serverReason =
+          result.reason ||
+          'Tu código de activación fue eliminado o revocado por el administrador.';
+        setGeneratedCode((prev) => prev || storedCode);
+        if (targetEmail) {
+          setPendingEmail(targetEmail);
+          setActivationNotice(serverReason);
+          setStage('activation');
+        } else {
+          setActivationNotice(serverReason);
+          setAuthError(serverReason);
+          setStage('google-connect');
+        }
+        return false;
+      };
+
       // 1) Returning from signInWithRedirect OAuth flow
       if (redirectOutcome?.user) {
         const signedEmail = (redirectOutcome.user.email || '').trim().toLowerCase();
@@ -2113,6 +2132,7 @@ export default function App() {
               await saveBoundGoogleAccount(activeBound);
               if (mounted) setBoundAccount(activeBound);
             }
+            isActivatedRef.current = true;
             if (mounted) setIsActivated(true);
             if (tok && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
               try {
@@ -2130,24 +2150,28 @@ export default function App() {
                 // Keep cached groups offline
               }
             }
-            if (
-              sharedGroupParam &&
-              (await (async () => {
-                setInitialWorkspaceNav(null);
-                const def = defaultWorkspaceNavState();
-                workspaceNavRef.current = def;
-                setWorkspaceNavState(def);
-                return tryOpenPendingSharedGroup(sharedGroupParam, devId, activeBound, tok);
-              })())
-            ) {
-              void revalidateLocalLicenseInBackground('startup');
-              return;
+            if (sharedGroupParam) {
+              const licenseValid = await validateLicenseBeforeSharedGroupOpen(
+                signedEmail,
+                sharedGroupParam
+              );
+              if (!licenseValid) {
+                return;
+              }
+              setInitialWorkspaceNav(null);
+              const def = defaultWorkspaceNavState();
+              workspaceNavRef.current = def;
+              setWorkspaceNavState(def);
+              if (await tryOpenPendingSharedGroup(sharedGroupParam, devId, activeBound, tok)) {
+                return;
+              }
             }
             if (mounted) setStage('hub');
             void revalidateLocalLicenseInBackground('startup');
             return;
           }
 
+          isActivatedRef.current = false;
           setIsActivated(false);
           setStage('activation');
           return;
@@ -2155,19 +2179,32 @@ export default function App() {
       }
 
       // 2) Normal boot: 100 % offline validation of local license bound to (boundEmail + deviceId)
-      if (loadedBound?.email && (await checkLocalOfflineLicense(loadedBound.email))) {
-        const devCode = await deriveDeviceCode(loadedBound.email, devId);
+      const activationEmail = (loadedBound?.email || savedActivation?.email || '')
+        .trim()
+        .toLowerCase();
+      if (activationEmail && (await checkLocalOfflineLicense(activationEmail))) {
+        const effectiveBound: BoundGoogleAccount = loadedBound ?? {
+          email: activationEmail,
+          displayName: activationEmail,
+          boundAt: savedActivation?.activatedAt || new Date().toISOString(),
+        };
+        if (!loadedBound) {
+          await saveBoundGoogleAccount(effectiveBound);
+          if (mounted) setBoundAccount(effectiveBound);
+        }
+        const devCode = await deriveDeviceCode(activationEmail, devId);
         saveLastRequestCode(devCode);
         if (!mounted) return;
         setGeneratedCode(devCode);
-        setPendingEmail(loadedBound.email);
+        setPendingEmail(activationEmail);
+        isActivatedRef.current = true;
         setIsActivated(true);
 
         if (!isDriveLinkedFlag()) {
-          setDriveLinkedFlag(true, loadedBound.email);
+          setDriveLinkedFlag(true, activationEmail);
         }
 
-        const cachedTok = await loadCachedDriveTokenAsync(loadedBound.email);
+        const cachedTok = await loadCachedDriveTokenAsync(activationEmail);
         if (cachedTok && mounted) {
           accessTokenRef.current = cachedTok;
           setAccessToken(cachedTok);
@@ -2177,12 +2214,18 @@ export default function App() {
         }
 
         if (sharedGroupParam) {
+          const licenseValid = await validateLicenseBeforeSharedGroupOpen(
+            activationEmail,
+            sharedGroupParam
+          );
+          if (!licenseValid) {
+            return;
+          }
           setInitialWorkspaceNav(null);
           const def = defaultWorkspaceNavState();
           workspaceNavRef.current = def;
           setWorkspaceNavState(def);
-          if (await tryOpenPendingSharedGroup(sharedGroupParam, devId, loadedBound, cachedTok)) {
-            void revalidateLocalLicenseInBackground('startup');
+          if (await tryOpenPendingSharedGroup(sharedGroupParam, devId, effectiveBound, cachedTok)) {
             return;
           }
         }
@@ -2241,7 +2284,7 @@ export default function App() {
                   setInitialWorkspaceNav(restoredWsNav);
                   workspaceNavRef.current = restoredWsNav;
                   setWorkspaceNavState(restoredWsNav);
-                  if (await tryOpenPendingSharedGroup(targetId, devId, loadedBound, cachedTok)) {
+                  if (await tryOpenPendingSharedGroup(targetId, devId, effectiveBound, cachedTok)) {
                     void revalidateLocalLicenseInBackground('startup');
                     return;
                   }
@@ -2260,39 +2303,23 @@ export default function App() {
         clearActivationRecord();
       }
 
-      // 3) Bound Google account exists without active license -> still allow opening ?g=... links immediately without activation
+      // 3) Bound Google account exists without active license -> require activation before opening ?g=... links
       if (loadedBound?.email) {
         const devCode = await deriveDeviceCode(loadedBound.email, devId);
         saveLastRequestCode(devCode);
         if (!mounted) return;
         setGeneratedCode(devCode);
         setPendingEmail(loadedBound.email);
+        isActivatedRef.current = false;
         setIsActivated(false);
-        if (sharedGroupParam) {
-          setInitialWorkspaceNav(null);
-          const def = defaultWorkspaceNavState();
-          workspaceNavRef.current = def;
-          setWorkspaceNavState(def);
-          if (await tryOpenPendingSharedGroup(sharedGroupParam, devId, loadedBound, null)) {
-            return;
-          }
-        }
         setStage('activation');
         return;
       }
 
-      // 4) Fresh device -> allow opening ?g=... links directly in read-only mode even without Google login
+      // 4) Fresh device without active license -> require Google bind + license activation before opening ?g=... links
       if (mounted) {
+        isActivatedRef.current = false;
         setIsActivated(false);
-        if (sharedGroupParam) {
-          setInitialWorkspaceNav(null);
-          const def = defaultWorkspaceNavState();
-          workspaceNavRef.current = def;
-          setWorkspaceNavState(def);
-          if (await tryOpenPendingSharedGroup(sharedGroupParam, devId, null, null)) {
-            return;
-          }
-        }
         setStage('google-connect');
       }
       } catch {
@@ -3096,6 +3123,7 @@ export default function App() {
         await saveBoundGoogleAccount(newBound);
         setBoundAccount(newBound);
       }
+      isActivatedRef.current = true;
       setIsActivated(true);
 
       await migratePendingLocalWorkspacesToDrive(token, signedUser, activeDeviceId);
@@ -3127,6 +3155,11 @@ export default function App() {
     deviceCode: string;
     usedAt?: string;
   }) => {
+    const resolvedDeviceId =
+      deviceId || deviceIdRef.current || (await getOrCreateDeviceIdentity()).deviceId;
+    if (!deviceId) setDeviceId(resolvedDeviceId);
+    deviceIdRef.current = resolvedDeviceId;
+
     const activeEmail = (
       pendingEmail ||
       boundAccount?.email ||
@@ -3140,7 +3173,7 @@ export default function App() {
     setActivationNotice(null);
 
     saveActivationRecord({
-      deviceId,
+      deviceId: resolvedDeviceId,
       requestCode: normalizedCode,
       codigo: normalizedCode,
       email: activeEmail || undefined,
@@ -3158,8 +3191,10 @@ export default function App() {
       };
       await saveBoundGoogleAccount(lockedAccount);
       setBoundAccount(lockedAccount);
+      boundAccountRef.current = lockedAccount;
     }
 
+    isActivatedRef.current = true;
     setIsActivated(true);
 
     if (pendingSharedGroupRef.current) {
@@ -3820,6 +3855,85 @@ export default function App() {
       return;
     }
 
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    // Validate guest's own license first before loading any shared group JSON
+    if (!sessionRef.current?.isDemo) {
+      const savedAct = loadSavedActivation();
+      const activeDevId = (deviceIdRef.current || deviceId || savedAct?.deviceId || '').trim();
+      const licenseEmail = (
+        boundAccountRef.current?.email ||
+        savedAct?.email ||
+        googleUser?.email ||
+        pendingEmail ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+
+      const hasRecord = Boolean(
+        savedAct?.activated && activeDevId && savedAct.deviceId === activeDevId
+      );
+      const offlineCodeValid =
+        hasRecord && licenseEmail && savedAct?.requestCode
+          ? (
+              await verifyDeviceCodeForAccountAndDevice({
+                enteredCode: savedAct.requestCode,
+                email: licenseEmail,
+                deviceId: activeDevId,
+              })
+            ).valid
+          : false;
+
+      if (!offlineCodeValid) {
+        pendingSharedGroupRef.current = linkOrId;
+        isActivatedRef.current = false;
+        setIsActivated(false);
+        const msg = 'Activa tu licencia en este dispositivo antes de unirte a un grupo compartido.';
+        if (licenseEmail) {
+          setPendingEmail(licenseEmail);
+          setActivationNotice(msg);
+          setStage('activation');
+        } else {
+          setAuthError(msg);
+          setStage('google-connect');
+        }
+        return;
+      }
+
+      if (!isOffline) {
+        const storedCode = normalizeActivationCode(
+          savedAct?.codigo || savedAct?.requestCode || ''
+        );
+        if (storedCode) {
+          const licCheck = await verifyLicenseViaAppsScript({
+            code: storedCode,
+            minIntervalMs: 30_000,
+          });
+          if (licCheck.outcome === 'revoked') {
+            clearActivationRecord();
+            pendingSharedGroupRef.current = linkOrId;
+            isActivatedRef.current = false;
+            setIsActivated(false);
+            const revokedReason =
+              licCheck.reason ||
+              'Tu código de activación fue eliminado o revocado por el administrador.';
+            setGeneratedCode((prev) => prev || storedCode);
+            if (licenseEmail) {
+              setPendingEmail(licenseEmail);
+              setActivationNotice(revokedReason);
+              setStage('activation');
+            } else {
+              setActivationNotice(revokedReason);
+              setAuthError(revokedReason);
+              setStage('google-connect');
+            }
+            return;
+          }
+        }
+      }
+    }
+
     // Synchronous local owner match first (never block on network)
     const ownedPool = dedupeGroupSummaries([
       ...loadOwnedGroupsCache(),
@@ -3830,8 +3944,6 @@ export default function App() {
       linkOrId,
       promotedGroupIdMapRef.current
     );
-
-    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
     if (ownedMatch) {
       removeJoinedGroup(sheetId);
@@ -4931,7 +5043,7 @@ export default function App() {
           setWorkspaceSyncNotice({
             message:
               exactReason ||
-              'No se pudo conectar con Google Apps Script para actualizar el grupo.',
+              'No se pudo descargar el archivo público del grupo desde Google Drive.',
           });
           return;
         }
@@ -5769,10 +5881,6 @@ export default function App() {
 
           let cloudAccess: GroupAccessConfig | undefined;
           let cloudSnap: AtrilRepertoireSnapshot | undefined;
-          const appsScriptJoins =
-            !isLocalPendingGroupId(targetId) && isOnline
-              ? await listGroupJoinsViaAppsScript(targetId).catch(() => null)
-              : null;
 
           if (!isLocalPendingGroupId(targetId) && isOnline && tok) {
             const canHitDrive = !getSheetsRateLimitState().isCoolingDown;
@@ -5802,7 +5910,6 @@ export default function App() {
               cached?.snapshot.groupAccess?.blockedDevices ??
               currentAccess.blockedDevices ??
               []),
-            ...(appsScriptJoins?.blockedDevices ?? []),
           ];
           const mergedBlockedMap = new Map<string, GroupDeviceEntry>();
           for (const b of baseBlocked) {
@@ -5833,7 +5940,6 @@ export default function App() {
             mergeJoinedDeviceLists(
               [
                 cloudAccess?.joinedDevices,
-                appsScriptJoins?.joinedDevices,
                 cached?.snapshot.groupAccess?.joinedDevices,
                 currentAccess.joinedDevices,
               ],
@@ -6008,19 +6114,6 @@ export default function App() {
             trash,
           };
           await syncSnapshotToCloud(session, nextSnap);
-          if (
-            !session.isDemo &&
-            session.spreadsheetId &&
-            !isLocalPendingGroupId(session.spreadsheetId)
-          ) {
-            void setGroupDeviceStatusViaAppsScript({
-              spreadsheetId: session.spreadsheetId,
-              deviceId: device.deviceId,
-              status: 'BLOCKED',
-              name: device.name,
-              email: device.email,
-            });
-          }
           setConfirmDialog((d) => ({ ...d, isOpen: false }));
         } finally {
           setIsConfirmBusy(false);
@@ -6068,15 +6161,6 @@ export default function App() {
       trash,
     };
     queueBackgroundSync(nextSnap);
-    if (!session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
-      void setGroupDeviceStatusViaAppsScript({
-        spreadsheetId: session.spreadsheetId,
-        deviceId: device.deviceId,
-        status: 'ACTIVE',
-        name: device.name,
-        email: device.email,
-      });
-    }
   };
 
   const handleDeleteCurrentGroup = () => {

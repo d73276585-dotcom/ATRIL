@@ -389,51 +389,49 @@ test('saveSpreadsheetSnapshot patches JSON content with songs, groupAccess, and 
   }
 });
 
-test('loadPublicGroupSpreadsheet reads public group via Google Apps Script getGroup without drive/v3/files calls, deduplicates polls, respects minIntervalMs, and backs off on 429', async () => {
+test('loadPublicGroupSpreadsheet reads public group directly from Google Drive without Apps Script or unkeyed drive/v3/files calls, deduplicates polls, respects minIntervalMs, and backs off on 429', async () => {
   const originalFetch = globalThis.fetch;
-  let gasFetchCount = 0;
+  let driveFetchCount = 0;
   let currentSongTitle = 'CANCION INICIAL';
   const requestedUrls: string[] = [];
 
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
 
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     requestedUrls.push(url);
+    const authHeader = new Headers(init?.headers).get('Authorization');
+    if (authHeader) {
+      throw new Error(`Unexpected Authorization header on public group read: ${authHeader}`);
+    }
 
-    if (url.includes('script.google.com') && url.includes('action=getGroup')) {
-      gasFetchCount += 1;
-      if (url.includes('pub-429')) {
+    if (url.includes('drive.usercontent.google.com/download')) {
+      driveFetchCount += 1;
+      if (url.includes('id=pub-429')) {
         return new Response('Too Many Requests', { status: 429 });
       }
-      if (url.includes('fileId=pub-1')) {
+      if (url.includes('id=pub-1')) {
         return new Response(
           JSON.stringify({
-            ok: true,
-            id: 'pub-1',
-            title: 'Grupo: Orquesta Live.json',
-            status: 'ACTIVE',
-            data: {
-              format: 'atril-json-v1',
-              type: 'group',
-              name: 'Grupo: Orquesta Live.json',
-              songs: [
-                {
-                  id: '1',
-                  orden: 1,
-                  titulo: currentSongTitle,
-                  tonoOriginal: 'C',
-                  modalidad: 'MAYOR',
-                  genero: 'CUMBIA',
-                  ritmo: 'CUMBIA',
-                  letraConAcordes: '[C]Letra',
-                  tonosCantantes: {},
-                },
-              ],
-              repertorios: {},
-              ritmosOrder: ['CUMBIA'],
-            },
+            format: 'atril-json-v1',
+            type: 'group',
+            name: 'Grupo: Orquesta Live.json',
+            songs: [
+              {
+                id: '1',
+                orden: 1,
+                titulo: currentSongTitle,
+                tonoOriginal: 'C',
+                modalidad: 'MAYOR',
+                genero: 'CUMBIA',
+                ritmo: 'CUMBIA',
+                letraConAcordes: '[C]Letra',
+                tonosCantantes: {},
+              },
+            ],
+            repertorios: {},
+            ritmosOrder: ['CUMBIA'],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -443,14 +441,18 @@ test('loadPublicGroupSpreadsheet reads public group via Google Apps Script getGr
   }) as typeof fetch;
 
   try {
-    // Concurrent initial calls deduplicate to a single Apps Script getGroup fetch
+    // Concurrent initial calls deduplicate to a single direct Drive download fetch
     const [a, b] = await Promise.all([
       loadPublicGroupSpreadsheet('pub-1', null),
       loadPublicGroupSpreadsheet('pub-1', null),
     ]);
     assert.equal(a.title, 'Grupo: Orquesta Live.json');
     assert.equal(b.snapshot.songs[0].titulo, 'CANCION INICIAL');
-    assert.equal(gasFetchCount, 1);
+    assert.equal(driveFetchCount, 1);
+    assert.equal(
+      requestedUrls.some((u) => u.includes('script.google.com')),
+      false
+    );
     assert.equal(
       requestedUrls.some((u) => u.includes('googleapis.com/drive/v3')),
       false
@@ -463,7 +465,7 @@ test('loadPublicGroupSpreadsheet reads public group via Google Apps Script getGr
     // Non-forced call hits cache (0 fetches)
     const cached = await loadPublicGroupSpreadsheet('pub-1', null);
     assert.equal(cached.snapshot.songs[0].titulo, 'CANCION INICIAL');
-    assert.equal(gasFetchCount, 1);
+    assert.equal(driveFetchCount, 1);
 
     // Forced call gated by minIntervalMs reuses cache
     await loadPublicGroupSpreadsheet('pub-1', null, {
@@ -471,9 +473,9 @@ test('loadPublicGroupSpreadsheet reads public group via Google Apps Script getGr
       skipTitleProbe: true,
       minIntervalMs: 60_000,
     });
-    assert.equal(gasFetchCount, 1);
+    assert.equal(driveFetchCount, 1);
 
-    // Forced background poll fetches new JSON in 1 Apps Script call without touching drive/v3
+    // Forced background poll fetches new JSON directly from Drive without touching Apps Script
     currentSongTitle = 'CANCION EDITADA ADMIN';
     const updated = await loadPublicGroupSpreadsheet('pub-1', null, {
       forceRefresh: true,
@@ -481,9 +483,9 @@ test('loadPublicGroupSpreadsheet reads public group via Google Apps Script getGr
     });
     assert.equal(updated.title, 'Grupo: Orquesta Live.json');
     assert.equal(updated.snapshot.songs[0].titulo, 'CANCION EDITADA ADMIN');
-    assert.equal(gasFetchCount, 2);
+    assert.equal(driveFetchCount, 2);
     assert.equal(
-      requestedUrls.some((u) => u.includes('googleapis.com/drive/v3')),
+      requestedUrls.some((u) => u.includes('script.google.com')),
       false
     );
 
@@ -507,44 +509,40 @@ test('loadPublicGroupSpreadsheet reads public group via Google Apps Script getGr
   }
 });
 
-test('loadPublicGroupSpreadsheet with preferPublicFirst uses Apps Script getGroup without calling drive/v3 even when member has accessToken', async () => {
+test('loadPublicGroupSpreadsheet reads directly from Drive without Authorization header or Apps Script even when member passes an accessToken', async () => {
   const originalFetch = globalThis.fetch;
   const calledUrls: string[] = [];
+  const authHeadersSeen: Array<string | null> = [];
 
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
 
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     calledUrls.push(url);
+    authHeadersSeen.push(new Headers(init?.headers).get('Authorization'));
 
-    if (url.includes('script.google.com') && url.includes('action=getGroup')) {
+    if (url.includes('drive.usercontent.google.com/download') && url.includes('id=pub-pref')) {
       return new Response(
         JSON.stringify({
-          ok: true,
-          id: 'pub-pref',
-          title: 'Grupo: Orquesta Viva.json',
-          status: 'ACTIVE',
-          data: {
-            format: 'atril-json-v1',
-            type: 'group',
-            name: 'Grupo: Orquesta Viva.json',
-            songs: [
-              {
-                id: '1',
-                orden: 1,
-                titulo: 'CAMBIO ADMIN VIVO',
-                tonoOriginal: 'D',
-                modalidad: 'MAYOR',
-                genero: 'CUMBIA',
-                ritmo: 'CUMBIA',
-                letraConAcordes: '[D]Vivo',
-                tonosCantantes: {},
-              },
-            ],
-            repertorios: {},
-            ritmosOrder: ['CUMBIA'],
-          },
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: Orquesta Viva.json',
+          songs: [
+            {
+              id: '1',
+              orden: 1,
+              titulo: 'CAMBIO ADMIN VIVO',
+              tonoOriginal: 'D',
+              modalidad: 'MAYOR',
+              genero: 'CUMBIA',
+              ritmo: 'CUMBIA',
+              letraConAcordes: '[D]Vivo',
+              tonosCantantes: {},
+            },
+          ],
+          repertorios: {},
+          ritmosOrder: ['CUMBIA'],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
@@ -559,11 +557,19 @@ test('loadPublicGroupSpreadsheet with preferPublicFirst uses Apps Script getGrou
     });
     assert.equal(res.snapshot.songs[0].titulo, 'CAMBIO ADMIN VIVO');
     assert.equal(
+      calledUrls.some((u) => u.includes('script.google.com')),
+      false
+    );
+    assert.equal(
       calledUrls.some((u) => u.includes('googleapis.com/drive/v3')),
       false
     );
     assert.equal(
-      calledUrls.some((u) => u.includes('script.google.com') && u.includes('action=getGroup') && u.includes('_ts=')),
+      authHeadersSeen.some((h) => Boolean(h)),
+      false
+    );
+    assert.equal(
+      calledUrls.some((u) => u.includes('drive.usercontent.google.com/download') && u.includes('_ts=')),
       true
     );
   } finally {
@@ -573,7 +579,7 @@ test('loadPublicGroupSpreadsheet with preferPublicFirst uses Apps Script getGrou
   }
 });
 
-test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive file with atrilDeleted metadata, and Apps Script / deleted reads detect GroupDeletedError', async () => {
+test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive file with atrilDeleted metadata, and direct public reads detect GroupDeletedError', async () => {
   const originalFetch = globalThis.fetch;
   const sequence: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -591,35 +597,25 @@ test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive f
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.includes('action=getGroup') && url.includes('drv-del-marked')) {
+    if (url.includes('id=drv-del-marked')) {
       return new Response(
         JSON.stringify({
-          ok: true,
-          id: 'drv-del-marked',
-          data: {
-            format: 'atril-json-v1',
-            type: 'group',
-            name: 'Grupo: Marked.json',
-            deleted: true,
-            status: 'DELETED',
-            songs: [{ id: '1', orden: 1, titulo: 'TEMA', tonoOriginal: 'C', modalidad: 'MAYOR', genero: 'CUMBIA', ritmo: 'CUMBIA', letraConAcordes: '', tonosCantantes: {} }],
-            repertorios: {},
-            ritmosOrder: ['CUMBIA'],
-          },
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: Marked.json',
+          deleted: true,
+          status: 'DELETED',
+          songs: [{ id: '1', orden: 1, titulo: 'TEMA', tonoOriginal: 'C', modalidad: 'MAYOR', genero: 'CUMBIA', ritmo: 'CUMBIA', letraConAcordes: '', tonosCantantes: {} }],
+          repertorios: {},
+          ritmosOrder: ['CUMBIA'],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('action=getGroup') && url.includes('drv-del-trashed')) {
+    if (url.includes('id=drv-del-trashed')) {
       return new Response(
-        JSON.stringify({
-          ok: false,
-          deleted: true,
-          status: 'DELETED',
-          httpStatus: 404,
-          reason: 'Archivo en papelera exacto desde Apps Script',
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
+        '<!DOCTYPE html><html><body>El archivo que solicitaste está en la papelera.</body></html>',
+        { status: 200, headers: { 'Content-Type': 'text/html' } }
       );
     }
     if (url.includes('drv-del-404')) {
@@ -947,7 +943,7 @@ test('findOrCreateGroupSpreadsheet ensures anyone/reader permission on pre-exist
   }
 });
 
-test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v3 without token and throws 503/502 (NOT GroupDeletedError) when Apps Script lacks getGroup or returns HTML/CORS errors', async () => {
+test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com, script.google.com, or unkeyed drive/v3, and throws 502 (NOT GroupDeletedError) on CORS/network errors', async () => {
   const originalFetch = globalThis.fetch;
   const originalConsoleError = console.error;
   const loggedErrors: unknown[][] = [];
@@ -955,10 +951,9 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v
     loggedErrors.push(args);
   };
 
-  const legacyGroupId = '1LegacyAppsScriptId2026AbCdEfGhIjKl';
-  const htmlGroupId = '1HtmlRedirectGroupId2026AbCdEfGhIj';
+  const corsGroupId = '1CorsBlockedGroupId2026AbCdEfGhIjK';
   const calledUrls: string[] = [];
-  let mode: 'legacy' | 'html' | 'active' = 'legacy';
+  let mode: 'corsError' | 'http500' | 'active' = 'corsError';
 
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
@@ -968,37 +963,24 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v
     calledUrls.push(url);
     const headers = new Headers(init?.headers);
     if (headers.get('Authorization')) {
-      // Simulate non-owner drive.file token getting 404 for another user's file
-      return new Response('Not Found for non-owner token', { status: 404 });
+      throw new Error(`Unexpected Authorization header: ${url}`);
     }
 
-    if (url.includes('script.google.com') && url.includes('action=getGroup')) {
-      if (mode === 'legacy') {
-        return new Response(
-          JSON.stringify({ ok: true, service: 'ATRIL Licencias', status: 'ready' }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-      if (mode === 'html') {
-        return new Response('<!DOCTYPE html><html><title>Sign in</title></html>', {
-          status: 200,
-          headers: { 'Content-Type': 'text/html' },
-        });
-      }
+    if (mode === 'corsError') {
+      throw new TypeError('Failed to fetch (CORS)');
+    }
+    if (mode === 'http500') {
+      return new Response('Bad Gateway', { status: 502 });
+    }
+    if (url.includes(`id=${corsGroupId}`)) {
       return new Response(
         JSON.stringify({
-          ok: true,
-          id: htmlGroupId,
-          title: 'Grupo: F.json',
-          status: 'ACTIVE',
-          data: {
-            format: 'atril-json-v1',
-            type: 'group',
-            name: 'Grupo: F.json',
-            songs: [],
-            repertorios: {},
-            ritmosOrder: ['CUMBIA'],
-          },
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: F.json',
+          songs: [],
+          repertorios: {},
+          ritmosOrder: ['CUMBIA'],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
@@ -1009,14 +991,18 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v
 
   try {
     await assert.rejects(
-      () => loadPublicGroupSpreadsheet(legacyGroupId, null, { forceRefresh: true }),
+      () => loadPublicGroupSpreadsheet(corsGroupId, null, { forceRefresh: true }),
       (err: unknown) =>
         err instanceof GoogleWorkspaceError &&
-        err.status === 503 &&
+        err.status === 502 &&
         !isGroupDeletedError(err)
     );
     assert.equal(
       calledUrls.some((u) => u.includes('firestore.googleapis.com')),
+      false
+    );
+    assert.equal(
+      calledUrls.some((u) => u.includes('script.google.com')),
       false
     );
     assert.equal(
@@ -1025,27 +1011,10 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v
     );
     assert.ok(loggedErrors.length >= 1);
 
-    // Subsequent automatic call respects brief unsupported cooldown without spamming Apps Script or Firestore
-    const gasCountBefore = calledUrls.filter((u) => u.includes('script.google.com')).length;
-    await assert.rejects(
-      () => loadPublicGroupSpreadsheet('1AnotherGroupId2026AbCdEfGhIjKlMn', null, { forceRefresh: true }),
-      (err: unknown) =>
-        err instanceof GoogleWorkspaceError &&
-        err.status === 503 &&
-        !isGroupDeletedError(err)
-    );
-    const gasCountAfter = calledUrls.filter((u) => u.includes('script.google.com')).length;
-    assert.equal(gasCountAfter, gasCountBefore);
-    assert.equal(
-      calledUrls.some((u) => u.includes('firestore.googleapis.com')),
-      false
-    );
-
-    // HTML response + non-owner token 404 must throw 502 (NEVER GroupDeletedError), and clearErrorHalt recovers once Apps Script is fixed
-    mode = 'html';
+    mode = 'http500';
     await assert.rejects(
       () =>
-        loadPublicGroupSpreadsheet(htmlGroupId, 'member-non-owner-token', {
+        loadPublicGroupSpreadsheet(corsGroupId, 'member-non-owner-token', {
           forceRefresh: true,
           clearErrorHalt: true,
         }),
@@ -1056,7 +1025,7 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v
     );
 
     mode = 'active';
-    const recovered = await loadPublicGroupSpreadsheet(htmlGroupId, null, {
+    const recovered = await loadPublicGroupSpreadsheet(corsGroupId, null, {
       forceRefresh: true,
       clearErrorHalt: true,
     });
@@ -1069,7 +1038,7 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com or drive/v
   }
 });
 
-test('loadPublicGroupSpreadsheet strictly queries Apps Script getGroup without drive/v3/files calls, halts on 403, and preserves exact getGroup ok:false reason', async () => {
+test('loadPublicGroupSpreadsheet ignores guest OAuth tokens, never calls Apps Script, and halts repeated calls on 403', async () => {
   const originalFetch = globalThis.fetch;
   const originalConsoleError = console.error;
   const loggedErrors: unknown[][] = [];
@@ -1090,50 +1059,39 @@ test('loadPublicGroupSpreadsheet strictly queries Apps Script getGroup without d
     const auth = headers.get('Authorization');
     requestsSeen.push({ url, auth });
 
-    if (url.includes('googleapis.com/drive/v3/files')) {
-      throw new Error(`Unexpected direct drive/v3/files call: ${url}`);
+    if (url.includes('script.google.com')) {
+      throw new Error(`Unexpected Apps Script call: ${url}`);
+    }
+    if (url.includes('googleapis.com/drive/v3/files') && !url.includes('key=')) {
+      throw new Error(`Unexpected unkeyed drive/v3/files call: ${url}`);
     }
 
-    if (url.includes('script.google.com') && url.includes(`fileId=${forbiddenId}`)) {
+    if (url.includes(`id=${forbiddenId}`)) {
       forbiddenCalls += 1;
-      return new Response(
-        JSON.stringify({
-          ok: false,
-          status: 'FORBIDDEN',
-          httpStatus: 403,
-          reason: 'Archivo sin permiso público (403 exacto desde GAS).',
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
+      return new Response('Forbidden', { status: 403 });
     }
 
-    if (url.includes('script.google.com') && url.includes(`fileId=${groupId}`)) {
+    if (url.includes(`id=${groupId}`)) {
       return new Response(
         JSON.stringify({
-          ok: true,
-          id: groupId,
-          title: 'Grupo: Banda Publica.json',
-          status: 'ACTIVE',
-          data: {
-            format: 'atril-json-v1',
-            type: 'group',
-            name: 'Grupo: Banda Publica.json',
-            songs: [
-              {
-                id: '1',
-                orden: 1,
-                titulo: 'CANCION COMPARTIDA OK',
-                tonoOriginal: 'Am',
-                modalidad: 'MENOR',
-                genero: 'FOLKLORE',
-                ritmo: 'MORENADA',
-                letraConAcordes: '[Am]Listo',
-                tonosCantantes: {},
-              },
-            ],
-            repertorios: {},
-            ritmosOrder: ['MORENADA'],
-          },
+          format: 'atril-json-v1',
+          type: 'group',
+          name: 'Grupo: Banda Publica.json',
+          songs: [
+            {
+              id: '1',
+              orden: 1,
+              titulo: 'CANCION COMPARTIDA OK',
+              tonoOriginal: 'Am',
+              modalidad: 'MENOR',
+              genero: 'FOLKLORE',
+              ritmo: 'MORENADA',
+              letraConAcordes: '[Am]Listo',
+              tonosCantantes: {},
+            },
+          ],
+          repertorios: {},
+          ritmosOrder: ['MORENADA'],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
@@ -1143,13 +1101,13 @@ test('loadPublicGroupSpreadsheet strictly queries Apps Script getGroup without d
   }) as typeof fetch;
 
   try {
-    // 1) Even if caller passes a token (valid or 'null'), loadPublicGroupSpreadsheet goes strictly to Apps Script getGroup
+    // 1) Even if caller passes a token (valid or 'null'), loadPublicGroupSpreadsheet never sends Authorization or hits Apps Script
     const fromBadToken = await loadPublicGroupSpreadsheet(groupId, 'null', {
       forceRefresh: true,
     });
     assert.equal(fromBadToken.snapshot.songs[0].titulo, 'CANCION COMPARTIDA OK');
     assert.equal(
-      requestsSeen.some((entry) => entry.url.includes('googleapis.com/drive/v3/files')),
+      requestsSeen.some((entry) => Boolean(entry.auth) || entry.url.includes('script.google.com')),
       false
     );
 
@@ -1162,24 +1120,26 @@ test('loadPublicGroupSpreadsheet strictly queries Apps Script getGroup without d
     assert.equal(fromNonOwner.title, 'Grupo: Banda Publica.json');
     assert.equal(fromNonOwner.snapshot.songs[0].titulo, 'CANCION COMPARTIDA OK');
     assert.equal(
-      requestsSeen.some((entry) => entry.url.includes('googleapis.com/drive/v3/files')),
+      requestsSeen.some((entry) => Boolean(entry.auth) || entry.url.includes('script.google.com')),
       false
     );
 
-    // 2) On ok: false (403), logs and throws exact reason from getGroup and halts repeated calls
+    // 2) On HTTP 403, logs Drive file URL and halts repeated calls
     await assert.rejects(
       () => loadPublicGroupSpreadsheet(forbiddenId, 'other-user-token', { forceRefresh: true }),
       (err: unknown) =>
         err instanceof GoogleWorkspaceError &&
         err.status === 403 &&
-        err.message === 'Archivo sin permiso público (403 exacto desde GAS).'
+        err.message.includes(`drive.google.com/file/d/${forbiddenId}/view`)
     );
     assert.equal(
-      loggedErrors.some((args) => JSON.stringify(args).includes('Archivo sin permiso público (403 exacto desde GAS).')),
+      loggedErrors.some((args) =>
+        JSON.stringify(args).includes(`drive.google.com/file/d/${forbiddenId}/view`)
+      ),
       true
     );
     const callsAfterFirst403 = forbiddenCalls;
-    assert.equal(callsAfterFirst403, 1);
+    assert.ok(callsAfterFirst403 >= 1);
 
     await assert.rejects(
       () => loadPublicGroupSpreadsheet(forbiddenId, null, { forceRefresh: true }),
@@ -1332,7 +1292,7 @@ test('saveSpreadsheetSnapshot restores and caches anyone/reader permission for p
   }
 });
 
-test('loadPublicGroupSpreadsheet uses direct public Drive download fallback when Apps Script getGroup returns FORBIDDEN', async () => {
+test('loadPublicGroupSpreadsheet falls back between direct Drive public download endpoints and throws 403 on Sign-In HTML walls', async () => {
   const originalFetch = globalThis.fetch;
   const originalConsoleError = console.error;
   const loggedErrors: unknown[][] = [];
@@ -1351,20 +1311,15 @@ test('loadPublicGroupSpreadsheet uses direct public Drive download fallback when
     const url = String(input);
     calledUrls.push(url);
 
-    if (url.includes('script.google.com') && url.includes('action=getGroup')) {
-      return new Response(
-        JSON.stringify({
-          ok: false,
-          status: 'FORBIDDEN',
-          httpStatus: 403,
-          reason: 'No se puede acceder al archivo del grupo en Drive. Verifica que el enlace público esté activo.',
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
+    if (
+      url.includes('drive.usercontent.google.com/download') &&
+      url.includes(`id=${crossAccountId}`)
+    ) {
+      throw new TypeError('Blocked or transient failure on usercontent endpoint');
     }
 
     if (
-      url.includes('drive.usercontent.google.com/download') &&
+      url.includes('drive.google.com/uc') &&
       url.includes(`id=${crossAccountId}`)
     ) {
       return new Response(
@@ -1393,7 +1348,7 @@ test('loadPublicGroupSpreadsheet uses direct public Drive download fallback when
     }
 
     if (url.includes('drive.usercontent.google.com/download') && url.includes(`id=${privateId}`)) {
-      return new Response('<!DOCTYPE html><html><title>Sign in</title></html>', {
+      return new Response('<!DOCTYPE html><html><title>Sign in</title>accounts.google.com</html>', {
         status: 200,
         headers: { 'Content-Type': 'text/html' },
       });
@@ -1409,6 +1364,10 @@ test('loadPublicGroupSpreadsheet uses direct public Drive download fallback when
     assert.equal(recovered.title, 'Grupo: CrossAccount.json');
     assert.equal(recovered.snapshot.songs[0].titulo, 'RESPALDO PUBLICO DIRECTO');
     assert.equal(
+      calledUrls.some((u) => u.includes('script.google.com')),
+      false
+    );
+    assert.equal(
       calledUrls.some((u) => u.includes('googleapis.com/drive/v3/files')),
       false
     );
@@ -1418,7 +1377,9 @@ test('loadPublicGroupSpreadsheet uses direct public Drive download fallback when
       (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 403
     );
     assert.equal(
-      loggedErrors.some((args) => JSON.stringify(args).includes(`drive.google.com/file/d/${privateId}/view`)),
+      loggedErrors.some((args) =>
+        JSON.stringify(args).includes(`drive.google.com/file/d/${privateId}/view`)
+      ),
       true
     );
   } finally {

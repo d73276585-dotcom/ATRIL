@@ -11,7 +11,7 @@ import {
   DEFAULT_RITMOS_ORDER,
   SEED_SONGS,
 } from '../data/seedRepertoire';
-import { formatGroupDisplayName, GAS_WEB_APP_URL } from '../utils/activation';
+import { formatGroupDisplayName } from '../utils/activation';
 import { sortSongsCorrelative } from '../utils/correlativeOrder';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
@@ -142,7 +142,6 @@ const inFlightConfigAccessReads = new Map<
 
 const verifiedPublicAnyoneGroupIds = new Set<string>();
 const haltedPublicGroupErrors = new Map<string, { status: 403 | 404; message: string }>();
-let appsScriptGetGroupUnsupportedUntilMs = 0;
 
 export function getSheetsRateLimitState(): {
   isCoolingDown: boolean;
@@ -168,7 +167,6 @@ export function resetSheetsRateLimitState(): void {
   publicConsecutive429Count = 0;
   verifiedPublicAnyoneGroupIds.clear();
   haltedPublicGroupErrors.clear();
-  appsScriptGetGroupUnsupportedUntilMs = 0;
 }
 
 export function invalidateSpreadsheetCache(fileId?: string): void {
@@ -177,7 +175,6 @@ export function invalidateSpreadsheetCache(fileId?: string): void {
     publicGroupMemoryCache.clear();
     configAccessMemoryCache.clear();
     haltedPublicGroupErrors.clear();
-    appsScriptGetGroupUnsupportedUntilMs = 0;
     return;
   }
   const cleanId = fileId.trim();
@@ -185,7 +182,6 @@ export function invalidateSpreadsheetCache(fileId?: string): void {
   publicGroupMemoryCache.delete(cleanId);
   configAccessMemoryCache.delete(cleanId);
   haltedPublicGroupErrors.delete(cleanId);
-  appsScriptGetGroupUnsupportedUntilMs = 0;
 }
 
 function enqueueDriveRequest<T>(task: () => Promise<T>): Promise<T> {
@@ -1456,7 +1452,7 @@ export async function saveGroupAccessConfigToSheet(
   });
 }
 
-type AppsScriptGroupFetchResult =
+type DirectPublicDriveFetchResult =
   | {
       kind: 'active';
       title: string;
@@ -1465,244 +1461,7 @@ type AppsScriptGroupFetchResult =
   | { kind: 'deleted'; reason: string }
   | { kind: 'forbidden'; reason: string }
   | { kind: 'rate_limited'; retryAfterMs?: number }
-  | { kind: 'unsupported'; reason: string }
   | { kind: 'unavailable'; reason: string };
-
-async function fetchGroupFromAppsScript(
-  fileId: string,
-  cacheBust: boolean
-): Promise<AppsScriptGroupFetchResult> {
-  if (Date.now() < appsScriptGetGroupUnsupportedUntilMs) {
-    return {
-      kind: 'unsupported',
-      reason:
-        'El servicio de Google Apps Script aún no tiene habilitada la lectura pública (action=getGroup). Actualiza e implementa doGet en Apps Script.',
-    };
-  }
-
-  const cleanFileId = fileId.trim();
-  const params = new URLSearchParams();
-  params.set('action', 'getGroup');
-  params.set('fileId', cleanFileId);
-  if (cacheBust) {
-    params.set('_ts', String(Date.now()));
-  }
-
-  const requestUrl = `${GAS_WEB_APP_URL}?${params.toString()}`;
-
-  try {
-    const res = await fetch(requestUrl, {
-      method: 'GET',
-      mode: 'cors',
-      redirect: 'follow',
-      cache: 'no-store',
-    });
-
-    if (res.status === 429) {
-      publicConsecutive429Count += 1;
-      const backoffMs = compute429BackoffMs(
-        publicConsecutive429Count,
-        res.headers.get('Retry-After')
-      );
-      public429CooldownUntilMs = Date.now() + backoffMs;
-      console.error('[ATRIL getGroup] Límite temporal 429 de Apps Script:', {
-        fileId: cleanFileId,
-        backoffMs,
-      });
-      return { kind: 'rate_limited', retryAfterMs: backoffMs };
-    }
-
-    if (res.status === 403) {
-      console.error('[ATRIL getGroup] Acceso denegado (403) desde Apps Script:', {
-        fileId: cleanFileId,
-        status: res.status,
-      });
-      return {
-        kind: 'forbidden',
-        reason: 'No tienes permiso para acceder a este grupo (403).',
-      };
-    }
-
-    if (res.status === 404 || res.status === 410) {
-      console.error('[ATRIL getGroup] Apps Script devolvió HTTP 404/410:', {
-        fileId: cleanFileId,
-        status: res.status,
-      });
-      return {
-        kind: 'deleted',
-        reason: 'El administrador eliminó este grupo.',
-      };
-    }
-
-    const rawText = await res.text().catch(() => '');
-
-    if (!res.ok) {
-      console.error('[ATRIL getGroup] Error HTTP al consultar Apps Script:', {
-        fileId: cleanFileId,
-        status: res.status,
-        bodyPreview: rawText.slice(0, 300),
-      });
-      return {
-        kind: 'unavailable',
-        reason: `No se pudo leer el grupo desde Apps Script (HTTP ${res.status}).`,
-      };
-    }
-
-    let rawPayload: Record<string, unknown> | null = null;
-    try {
-      const parsedJson = rawText ? (JSON.parse(rawText) as unknown) : null;
-      if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
-        rawPayload = parsedJson as Record<string, unknown>;
-      }
-    } catch {
-      rawPayload = null;
-    }
-
-    if (!rawPayload) {
-      console.error(
-        '[ATRIL getGroup] Apps Script devolvió una respuesta no JSON (posible redirección HTML o permiso de despliegue):',
-        {
-          fileId: cleanFileId,
-          status: res.status,
-          contentType: res.headers.get('content-type') || '',
-          bodyPreview: rawText.slice(0, 300),
-        }
-      );
-      return {
-        kind: 'unavailable',
-        reason:
-          'Apps Script no devolvió un JSON válido. Verifica que el Web App esté publicado con acceso para "Cualquier persona".',
-      };
-    }
-
-    const rawStatus =
-      typeof rawPayload.status === 'string' ? rawPayload.status.trim().toUpperCase() : '';
-    const httpStatus = typeof rawPayload.httpStatus === 'number' ? rawPayload.httpStatus : 0;
-    const reason =
-      typeof rawPayload.reason === 'string' && rawPayload.reason.trim()
-        ? rawPayload.reason.trim()
-        : '';
-
-    if (rawPayload.deleted === true || rawStatus === 'DELETED') {
-      const resolvedReason = reason || 'El administrador eliminó este grupo.';
-      console.error('[ATRIL getGroup] ok:false ->', resolvedReason, {
-        fileId: cleanFileId,
-        rawStatus,
-        reason: resolvedReason,
-      });
-      return {
-        kind: 'deleted',
-        reason: resolvedReason,
-      };
-    }
-
-    if (rawPayload.ok === false) {
-      if (httpStatus === 403 || rawStatus === 'FORBIDDEN') {
-        const resolvedReason =
-          reason ||
-          'No tienes permiso para acceder a este grupo (403). Verifica que el archivo tenga acceso público de lectura.';
-        console.error('[ATRIL getGroup] ok:false ->', resolvedReason, {
-          fileId: cleanFileId,
-          httpStatus,
-          rawStatus,
-          reason: resolvedReason,
-        });
-        return {
-          kind: 'forbidden',
-          reason: resolvedReason,
-        };
-      }
-      if ((httpStatus === 404 || rawStatus === 'NOT_FOUND') && rawPayload.deleted !== false) {
-        const resolvedReason = reason || 'El administrador eliminó este grupo o no existe.';
-        console.error('[ATRIL getGroup] ok:false ->', resolvedReason, {
-          fileId: cleanFileId,
-          httpStatus,
-          rawStatus,
-          reason: resolvedReason,
-        });
-        return {
-          kind: 'deleted',
-          reason: resolvedReason,
-        };
-      }
-      const resolvedReason = reason || 'No se pudo leer el archivo del grupo en Google Drive.';
-      console.error('[ATRIL getGroup] ok:false ->', resolvedReason, {
-        fileId: cleanFileId,
-        httpStatus,
-        rawStatus,
-        reason: resolvedReason,
-      });
-      return {
-        kind: 'unavailable',
-        reason: resolvedReason,
-      };
-    }
-
-    if (rawPayload.ok === true && rawPayload.data && typeof rawPayload.data === 'object') {
-      appsScriptGetGroupUnsupportedUntilMs = 0;
-      const parsed = parseAtrilSnapshotFromJson(rawPayload.data);
-      if (parsed.deleted) {
-        console.error('[ATRIL getGroup] Contenido JSON del grupo marcado como deleted=true:', {
-          fileId: cleanFileId,
-        });
-        return {
-          kind: 'deleted',
-          reason: 'El administrador eliminó este grupo.',
-        };
-      }
-      const rawTitle =
-        typeof rawPayload.title === 'string' && rawPayload.title.trim()
-          ? rawPayload.title.trim()
-          : typeof rawPayload.name === 'string' && rawPayload.name.trim()
-            ? rawPayload.name.trim()
-            : parsed.title || 'Grupo Compartido - Atril';
-      return {
-        kind: 'active',
-        title: rawTitle,
-        parsed,
-      };
-    }
-
-    // Legacy Apps Script deployment without getGroup yet returns { ok: true, service: 'ATRIL Licencias', status: 'ready' }
-    if (rawPayload.service === 'ATRIL Licencias' || rawStatus === 'READY') {
-      console.error(
-        '[ATRIL getGroup] El Web App de Apps Script aún no soporta action=getGroup (respondió status=ready). Actualiza doGet.',
-        {
-          fileId: cleanFileId,
-          rawPayload,
-        }
-      );
-      appsScriptGetGroupUnsupportedUntilMs = Date.now() + 60_000;
-      return {
-        kind: 'unsupported',
-        reason:
-          'El servidor Apps Script aún no tiene habilitada la lectura pública (action=getGroup). Actualiza doGet en tu Apps Script.',
-      };
-    }
-
-    console.error('[ATRIL getGroup] Respuesta JSON inesperada de Apps Script:', {
-      fileId: cleanFileId,
-      rawPayload,
-    });
-    return {
-      kind: 'unavailable',
-      reason: 'Respuesta inesperada al consultar el grupo en Google Apps Script.',
-    };
-  } catch (err) {
-    console.error('[ATRIL getGroup] Error de red o CORS al consultar Google Apps Script:', {
-      fileId: cleanFileId,
-      url: requestUrl,
-      error: err,
-    });
-    return {
-      kind: 'unavailable',
-      reason:
-        err instanceof Error && err.message
-          ? `Error de conexión con Google Apps Script: ${err.message}`
-          : 'Error de red o CORS al leer el grupo desde Google Apps Script.',
-    };
-  }
-}
 
 function throwHaltedError(entry: { status: 403 | 404; message: string }): never {
   if (entry.status === 404) {
@@ -1720,56 +1479,170 @@ function getOptionalPublicDriveApiKey(): string {
   }
 }
 
-async function tryDirectPublicDriveJsonFallback(
-  fileId: string
-): Promise<
-  | { kind: 'active'; title: string; parsed: ReturnType<typeof parseAtrilSnapshotFromJson> }
-  | { kind: 'deleted'; reason: string }
-  | null
-> {
+function isDeletedDriveResponseBody(body: string): boolean {
+  const lower = (body || '').toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.includes('file you have requested does not exist') ||
+    lower.includes('file you have requested has been deleted') ||
+    lower.includes('archivo que solicitaste no existe') ||
+    lower.includes('el archivo que has solicitado no existe') ||
+    lower.includes('archivo que has solicitado ha sido eliminado') ||
+    lower.includes('está en la papelera') ||
+    lower.includes('esta en la papelera') ||
+    lower.includes('moved to trash') ||
+    lower.includes("in owner's trash") ||
+    lower.includes('in the trash')
+  );
+}
+
+function isDriveAccessWallBody(body: string): boolean {
+  const lower = (body || '').toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.includes('accounts.google.com') ||
+    lower.includes('servicelogin') ||
+    lower.includes('request access') ||
+    lower.includes('solicitar acceso') ||
+    lower.includes('need access') ||
+    lower.includes('necesitas acceso')
+  );
+}
+
+async function fetchPublicDriveGroupJson(
+  fileId: string,
+  cacheBust: boolean
+): Promise<DirectPublicDriveFetchResult> {
   const cleanId = fileId.trim();
-  const candidates: string[] = [];
+  const driveViewUrl = buildDriveFileViewUrl(cleanId);
+  const tsSuffix = cacheBust ? `&_ts=${Date.now()}` : '';
   const apiKey = getOptionalPublicDriveApiKey();
+
+  const candidates: Array<{ url: string; source: 'drive_api_key' | 'drive_download' }> = [];
   if (apiKey) {
-    candidates.push(
-      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}`
-    );
+    candidates.push({
+      url: `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}${tsSuffix}`,
+      source: 'drive_api_key',
+    });
   }
   candidates.push(
-    `https://drive.usercontent.google.com/download?id=${encodeURIComponent(cleanId)}&export=download&confirm=t`
+    {
+      url: `https://drive.usercontent.google.com/download?id=${encodeURIComponent(cleanId)}&export=download&confirm=t${tsSuffix}`,
+      source: 'drive_download',
+    },
+    {
+      url: `https://drive.google.com/uc?export=download&id=${encodeURIComponent(cleanId)}${tsSuffix}`,
+      source: 'drive_download',
+    }
   );
 
-  for (const url of candidates) {
+  let saw404 = false;
+  let sawForbidden = false;
+  let sawNetworkOrCorsFailure = false;
+  let lastHttpStatus = 0;
+
+  for (const candidate of candidates) {
     try {
-      const res = await fetch(url, {
+      const res = await fetch(candidate.url, {
         method: 'GET',
         mode: 'cors',
+        redirect: 'follow',
         cache: 'no-store',
       });
-      if (!res.ok) continue;
-      const rawText = (await res.text().catch(() => '')).trim();
-      if (!rawText || (!rawText.startsWith('{') && !rawText.startsWith('['))) {
+
+      if (res.status === 429) {
+        publicConsecutive429Count += 1;
+        const backoffMs = compute429BackoffMs(
+          publicConsecutive429Count,
+          res.headers.get('Retry-After')
+        );
+        public429CooldownUntilMs = Date.now() + backoffMs;
+        return { kind: 'rate_limited', retryAfterMs: backoffMs };
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        lastHttpStatus = res.status;
+        sawForbidden = true;
         continue;
       }
-      const rawJson = JSON.parse(rawText) as unknown;
-      if (!rawJson || typeof rawJson !== 'object') continue;
-      const parsed = parseAtrilSnapshotFromJson(rawJson);
-      if (parsed.deleted) {
+
+      if (res.status === 404 || res.status === 410) {
+        lastHttpStatus = res.status;
+        saw404 = true;
+        if (candidate.source === 'drive_api_key') {
+          return {
+            kind: 'deleted',
+            reason:
+              'El administrador eliminó este grupo o el archivo no es público en Google Drive.',
+          };
+        }
+        continue;
+      }
+
+      const rawText = (await res.text().catch(() => '')).trim();
+      if (!res.ok) {
+        lastHttpStatus = res.status;
+        continue;
+      }
+
+      if (rawText && (rawText.startsWith('{') || rawText.startsWith('['))) {
+        try {
+          const rawJson = JSON.parse(rawText) as unknown;
+          if (rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)) {
+            const parsed = parseAtrilSnapshotFromJson(rawJson);
+            if (parsed.deleted) {
+              return {
+                kind: 'deleted',
+                reason: 'El administrador eliminó este grupo.',
+              };
+            }
+            return {
+              kind: 'active',
+              title: parsed.title || 'Grupo Compartido - Atril',
+              parsed,
+            };
+          }
+        } catch {
+          // Malformed or partial JSON; continue checking next candidate
+        }
+      }
+
+      if (isDeletedDriveResponseBody(rawText)) {
         return {
           kind: 'deleted',
           reason: 'El administrador eliminó este grupo.',
         };
       }
-      return {
-        kind: 'active',
-        title: parsed.title || 'Grupo Compartido - Atril',
-        parsed,
-      };
+
+      if (isDriveAccessWallBody(rawText)) {
+        sawForbidden = true;
+      }
     } catch {
-      // Expected if browser CORS or network blocks direct public download; try next or surface clean reason
+      sawNetworkOrCorsFailure = true;
     }
   }
-  return null;
+
+  if (sawForbidden) {
+    return {
+      kind: 'forbidden',
+      reason: `No se puede acceder al archivo del grupo en Drive. Verifica que el permiso público ("Cualquier persona con el enlace" como Lector) esté activo: ${driveViewUrl}`,
+    };
+  }
+
+  if (saw404 && !sawNetworkOrCorsFailure) {
+    return {
+      kind: 'deleted',
+      reason: 'El administrador eliminó este grupo o ya no existe en Google Drive.',
+    };
+  }
+
+  const missingKeyHint = !apiKey
+    ? ' Configura VITE_GOOGLE_API_KEY para lectura directa CORS en navegadores o verifica el permiso público en Drive.'
+    : '';
+  return {
+    kind: 'unavailable',
+    reason: `No se pudo leer el archivo JSON público del grupo en Google Drive${lastHttpStatus ? ` (HTTP ${lastHttpStatus})` : ''}.${missingKeyHint}`,
+  };
 }
 
 export async function loadPublicGroupSpreadsheet(
@@ -1787,7 +1660,6 @@ export async function loadPublicGroupSpreadsheet(
   const cleanId = fileId.trim();
   if (options?.clearErrorHalt) {
     haltedPublicGroupErrors.delete(cleanId);
-    appsScriptGetGroupUnsupportedUntilMs = 0;
   }
 
   const halted = haltedPublicGroupErrors.get(cleanId);
@@ -1828,12 +1700,12 @@ export async function loadPublicGroupSpreadsheet(
 
     const cacheBust = Boolean(options?.forceRefresh);
 
-    // Strictly read shared/public groups via Google Apps Script (?action=getGroup&fileId=...).
-    // Never call googleapis.com/drive/v3/files/...appProperties (404/403 under drive.file for non-owners).
-    const gasRes = await fetchGroupFromAppsScript(cleanId, cacheBust);
+    // Read the director's public Drive JSON file directly by fileId without calling Apps Script
+    // and without sending non-owner OAuth drive.file tokens (which trigger 404).
+    const directRes = await fetchPublicDriveGroupJson(cleanId, cacheBust);
 
-    if (gasRes.kind === 'rate_limited') {
-      const waitMs = gasRes.retryAfterMs ?? getSheetsRateLimitState().remainingMs;
+    if (directRes.kind === 'rate_limited') {
+      const waitMs = directRes.retryAfterMs ?? getSheetsRateLimitState().remainingMs;
       const secs = Math.max(1, Math.ceil(waitMs / 1000));
       throw new GoogleWorkspaceError(
         `Límite temporal de consultas públicas (429). Pausando ${secs}s.`,
@@ -1842,85 +1714,48 @@ export async function loadPublicGroupSpreadsheet(
       );
     }
 
-    if (gasRes.kind === 'deleted') {
+    if (directRes.kind === 'deleted') {
       publicGroupMemoryCache.delete(cleanId);
-      const errEntry = { status: 404 as const, message: gasRes.reason };
+      const errEntry = { status: 404 as const, message: directRes.reason };
       haltedPublicGroupErrors.set(cleanId, errEntry);
       throwHaltedError(errEntry);
     }
 
-    if (gasRes.kind === 'active') {
+    if (directRes.kind === 'active') {
       publicConsecutive429Count = 0;
       public429CooldownUntilMs = 0;
       haltedPublicGroupErrors.delete(cleanId);
       const result = {
-        title: gasRes.title,
-        snapshot: gasRes.parsed.snapshot,
+        title: directRes.title,
+        snapshot: directRes.parsed.snapshot,
       };
       publicGroupMemoryCache.set(cleanId, {
         ...result,
-        deletedSongsBackup: gasRes.parsed.deletedSongsBackup,
-        fileType: gasRes.parsed.fileType ?? 'group',
+        deletedSongsBackup: directRes.parsed.deletedSongsBackup,
+        fileType: directRes.parsed.fileType ?? 'group',
         fetchedAt: Date.now(),
       });
       return result;
     }
 
-    // Fallback de lectura directa para archivos públicos de Drive si Apps Script devolvió FORBIDDEN o unsupported
-    if (gasRes.kind === 'forbidden' || gasRes.kind === 'unsupported') {
-      const directRes = await tryDirectPublicDriveJsonFallback(cleanId);
-      if (directRes?.kind === 'deleted') {
-        publicGroupMemoryCache.delete(cleanId);
-        const errEntry = { status: 404 as const, message: directRes.reason };
-        haltedPublicGroupErrors.set(cleanId, errEntry);
-        throwHaltedError(errEntry);
-      }
-      if (directRes?.kind === 'active') {
-        publicConsecutive429Count = 0;
-        public429CooldownUntilMs = 0;
-        haltedPublicGroupErrors.delete(cleanId);
-        const result = {
-          title: directRes.title,
-          snapshot: directRes.parsed.snapshot,
-        };
-        publicGroupMemoryCache.set(cleanId, {
-          ...result,
-          deletedSongsBackup: directRes.parsed.deletedSongsBackup,
-          fileType: directRes.parsed.fileType ?? 'group',
-          fetchedAt: Date.now(),
-        });
-        return result;
-      }
-    }
-
     const driveViewUrl = buildDriveFileViewUrl(cleanId);
 
-    if (gasRes.kind === 'forbidden') {
-      const msg = gasRes.reason;
-      console.error('[ATRIL getGroup] Acceso denegado (FORBIDDEN) y respaldo público directo no disponible:', {
+    if (directRes.kind === 'forbidden') {
+      console.error('[ATRIL Drive Público] Acceso denegado (403) al archivo del grupo:', {
         fileId: cleanId,
         driveUrl: driveViewUrl,
-        reason: msg,
+        reason: directRes.reason,
       });
-      haltedPublicGroupErrors.set(cleanId, { status: 403, message: msg });
-      throw new GoogleWorkspaceError(msg, 403);
+      haltedPublicGroupErrors.set(cleanId, { status: 403, message: directRes.reason });
+      throw new GoogleWorkspaceError(directRes.reason, 403);
     }
 
-    if (gasRes.kind === 'unsupported') {
-      console.error('[ATRIL getGroup] Lectura detenida: Apps Script aún no soporta action=getGroup.', {
-        fileId: cleanId,
-        driveUrl: driveViewUrl,
-        reason: gasRes.reason,
-      });
-      throw new GoogleWorkspaceError(gasRes.reason, 503);
-    }
-
-    console.error('[ATRIL getGroup] Lectura temporalmente no disponible (sin evicción como eliminado):', {
+    console.error('[ATRIL Drive Público] Lectura directa temporalmente no disponible:', {
       fileId: cleanId,
       driveUrl: driveViewUrl,
-      reason: gasRes.reason,
+      reason: directRes.reason,
     });
-    throw new GoogleWorkspaceError(gasRes.reason, 502);
+    throw new GoogleWorkspaceError(directRes.reason, 502);
   })();
 
   inFlightPublicGroupReads.set(cleanId, fetchTask);
