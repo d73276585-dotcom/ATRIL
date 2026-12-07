@@ -948,47 +948,8 @@ export async function registerGuestAccessLogJoin(params: {
     lastSeenAt: nowIso,
   };
 
-  const cleanLogId = (params.accessLogFileId || '').trim();
-  if (!cleanLogId || !isUsableBearerToken(params.accessToken)) {
-    return { updated: false, entry };
-  }
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return { updated: false, entry };
-  }
-
-  try {
-    const current = await readGroupAccessLog(cleanLogId, {
-      accessToken: params.accessToken,
-      forceRefresh: true,
-    });
-    if (!current.ok) {
-      return { updated: false, entry };
-    }
-    const nextJoins = upsertGroupAccessLogJoin(current.joins, entry);
-    const savedEntry =
-      nextJoins.find((j) => j.deviceId === normDeviceId) ?? entry;
-
-    const apiKey = getPublicDriveApiKey();
-    const keyQuery = apiKey ? `&key=${encodeURIComponent(apiKey)}` : '';
-    const patchRes = await googleFetch(
-      `${DRIVE_UPLOAD_API}/${encodeURIComponent(cleanLogId)}?uploadType=media${keyQuery}`,
-      params.accessToken,
-      {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json; charset=UTF-8',
-        },
-        body: JSON.stringify({ joins: nextJoins } satisfies GroupAccessLogFile),
-      }
-    );
-
-    if (!patchRes.ok) {
-      return { updated: false, entry: savedEntry };
-    }
-    return { updated: true, entry: savedEntry, joins: nextJoins };
-  } catch {
-    return { updated: false, entry };
-  }
+  // Guests are strictly read-only on the director's public Drive file; never execute unauthenticated/non-owner PATCH requests.
+  return { updated: false, entry };
 }
 
 export async function createRepertoireSpreadsheet(
@@ -1000,18 +961,7 @@ export async function createRepertoireSpreadsheet(
   const fileType = inferWorkspaceType(driveFileName, snapshot);
 
   let effectiveSnapshot = snapshot;
-  let resolvedAccessLogFileId = snapshot.groupAccess?.accessLogFileId?.trim() || undefined;
-
-  if (fileType === 'group' && !resolvedAccessLogFileId) {
-    try {
-      resolvedAccessLogFileId = await createGroupAccessLogFile(accessToken, driveFileName);
-    } catch (err) {
-      if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 429)) {
-        throw err;
-      }
-      console.error('[ATRIL Drive] No se pudo crear Accesos JSON al crear el grupo:', err);
-    }
-  }
+  const resolvedAccessLogFileId = snapshot.groupAccess?.accessLogFileId?.trim() || undefined;
 
   if (fileType === 'group') {
     effectiveSnapshot = {
@@ -1964,6 +1914,101 @@ function extractDriveApiErrorMessage(rawBody: string): string {
   return '';
 }
 
+type PublicDriveFileStatusResult =
+  | { kind: 'active' }
+  | { kind: 'deleted'; reason: string }
+  | { kind: 'forbidden'; reason: string }
+  | { kind: 'rate_limited'; retryAfterMs?: number }
+  | { kind: 'unavailable'; reason: string };
+
+export async function checkPublicDriveFileStatus(
+  fileId: string,
+  cacheBust = false
+): Promise<PublicDriveFileStatusResult> {
+  const cleanId = fileId.trim();
+  const driveViewUrl = buildDriveFileViewUrl(cleanId);
+  const tsSuffix = cacheBust ? `&_ts=${Date.now()}` : '';
+  const apiKey = getPublicDriveApiKey();
+
+  if (!apiKey) {
+    return {
+      kind: 'unavailable',
+      reason:
+        'Falta configurar la variable de entorno VITE_GOOGLE_API_KEY para leer grupos públicos desde Google Drive.',
+    };
+  }
+
+  const metadataUrl = `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?fields=id,trashed&key=${encodeURIComponent(apiKey)}${tsSuffix}`;
+
+  try {
+    const res = await fetch(metadataUrl, {
+      method: 'GET',
+      mode: 'cors',
+      redirect: 'follow',
+      cache: 'no-store',
+    });
+
+    if (res.status === 429) {
+      publicConsecutive429Count += 1;
+      const backoffMs = compute429BackoffMs(
+        publicConsecutive429Count,
+        res.headers.get('Retry-After')
+      );
+      public429CooldownUntilMs = Date.now() + backoffMs;
+      return { kind: 'rate_limited', retryAfterMs: backoffMs };
+    }
+
+    if (res.status === 404 || res.status === 410) {
+      return {
+        kind: 'deleted',
+        reason: 'El director eliminó este grupo',
+      };
+    }
+
+    const rawText = (await res.text().catch(() => '')).trim();
+
+    if (res.status === 401 || res.status === 403) {
+      const apiErrMsg = extractDriveApiErrorMessage(rawText);
+      const isKeyConfigError =
+        /api key|referer|referrer|blocked|disabled|has not been used/i.test(apiErrMsg);
+      return {
+        kind: 'forbidden',
+        reason: isKeyConfigError
+          ? `Google Drive API rechazó la clave VITE_GOOGLE_API_KEY (${apiErrMsg}).`
+          : `No se puede acceder al archivo del grupo en Drive. Verifica que el permiso público ("Cualquier persona con el enlace" como Lector) esté activo: ${driveViewUrl}`,
+      };
+    }
+
+    if (!res.ok) {
+      return {
+        kind: 'unavailable',
+        reason: `No se pudo verificar el estado del grupo en Google Drive (HTTP ${res.status}).`,
+      };
+    }
+
+    try {
+      const meta = JSON.parse(rawText) as { id?: unknown; trashed?: unknown };
+      if (meta?.trashed === true || typeof meta?.id !== 'string' || !meta.id.trim()) {
+        return {
+          kind: 'deleted',
+          reason: 'El director eliminó este grupo',
+        };
+      }
+      return { kind: 'active' };
+    } catch {
+      return {
+        kind: 'unavailable',
+        reason: 'La respuesta de metadatos de Google Drive no es válida.',
+      };
+    }
+  } catch {
+    return {
+      kind: 'unavailable',
+      reason: 'No se pudo conectar con Google Drive API para verificar el grupo.',
+    };
+  }
+}
+
 async function fetchPublicDriveGroupJson(
   fileId: string,
   cacheBust: boolean
@@ -1979,6 +2024,12 @@ async function fetchPublicDriveGroupJson(
       reason:
         'Falta configurar la variable de entorno VITE_GOOGLE_API_KEY para leer grupos públicos desde Google Drive.',
     };
+  }
+
+  // Always check id & trashed first so trashed/deleted files never load from media/cache.
+  const statusCheck = await checkPublicDriveFileStatus(cleanId, cacheBust);
+  if (statusCheck.kind !== 'active') {
+    return statusCheck;
   }
 
   const url = `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}${tsSuffix}`;
@@ -2018,8 +2069,7 @@ async function fetchPublicDriveGroupJson(
     if (res.status === 404 || res.status === 410) {
       return {
         kind: 'deleted',
-        reason:
-          'El administrador eliminó este grupo o el archivo no es público en Google Drive.',
+        reason: 'El director eliminó este grupo',
       };
     }
 
@@ -2038,7 +2088,7 @@ async function fetchPublicDriveGroupJson(
           if (parsed.deleted) {
             return {
               kind: 'deleted',
-              reason: 'El administrador eliminó este grupo.',
+              reason: 'El director eliminó este grupo',
             };
           }
           return {

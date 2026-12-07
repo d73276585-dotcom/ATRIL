@@ -39,7 +39,7 @@ test('compute429BackoffMs increases progressively and honors Retry-After headers
   assert.equal(compute429BackoffMs(1, '12'), 12_000);
 });
 
-test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create Accesos (anyone/writer) + Grupo JSON (anyone/reader) with accessLogFileId and blockedDevices', async () => {
+test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create Grupo JSON (anyone/reader) with blockedDevices: [] in single upload + permission without Accesos extra file', async () => {
   const originalFetch = globalThis.fetch;
   const requests: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -59,27 +59,12 @@ test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create Accesos 
       });
     }
     if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
-      if (body?.includes('"atrilType":"group-access-log"')) {
-        return new Response(
-          JSON.stringify({
-            id: 'drv-access-log-101',
-            name: 'Accesos: BANDA SUR.json',
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
       return new Response(
         JSON.stringify({
           id: 'drv-group-101',
           name: 'Grupo: BANDA SUR.json',
           webViewLink: 'https://drive.google.com/file/d/drv-group-101/view',
         }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-    if (url.includes('/drive/v3/files/drv-access-log-101/permissions') && method === 'POST') {
-      return new Response(
-        JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'writer' }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -121,32 +106,21 @@ test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create Accesos 
 
     assert.equal(createdNew, true);
     assert.equal(sheet.id, 'drv-group-101');
-    assert.equal(sheet.accessLogFileId, 'drv-access-log-101');
     assert.equal(
       requests.some((r) => r.url.includes('sheets.googleapis.com')),
       false
     );
-
-    const accessUploadReq = requests.find(
-      (r) => r.url.includes('uploadType=multipart') && r.body?.includes('"atrilType":"group-access-log"')
+    assert.equal(
+      requests.some((r) => r.body?.includes('Accesos:')),
+      false
     );
-    assert.ok(accessUploadReq?.body?.includes('Accesos: BANDA SUR.json'));
-    assert.ok(accessUploadReq?.body?.includes('{"joins":[]}'));
 
     const groupUploadReq = requests.find(
       (r) => r.url.includes('uploadType=multipart') && r.body?.includes('"format":"atril-json-v1"')
     );
     assert.ok(groupUploadReq?.body?.includes('"mimeType":"application/json"'));
-    assert.ok(groupUploadReq?.body?.includes('"accessLogFileId":"drv-access-log-101"'));
     assert.ok(groupUploadReq?.body?.includes('"blockedDevices":[]'));
     assert.ok(groupUploadReq?.body?.includes('"titulo":"CLAVELES"'));
-
-    const accessPermReq = requests.find((r) => r.url.includes('/drv-access-log-101/permissions'));
-    assert.ok(accessPermReq);
-    assert.deepEqual(JSON.parse(accessPermReq.body || '{}'), {
-      role: 'writer',
-      type: 'anyone',
-    });
 
     const groupPermReq = requests.find((r) => r.url.includes('/drv-group-101/permissions'));
     assert.ok(groupPermReq);
@@ -448,6 +422,18 @@ test('loadPublicGroupSpreadsheet reads public group via Google Drive v3 alt=medi
       throw new Error(`Unexpected Authorization header on public group read: ${authHeader}`);
     }
 
+    if (url.includes('googleapis.com/drive/v3/files/') && url.includes('fields=id,trashed&key=TEST_DRIVE_API_KEY')) {
+      if (url.includes('/pub-429?')) {
+        return new Response('Too Many Requests', { status: 429 });
+      }
+      if (url.includes('/pub-1?')) {
+        return new Response(JSON.stringify({ id: 'pub-1', trashed: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    }
+
     if (url.includes('googleapis.com/drive/v3/files/') && url.includes('alt=media&key=TEST_DRIVE_API_KEY')) {
       driveFetchCount += 1;
       if (url.includes('/pub-429?')) {
@@ -569,6 +555,15 @@ test('loadPublicGroupSpreadsheet reads via Drive v3 alt=media&key without Author
     authHeadersSeen.push(new Headers(init?.headers).get('Authorization'));
 
     if (
+      url.includes('https://www.googleapis.com/drive/v3/files/pub-pref?fields=id,trashed&key=TEST_DRIVE_API_KEY')
+    ) {
+      return new Response(JSON.stringify({ id: 'pub-pref', trashed: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (
       url.includes('https://www.googleapis.com/drive/v3/files/pub-pref?alt=media&key=TEST_DRIVE_API_KEY')
     ) {
       return new Response(
@@ -653,6 +648,12 @@ test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive f
         headers: { 'Content-Type': 'application/json' },
       });
     }
+    if (url.includes('/drive/v3/files/drv-del-marked?fields=id,trashed&key=TEST_DRIVE_API_KEY')) {
+      return new Response(JSON.stringify({ id: 'drv-del-marked', trashed: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     if (url.includes('/drive/v3/files/drv-del-marked?alt=media&key=TEST_DRIVE_API_KEY')) {
       return new Response(
         JSON.stringify({
@@ -668,7 +669,16 @@ test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive f
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('/drive/v3/files/drv-del-404?alt=media&key=TEST_DRIVE_API_KEY')) {
+    if (url.includes('/drive/v3/files/drv-del-trashed?fields=id,trashed&key=TEST_DRIVE_API_KEY')) {
+      return new Response(JSON.stringify({ id: 'drv-del-trashed', trashed: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/drive/v3/files/drv-del-trashed?alt=media')) {
+      throw new Error('Should not fetch alt=media when trashed: true!');
+    }
+    if (url.includes('/drive/v3/files/drv-del-404?') && url.includes('key=TEST_DRIVE_API_KEY')) {
       return new Response('Not Found', { status: 404 });
     }
     return new Response('', { status: 404 });
@@ -694,11 +704,26 @@ test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive f
 
     await assert.rejects(
       () =>
+        loadPublicGroupSpreadsheet('drv-del-trashed', null, {
+          forceRefresh: true,
+          preferPublicFirst: true,
+        }),
+      (err: unknown) =>
+        err instanceof GroupDeletedError &&
+        isGroupDeletedError(err) &&
+        err.message === 'El director eliminó este grupo'
+    );
+
+    await assert.rejects(
+      () =>
         loadPublicGroupSpreadsheet('drv-del-404', null, {
           forceRefresh: true,
           preferPublicFirst: true,
         }),
-      (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
+      (err: unknown) =>
+        err instanceof GroupDeletedError &&
+        isGroupDeletedError(err) &&
+        err.message === 'El director eliminó este grupo'
     );
   } finally {
     globalThis.fetch = originalFetch;
@@ -1016,6 +1041,12 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com, script.go
     if (mode === 'http500') {
       return new Response('Bad Gateway', { status: 502 });
     }
+    if (url.includes(`/drive/v3/files/${corsGroupId}?fields=id,trashed&key=TEST_DRIVE_API_KEY`)) {
+      return new Response(JSON.stringify({ id: corsGroupId, trashed: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     if (url.includes(`/drive/v3/files/${corsGroupId}?alt=media&key=TEST_DRIVE_API_KEY`)) {
       return new Response(
         JSON.stringify({
@@ -1121,12 +1152,19 @@ test('loadPublicGroupSpreadsheet ignores guest OAuth tokens, never calls Apps Sc
       throw new Error(`Unexpected unkeyed drive/v3/files call: ${url}`);
     }
 
-    if (url.includes(`/${forbiddenId}?alt=media&key=TEST_DRIVE_API_KEY`)) {
+    if (url.includes(`/${forbiddenId}?fields=id,trashed&key=TEST_DRIVE_API_KEY`)) {
       forbiddenCalls += 1;
       return new Response(
         JSON.stringify({ error: { code: 403, message: 'Forbidden' } }),
         { status: 403, headers: { 'Content-Type': 'application/json' } }
       );
+    }
+
+    if (url.includes(`/${groupId}?fields=id,trashed&key=TEST_DRIVE_API_KEY`)) {
+      return new Response(JSON.stringify({ id: groupId, trashed: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
 
     if (url.includes(`/${groupId}?alt=media&key=TEST_DRIVE_API_KEY`)) {
@@ -1214,7 +1252,7 @@ test('loadPublicGroupSpreadsheet ignores guest OAuth tokens, never calls Apps Sc
   }
 });
 
-test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Accesos + Grupo JSON with permissions without files.list or GET permissions', async () => {
+test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Grupo JSON with anyone/reader permission in 2 calls without files.list or GET permissions', async () => {
   const originalFetch = globalThis.fetch;
   const requests: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -1228,27 +1266,12 @@ test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Accesos + Gru
     requests.push({ method, url, body });
 
     if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
-      if (body?.includes('"atrilType":"group-access-log"')) {
-        return new Response(
-          JSON.stringify({
-            id: 'drv-access-fast-999',
-            name: 'Accesos: FLASH.json',
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
       return new Response(
         JSON.stringify({
           id: 'drv-fast-999',
           name: 'Grupo: FLASH.json',
           webViewLink: 'https://drive.google.com/file/d/drv-fast-999/view',
         }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-    if (url.includes('/drive/v3/files/drv-access-fast-999/permissions') && method === 'POST') {
-      return new Response(
-        JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'writer' }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -1270,14 +1293,11 @@ test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Accesos + Gru
     );
     assert.equal(createdNew, true);
     assert.equal(sheet.id, 'drv-fast-999');
-    assert.equal(sheet.accessLogFileId, 'drv-access-fast-999');
     await enableGroupLinkSharing('tok-admin', sheet.id);
 
-    assert.equal(requests.length, 4);
+    assert.equal(requests.length, 2);
     assert.ok(requests[0].url.includes('uploadType=multipart'));
-    assert.ok(requests[1].url.includes('/drv-access-fast-999/permissions'));
-    assert.ok(requests[2].url.includes('uploadType=multipart'));
-    assert.ok(requests[3].url.includes('/drv-fast-999/permissions'));
+    assert.ok(requests[1].url.includes('/drv-fast-999/permissions'));
     assert.equal(
       requests.some((r) => r.method === 'GET'),
       false
@@ -1415,7 +1435,7 @@ test('loadPublicGroupSpreadsheet fails with 502 (without calling usercontent/uc 
     assert.equal(calledUrls.length, 1);
     assert.ok(
       calledUrls[0].startsWith(
-        'https://www.googleapis.com/drive/v3/files/group-bad-key?alt=media&key=BAD_KEY_123&_ts='
+        'https://www.googleapis.com/drive/v3/files/group-bad-key?fields=id,trashed&key=BAD_KEY_123&_ts='
       )
     );
   } finally {
@@ -1453,57 +1473,19 @@ test('parseAtrilSnapshotFromJson extracts top-level accessLogFileId & blockedDev
   assert.equal(buildGroupAccessLogFileName('Grupo: Banda Norte.json'), 'Accesos: BANDA NORTE.json');
 });
 
-test('readGroupAccessLog, upsertGroupAccessLogJoin, and registerGuestAccessLogJoin update Accesos JSON autonomously without Apps Script', async () => {
+test('registerGuestAccessLogJoin never executes PATCH to upload/drive/v3/files even with accessToken, while helpers normalize join entries', async () => {
   const originalFetch = globalThis.fetch;
-  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
-  process.env.VITE_GOOGLE_API_KEY = 'TEST_DRIVE_API_KEY';
-
-  let accessLogState: { joins: Array<{ deviceId: string; name: string; joinedAt: string; lastSeenAt: string }> } = {
-    joins: [
-      {
-        deviceId: 'DEV-EXIST-1',
-        name: 'Marcos',
-        joinedAt: '2026-12-01T10:00:00Z',
-        lastSeenAt: '2026-12-01T10:00:00Z',
-      },
-    ],
-  };
-  const requests: Array<{ method: string; url: string; auth: string | null }> = [];
-
-  resetSheetsRateLimitState();
-  invalidateSpreadsheetCache();
+  const requests: Array<{ method: string; url: string }> = [];
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    const method = (init?.method || 'GET').toUpperCase();
-    const auth = new Headers(init?.headers).get('Authorization');
-    requests.push({ method, url, auth });
-
-    if (url.includes('script.google.com')) {
-      throw new Error(`Unexpected Apps Script call: ${url}`);
-    }
-    if (url.includes('/drive/v3/files/acc-log-55?alt=media') && auth && method === 'GET') {
-      // Simulate drive.file token returning 404 for another user's public writer file -> should fall back to API Key read
-      return new Response('', { status: 404 });
-    }
-    if (url.includes('/drive/v3/files/acc-log-55?alt=media&key=TEST_DRIVE_API_KEY') && method === 'GET') {
-      return new Response(JSON.stringify(accessLogState), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    if (url.includes('/upload/drive/v3/files/acc-log-55?uploadType=media') && method === 'PATCH') {
-      accessLogState = JSON.parse(typeof init?.body === 'string' ? init.body : '{"joins":[]}');
-      return new Response(JSON.stringify({ id: 'acc-log-55' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
+    requests.push({
+      method: (init?.method || 'GET').toUpperCase(),
+      url: String(input),
+    });
     return new Response('', { status: 404 });
   }) as typeof fetch;
 
   try {
-    // 1) Pure helpers normalize and preserve earliest joinedAt
     const parsedLog = parseGroupAccessLogJson({
       joins: [{ deviceId: ' dev-1 ', name: 'Luis', joinedAt: '2026-12-01T00:00:00Z', lastSeenAt: '2026-12-01T00:00:00Z' }],
     });
@@ -1518,17 +1500,6 @@ test('readGroupAccessLog, upsertGroupAccessLogJoin, and registerGuestAccessLogJo
     assert.equal(upserted[0].joinedAt, '2026-12-01T00:00:00Z');
     assert.equal(upserted[0].lastSeenAt, '2026-12-06T00:00:00Z');
 
-    // 2) Guest without Drive OAuth token skips network write cleanly (no 401 call)
-    const anonRes = await registerGuestAccessLogJoin({
-      accessLogFileId: 'acc-log-55',
-      deviceId: 'DEV-ANON-2',
-      name: 'Invitado Sin Sesion',
-      accessToken: null,
-    });
-    assert.equal(anonRes.updated, false);
-    assert.equal(requests.length, 0);
-
-    // 3) Guest with usable Drive token reads existing log (falling back to API key on 404) & patches Accesos JSON
     const guestRes = await registerGuestAccessLogJoin({
       accessLogFileId: 'acc-log-55',
       deviceId: 'dev-guest-2',
@@ -1536,20 +1507,12 @@ test('readGroupAccessLog, upsertGroupAccessLogJoin, and registerGuestAccessLogJo
       email: 'pedro@mail.com',
       accessToken: 'guest-drive-tok',
     });
-    assert.equal(guestRes.updated, true);
-    assert.equal(accessLogState.joins.length, 2);
-    assert.equal(accessLogState.joins.some((j) => j.deviceId === 'DEV-EXIST-1'), true);
-    assert.equal(accessLogState.joins.some((j) => j.deviceId === 'DEV-GUEST-2'), true);
-
-    const readAfter = await readGroupAccessLog('acc-log-55', { forceRefresh: true });
-    assert.equal(readAfter.ok, true);
-    assert.equal(readAfter.joins.length, 2);
+    assert.equal(guestRes.updated, false);
+    assert.equal(guestRes.entry.deviceId, 'DEV-GUEST-2');
+    assert.equal(requests.length, 0);
   } finally {
     globalThis.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.VITE_GOOGLE_API_KEY;
-    else process.env.VITE_GOOGLE_API_KEY = originalApiKey;
-    resetSheetsRateLimitState();
-    invalidateSpreadsheetCache();
+    void readGroupAccessLog;
   }
 });
 

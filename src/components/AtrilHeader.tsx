@@ -1,4 +1,6 @@
+import { useState } from 'react';
 import {
+  Check,
   Eye,
   EyeOff,
   FileText,
@@ -10,6 +12,7 @@ import {
   RefreshCw,
   Search,
   Share2,
+  Smartphone,
   Sun,
   Trash2,
   User,
@@ -21,6 +24,7 @@ import { AtrilBrandIcon } from './AtrilBrandIcon';
 
 interface AtrilHeaderProps {
   session: WorkspaceSession;
+  deviceId?: string;
   isOnline: boolean;
   canAdmin: boolean;
   isAdminActive: boolean;
@@ -49,6 +53,7 @@ interface AtrilHeaderProps {
 
 export function AtrilHeader({
   session,
+  deviceId,
   isOnline,
   canAdmin,
   isAdminActive,
@@ -74,6 +79,17 @@ export function AtrilHeader({
   onResetNavigation,
   onBackToHub,
 }: AtrilHeaderProps) {
+  const [copiedDevice, setCopiedDevice] = useState(false);
+  const handleCopyDeviceId = async () => {
+    if (!deviceId) return;
+    try {
+      await navigator.clipboard.writeText(deviceId);
+      setCopiedDevice(true);
+      setTimeout(() => setCopiedDevice(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
   const showShareButton = session.mode === 'create-group' && canAdmin;
   const showImportButton = Boolean(isAdminActive && onOpenImportModal);
   const isGroupSession = session.mode === 'create-group' || session.mode === 'join-group';
@@ -362,6 +378,28 @@ export function AtrilHeader({
             </button>
           )}
         </div>
+
+        {session.mode === 'join-group' && deviceId && (
+          <button
+            type="button"
+            onClick={() => void handleCopyDeviceId()}
+            title="Copiar código de dispositivo"
+            data-testid="guest-device-id-badge"
+            className="bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-mono text-[10px] sm:text-[11px] font-bold px-2 h-[28px] sm:h-[32px] rounded-xl transition shadow-sm flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {copiedDevice ? (
+              <>
+                <Check className="h-3 w-3 text-emerald-600 shrink-0" />
+                <span>Copiado</span>
+              </>
+            ) : (
+              <>
+                <Smartphone className="h-3 w-3 shrink-0" />
+                <span>{deviceId}</span>
+              </>
+            )}
+          </button>
+        )}
 
         {isAdminActive && (
           <button

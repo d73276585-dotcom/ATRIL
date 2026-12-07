@@ -57,6 +57,7 @@ export interface ExternalWorkspaceNavCommand extends WorkspaceNavigationState {
 
 interface AtrilWorkspaceProps {
   session: WorkspaceSession;
+  deviceId?: string;
   isOnline: boolean;
   songs: Song[];
   repertorios: RepertoriosMap;
@@ -101,6 +102,7 @@ interface AtrilWorkspaceProps {
 
 export function AtrilWorkspace({
   session,
+  deviceId,
   isOnline,
   songs,
   repertorios,
@@ -754,6 +756,7 @@ export function AtrilWorkspace({
         {!hideMainHeader && (
           <AtrilHeader
             session={session}
+            deviceId={deviceId}
             isOnline={isOnline}
             canAdmin={canAdmin}
             isAdminActive={isAdminActive}

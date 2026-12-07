@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowRight,
+  Check,
+  Copy,
   FolderPlus,
   Link2,
   Maximize2,
   Minimize2,
   Moon,
   RefreshCw,
+  Smartphone,
   Sun,
   Trash2,
   User,
@@ -26,6 +29,7 @@ interface ModeHubScreenProps {
   hasLiveToken: boolean;
   hasPendingSync?: boolean;
   defaultMemberName?: string;
+  deviceId?: string;
   isDark: boolean;
   onToggleTheme: () => void;
   isFullscreen: boolean;
@@ -56,6 +60,7 @@ export function ModeHubScreen({
   hasLiveToken,
   hasPendingSync = false,
   defaultMemberName,
+  deviceId,
   isDark,
   onToggleTheme,
   isFullscreen,
@@ -88,6 +93,18 @@ export function ModeHubScreen({
   const [groupName, setGroupName] = useState('');
   const [joinLink, setJoinLink] = useState('');
   const [joinName, setJoinName] = useState(defaultMemberName || shortUserName || '');
+  const [copiedDeviceId, setCopiedDeviceId] = useState(false);
+
+  const handleCopyDeviceId = async () => {
+    if (!deviceId) return;
+    try {
+      await navigator.clipboard.writeText(deviceId);
+      setCopiedDeviceId(true);
+      setTimeout(() => setCopiedDeviceId(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     if (activeModal !== 'join') {
@@ -584,6 +601,40 @@ export function ModeHubScreen({
                       </div>
                     </div>
 
+                    {deviceId && (
+                      <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <Smartphone className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                          <span className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                            Tu dispositivo:{' '}
+                            <strong
+                              data-testid="join-modal-device-id"
+                              className="font-mono text-slate-900 dark:text-slate-100"
+                            >
+                              {deviceId}
+                            </strong>
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyDeviceId()}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                        >
+                          {copiedDeviceId ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-600" />
+                              <span>Copiado</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              <span>Copiar</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-end gap-2 pt-1">
                       <button
                         type="button"
@@ -607,7 +658,7 @@ export function ModeHubScreen({
           </div>
         </main>
 
-        <footer className="pt-2 pb-1 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+        <footer className="pt-2 pb-1 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
           <AtrilBrandIcon alt="" className="h-5 w-5 rounded-md" />
           <span className="font-semibold text-slate-600 dark:text-slate-300">ATRIL</span>
           <span aria-hidden="true">·</span>
@@ -618,6 +669,21 @@ export function ModeHubScreen({
           >
             Política de Privacidad
           </button>
+          {deviceId && (
+            <>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => void handleCopyDeviceId()}
+                title="Copiar código de dispositivo"
+                data-testid="hub-footer-device-id"
+                className="inline-flex items-center gap-1 font-mono text-[11px] hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer"
+              >
+                <Smartphone className="h-3 w-3" />
+                <span>{copiedDeviceId ? 'Copiado' : deviceId}</span>
+              </button>
+            </>
+          )}
         </footer>
       </div>
     </div>

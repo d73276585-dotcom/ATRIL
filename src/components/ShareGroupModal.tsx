@@ -28,11 +28,13 @@ interface ShareGroupModalProps {
   isOnline?: boolean;
   isSyncing?: boolean;
   hasLiveToken?: boolean;
+  currentDeviceId?: string;
   joinedDevices: GroupDeviceEntry[];
   blockedDevices: GroupDeviceEntry[];
   onRefreshAccessLists: (forceRefresh?: boolean) => Promise<void>;
   onEnablePublicSharing: () => Promise<void>;
   onSyncNow?: () => Promise<void>;
+  onAddBlockedDevice?: (deviceId: string, name?: string) => Promise<void> | void;
   onBlockDevice: (device: GroupDeviceEntry) => void;
   onUnblockDevice: (device: GroupDeviceEntry) => Promise<void>;
   onClose: () => void;
@@ -61,17 +63,23 @@ export function ShareGroupModal({
   isOnline = true,
   isSyncing = false,
   hasLiveToken = false,
+  currentDeviceId,
   joinedDevices,
   blockedDevices,
   onRefreshAccessLists,
   onEnablePublicSharing,
   onSyncNow,
+  onAddBlockedDevice,
   onBlockDevice,
   onUnblockDevice,
   onClose,
 }: ShareGroupModalProps) {
   const [copied, setCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [blockInputId, setBlockInputId] = useState('');
+  const [blockInputName, setBlockInputName] = useState('');
+  const [isAddingBlock, setIsAddingBlock] = useState(false);
+  const [blockError, setBlockError] = useState<string | null>(null);
   const onRefreshAccessListsRef = useRef(onRefreshAccessLists);
   onRefreshAccessListsRef.current = onRefreshAccessLists;
   const inFlightPollRef = useRef(false);
@@ -82,7 +90,11 @@ export function ShareGroupModal({
   );
 
   useEffect(() => {
-    if (!isOpen || !spreadsheetId) return;
+    if (!isOpen) {
+      setBlockError(null);
+      return;
+    }
+    if (!spreadsheetId) return;
 
     let active = true;
     const runPoll = async (force: boolean, showSpin: boolean) => {
@@ -164,6 +176,35 @@ export function ShareGroupModal({
       await onRefreshAccessLists(true);
     } finally {
       setIsRefreshing(false);
+    }
+  };
+
+  const handleSubmitBlockDeviceId = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onAddBlockedDevice || isAddingBlock) return;
+    const cleanId = blockInputId.trim().toUpperCase();
+    if (!cleanId) {
+      setBlockError('Ingresa el código de dispositivo (ej. DEV-XXXXXX).');
+      return;
+    }
+    if (currentDeviceId && cleanId === currentDeviceId.trim().toUpperCase()) {
+      setBlockError('No puedes vetar tu propio dispositivo administrador.');
+      return;
+    }
+    setBlockError(null);
+    setIsAddingBlock(true);
+    try {
+      await onAddBlockedDevice(cleanId, blockInputName.trim() || undefined);
+      setBlockInputId('');
+      setBlockInputName('');
+    } catch (err) {
+      setBlockError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'No se pudo guardar el bloqueo en Drive.'
+      );
+    } finally {
+      setIsAddingBlock(false);
     }
   };
 
@@ -305,29 +346,25 @@ export function ShareGroupModal({
           )}
         </div>
 
-        {/* 2. List of Joined Members (Auto-tracked by device when they open the link) */}
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 flex items-center gap-1.5">
-              <Users className="h-4 w-4" />
-              <span>Integrantes que ingresaron ({joinedDevices.length})</span>
-            </h3>
-            <button
-              type="button"
-              onClick={() => void handleManualRefresh()}
-              aria-label="Actualizar lista de integrantes"
-              title="Actualizar lista"
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
+        {/* 2. Saved members list (optional 1-click veto when present) */}
+        {joinedDevices.length > 0 && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 flex items-center gap-1.5">
+                <Users className="h-4 w-4" />
+                <span>Integrantes registrados ({joinedDevices.length})</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => void handleManualRefresh()}
+                aria-label="Actualizar lista de integrantes"
+                title="Actualizar lista"
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
 
-          {joinedDevices.length === 0 ? (
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Aún no ingresó ningún integrante con el enlace compartido. Aparecerán aquí automáticamente al abrir el grupo.
-            </p>
-          ) : (
             <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
               {joinedDevices.map((dev) => (
                 <div
@@ -358,19 +395,74 @@ export function ShareGroupModal({
                 </div>
               ))}
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
-        {/* 3. Device Blacklist */}
+        {/* 3. Autonomous Device Blacklist stored in Grupo: [Nombre].json */}
         <div className="rounded-xl border border-rose-200/80 dark:border-rose-900/50 bg-rose-50/40 dark:bg-rose-950/20 p-4 space-y-3">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400 flex items-center gap-1.5">
-            <ShieldBan className="h-4 w-4" />
-            <span>Lista Negra — Dispositivos bloqueados ({blockedDevices.length})</span>
-          </h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400 flex items-center gap-1.5">
+              <ShieldBan className="h-4 w-4" />
+              <span>Lista Negra — Dispositivos bloqueados ({blockedDevices.length})</span>
+            </h3>
+            {joinedDevices.length === 0 && (
+              <button
+                type="button"
+                onClick={() => void handleManualRefresh()}
+                aria-label="Sincronizar lista negra"
+                title="Sincronizar con Drive"
+                className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-slate-900 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              </button>
+            )}
+          </div>
+
+          {onAddBlockedDevice && (
+            <form onSubmit={(e) => void handleSubmitBlockDeviceId(e)} className="space-y-2">
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={blockInputId}
+                  onChange={(e) => {
+                    setBlockInputId(e.target.value.toUpperCase());
+                    if (blockError) setBlockError(null);
+                  }}
+                  placeholder="Código de dispositivo (ej. DEV-A1B2C3)"
+                  aria-label="Código de dispositivo a vetar"
+                  spellCheck={false}
+                  autoComplete="off"
+                  className="flex-1 min-w-0 min-h-[38px] rounded-xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:border-rose-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                />
+                <input
+                  type="text"
+                  value={blockInputName}
+                  onChange={(e) => setBlockInputName(e.target.value)}
+                  placeholder="Nombre (opcional)"
+                  aria-label="Nombre opcional del integrante vetado"
+                  autoComplete="off"
+                  className="sm:w-36 min-w-0 min-h-[38px] rounded-xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:border-rose-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                />
+                <button
+                  type="submit"
+                  disabled={isAddingBlock || !blockInputId.trim()}
+                  className="inline-flex min-h-[38px] items-center justify-center gap-1 rounded-xl bg-rose-600 hover:bg-rose-500 px-3.5 py-1.5 text-xs font-bold text-white transition-colors shadow disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <UserX className="h-3.5 w-3.5" />
+                  <span>{isAddingBlock ? 'Vetando...' : 'Vetar ID'}</span>
+                </button>
+              </div>
+              {blockError && (
+                <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                  {blockError}
+                </p>
+              )}
+            </form>
+          )}
 
           {blockedDevices.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              No hay dispositivos bloqueados. Si vetas a alguien arriba, su dispositivo aparecerá aquí y no podrá volver a entrar.
+              No hay dispositivos bloqueados. Pega el código <span className="font-mono">DEV-...</span> de un integrante para vetar su acceso en el archivo del grupo.
             </p>
           ) : (
             <div className="space-y-2 max-h-40 overflow-y-auto pr-0.5">
@@ -381,7 +473,7 @@ export function ShareGroupModal({
                 >
                   <div className="min-w-0">
                     <span className="text-xs font-bold text-slate-900 dark:text-slate-100 block truncate">
-                      {dev.name || 'Integrante bloqueado'}
+                      {dev.name || 'Dispositivo vetado'}
                     </span>
                     <span className="text-[11px] font-mono text-rose-600 dark:text-rose-400 block truncate">
                       {dev.deviceId}
