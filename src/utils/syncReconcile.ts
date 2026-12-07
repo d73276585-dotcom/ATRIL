@@ -265,9 +265,17 @@ function mergeGroupAccess(
   }
 
   const resolvedOwnerUid = localAccess?.ownerUid || cloudAccess?.ownerUid;
+  const resolvedOwnerEmail =
+    localAccess?.ownerEmail || cloudAccess?.ownerEmail || baseAccess?.ownerEmail;
+  const resolvedAccessLogFileId =
+    localAccess?.accessLogFileId ||
+    cloudAccess?.accessLogFileId ||
+    baseAccess?.accessLogFileId;
 
   return {
     ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
+    ...(resolvedOwnerEmail ? { ownerEmail: resolvedOwnerEmail } : {}),
+    ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
     restrictedToMembers: Boolean(
       localAccess?.restrictedToMembers ?? cloudAccess?.restrictedToMembers
     ),

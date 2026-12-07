@@ -113,11 +113,13 @@ test('3-way sync honors deletions made in either Google Sheets or App relative t
   );
 });
 
-test('reconcileAtrilSnapshots preserves locally merged joinedDevices and ownerUid when pulling cloud updates', () => {
+test('reconcileAtrilSnapshots preserves locally merged joinedDevices, ownerUid, ownerEmail, and accessLogFileId when pulling cloud updates', () => {
   const local: AtrilRepertoireSnapshot = {
     ...makeSnapshot([makeSong('1', { titulo: 'OLD' })]),
     groupAccess: {
       ownerUid: 'admin-uid-1',
+      ownerEmail: 'admin@banda.com',
+      accessLogFileId: 'drv-log-local-1',
       restrictedToMembers: false,
       members: [],
       blockedEmails: [],
@@ -159,6 +161,8 @@ test('reconcileAtrilSnapshots preserves locally merged joinedDevices and ownerUi
 
   assert.equal(res.merged.songs[0].titulo, 'NEW FROM CLOUD');
   assert.equal(res.merged.groupAccess?.ownerUid, 'admin-uid-1');
+  assert.equal(res.merged.groupAccess?.ownerEmail, 'admin@banda.com');
+  assert.equal(res.merged.groupAccess?.accessLogFileId, 'drv-log-local-1');
   assert.deepEqual(
     (res.merged.groupAccess?.joinedDevices || []).map((d) => d.deviceId).sort(),
     ['DEV-MEMBER-1', 'DEV-MEMBER-2']

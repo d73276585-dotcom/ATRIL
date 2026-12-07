@@ -28,6 +28,7 @@ import {
 import {
   buildDriveFileViewUrl,
   enableGroupLinkSharing,
+  ensureGroupAccessLogFile,
   findOrCreateGroupSpreadsheet,
   findOrCreatePersonalSpreadsheet,
   getSheetsRateLimitState,
@@ -39,7 +40,8 @@ import {
   loadGroupAccessFromSheet,
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
-  saveGroupAccessConfigToSheet,
+  readGroupAccessLog,
+  registerGuestAccessLogJoin,
   saveSpreadsheetSnapshot,
   trashDriveSpreadsheet,
   type DriveSheetSummary,
@@ -1401,6 +1403,27 @@ export default function App() {
         });
       }
 
+      const accessLogFileId = baseAccess?.accessLogFileId?.trim();
+      if (
+        !options?.skipRemote &&
+        accessLogFileId &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        void getFreshDriveAccessToken({
+          emailHint: cleanEmail || boundAccountRef.current?.email || getCurrentAuthUser()?.email || null,
+        })
+          .then((guestToken) =>
+            registerGuestAccessLogJoin({
+              accessLogFileId,
+              deviceId: cleanDevId,
+              name: cleanName,
+              email: cleanEmail,
+              accessToken: guestToken,
+            })
+          )
+          .catch(() => {});
+      }
+
       return { allowed: true, entry };
     },
     []
@@ -1868,27 +1891,56 @@ export default function App() {
           evictDeletedGroupForMember(groupSheetId);
           return false;
         }
-        if (cached.lastAccessBlocked && !isOnlineNow) {
-          const blockedMsg =
-            'El administrador retiró tu autorización para este grupo. No puedes ingresar sin nueva autorización.';
-          const fallback = getFallbackStageForAuthState();
-          if (fallback === 'hub') setHubError(blockedMsg);
-          else if (fallback === 'activation') setActivationNotice(blockedMsg);
-          else setAuthError(blockedMsg);
-          return false;
-        }
         const localAccess = checkGroupMemberAccess(
           cached.snapshot.groupAccess,
           emailForCheck,
           devId
         );
-        if (!localAccess.allowed && !isOnlineNow) {
-          const blockedMsg = localAccess.reason ?? 'El acceso a este grupo está restringido.';
-          const fallback = getFallbackStageForAuthState();
-          if (fallback === 'hub') setHubError(blockedMsg);
-          else if (fallback === 'activation') setActivationNotice(blockedMsg);
-          else setAuthError(blockedMsg);
-          return false;
+        if (cached.lastAccessBlocked || !localAccess.allowed) {
+          if (!isOnlineNow) {
+            const blockedMsg =
+              localAccess.reason ??
+              'Este dispositivo fue vetado por el director del grupo y no tiene acceso al repertorio.';
+            const fallback = getFallbackStageForAuthState();
+            if (fallback === 'hub') setHubError(blockedMsg);
+            else if (fallback === 'activation') setActivationNotice(blockedMsg);
+            else setAuthError(blockedMsg);
+            return false;
+          }
+          try {
+            const freshCheck = await loadPublicGroupSpreadsheet(groupSheetId, null, {
+              forceRefresh: true,
+              preferPublicFirst: true,
+              clearErrorHalt: true,
+            });
+            const liveAccess = checkGroupMemberAccess(
+              freshCheck.snapshot.groupAccess,
+              emailForCheck,
+              devId
+            );
+            if (!liveAccess.allowed) {
+              setJoinedGroups(removeJoinedGroup(groupSheetId));
+              const blockedMsg =
+                liveAccess.reason ??
+                'Este dispositivo fue vetado por el director del grupo y no tiene acceso al repertorio.';
+              const fallback = getFallbackStageForAuthState();
+              if (fallback === 'hub') setHubError(blockedMsg);
+              else if (fallback === 'activation') setActivationNotice(blockedMsg);
+              else setAuthError(blockedMsg);
+              return false;
+            }
+            saveGroupCache(groupSheetId, {
+              ...cached,
+              snapshot: freshCheck.snapshot,
+              lastAccessBlocked: false,
+              updatedAt: new Date().toISOString(),
+            });
+          } catch (err) {
+            if (isGroupDeletedError(err)) {
+              evictDeletedGroupForMember(groupSheetId);
+              return false;
+            }
+          }
         }
         const cleanCachedName =
           cleanGroupTitle(cached.title) ||
@@ -2529,11 +2581,21 @@ export default function App() {
           sheet.webViewLink ?? buildDriveFileViewUrl(sheet.id);
 
         if (createdNew) {
+          if (sheet.accessLogFileId) {
+            resolvedSnapshot = {
+              ...params.snapshot,
+              groupAccess: {
+                ...(params.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS),
+                accessLogFileId: sheet.accessLogFileId,
+                blockedDevices: params.snapshot.groupAccess?.blockedDevices ?? [],
+              },
+            };
+          }
           if (params.deletedSongBackup) {
             await saveSpreadsheetSnapshot(
               params.token,
               sheet.id,
-              params.snapshot,
+              resolvedSnapshot,
               params.deletedSongBackup
             );
           }
@@ -2547,11 +2609,31 @@ export default function App() {
             hasLocalPendingChanges: true,
           });
           resolvedSnapshot = merged;
+          let ensuredAccessLogId = resolvedSnapshot.groupAccess?.accessLogFileId?.trim();
+          if (!ensuredAccessLogId) {
+            ensuredAccessLogId = await ensureGroupAccessLogFile(
+              params.token,
+              sheet.id,
+              cleanName,
+              resolvedSnapshot.groupAccess,
+              resolvedSnapshot.ritmosOrder
+            ).catch(() => undefined);
+            if (ensuredAccessLogId) {
+              resolvedSnapshot = {
+                ...resolvedSnapshot,
+                groupAccess: {
+                  ...(resolvedSnapshot.groupAccess ?? DEFAULT_GROUP_ACCESS),
+                  accessLogFileId: ensuredAccessLogId,
+                  blockedDevices: resolvedSnapshot.groupAccess?.blockedDevices ?? [],
+                },
+              };
+            }
+          }
           if (needsCloudPush || params.deletedSongBackup) {
             await saveSpreadsheetSnapshot(
               params.token,
               sheet.id,
-              merged,
+              resolvedSnapshot,
               params.deletedSongBackup
             );
           }
@@ -2577,7 +2659,16 @@ export default function App() {
             !deletedGroupIdsRef.current.has(sheet.id) &&
             !loadPendingTrashGroupIds().includes(sheet.id)
           ) {
-            resolvedSnapshot = latestLocalDuringPromo.snapshot;
+            const preservedLogId =
+              latestLocalDuringPromo.snapshot.groupAccess?.accessLogFileId ||
+              resolvedSnapshot.groupAccess?.accessLogFileId;
+            resolvedSnapshot = {
+              ...latestLocalDuringPromo.snapshot,
+              groupAccess: {
+                ...(latestLocalDuringPromo.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS),
+                ...(preservedLogId ? { accessLogFileId: preservedLogId } : {}),
+              },
+            };
             await saveSpreadsheetSnapshot(params.token, sheet.id, resolvedSnapshot);
           }
 
@@ -2611,7 +2702,9 @@ export default function App() {
         ) {
           deletedGroupIdsRef.current.add(sheet.id);
           addPendingTrashGroupId(sheet.id);
-          void trashDriveSpreadsheet(params.token, sheet.id)
+          void trashDriveSpreadsheet(params.token, sheet.id, {
+            accessLogFileId: resolvedSnapshot.groupAccess?.accessLogFileId || sheet.accessLogFileId,
+          })
             .then(() => removePendingTrashGroupId(sheet.id))
             .catch(() => {});
           return sheet;
@@ -2648,6 +2741,9 @@ export default function App() {
           activeWorkspaceKeyRef.current === `create-group:${sheet.id}`
         ) {
           activeWorkspaceKeyRef.current = `create-group:${sheet.id}`;
+          if (resolvedSnapshot.groupAccess) {
+            setGroupAccess(resolvedSnapshot.groupAccess);
+          }
           setSession((prev) =>
             prev &&
             prev.mode === 'create-group' &&
@@ -5880,17 +5976,17 @@ export default function App() {
             .toLowerCase();
 
           let cloudAccess: GroupAccessConfig | undefined;
-          let cloudSnap: AtrilRepertoireSnapshot | undefined;
+
+          const initialAccessLogId =
+            cached?.snapshot.groupAccess?.accessLogFileId?.trim() ||
+            currentAccess.accessLogFileId?.trim();
 
           if (!isLocalPendingGroupId(targetId) && isOnline && tok) {
             const canHitDrive = !getSheetsRateLimitState().isCoolingDown;
-            if (canHitDrive) {
+            if (canHitDrive && (forceRefresh || !initialAccessLogId)) {
               const sheetAccessRes = forceRefresh
                 ? await loadSpreadsheetSnapshot(tok, targetId, { forceRefresh: true })
-                    .then((res) => {
-                      cloudSnap = res.snapshot;
-                      return res.snapshot.groupAccess;
-                    })
+                    .then((res) => res.snapshot.groupAccess)
                     .catch(() => undefined)
                 : await loadGroupAccessFromSheet(tok, targetId, {
                     forceRefresh: true,
@@ -5904,6 +6000,11 @@ export default function App() {
               }
             }
           }
+
+          let resolvedAccessLogFileId =
+            cloudAccess?.accessLogFileId?.trim() ||
+            cached?.snapshot.groupAccess?.accessLogFileId?.trim() ||
+            currentAccess.accessLogFileId?.trim();
 
           const baseBlocked = [
             ...(cloudAccess?.blockedDevices ??
@@ -5936,13 +6037,55 @@ export default function App() {
             currentAccess.ownerEmail ??
             (cleanActiveEmail || undefined);
 
+          if (
+            !resolvedAccessLogFileId &&
+            tok &&
+            !isLocalPendingGroupId(targetId) &&
+            isOnline &&
+            !getSheetsRateLimitState().isCoolingDown
+          ) {
+            resolvedAccessLogFileId = await ensureGroupAccessLogFile(
+              tok,
+              targetId,
+              session.workspaceName || 'GRUPO',
+              {
+                ...currentAccess,
+                ...(cached?.snapshot.groupAccess ?? {}),
+                ...(cloudAccess ?? {}),
+                ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
+                ...(resolvedOwnerEmail ? { ownerEmail: resolvedOwnerEmail } : {}),
+                blockedDevices: mergedBlocked,
+                blockedEmails: mergedBlockedEmails,
+              },
+              currentSnapshotRef.current.ritmosOrder
+            ).catch(() => undefined);
+          }
+
+          let accessLogJoins: GroupDeviceEntry[] | null = null;
+          if (
+            resolvedAccessLogFileId &&
+            !isLocalPendingGroupId(targetId) &&
+            isOnline &&
+            !getSheetsRateLimitState().isCoolingDown
+          ) {
+            const logRes = await readGroupAccessLog(resolvedAccessLogFileId, {
+              accessToken: tok,
+              forceRefresh: true,
+            }).catch(() => ({ ok: false, joins: [] as GroupDeviceEntry[] }));
+            if (logRes.ok) {
+              accessLogJoins = logRes.joins;
+            }
+          }
+
           const mergedJoined = excludeOwnerEntriesFromJoinedDevices(
             mergeJoinedDeviceLists(
-              [
-                cloudAccess?.joinedDevices,
-                cached?.snapshot.groupAccess?.joinedDevices,
-                currentAccess.joinedDevices,
-              ],
+              accessLogJoins !== null
+                ? [accessLogJoins]
+                : [
+                    cloudAccess?.joinedDevices,
+                    cached?.snapshot.groupAccess?.joinedDevices,
+                    currentAccess.joinedDevices,
+                  ],
               mergedBlocked,
               mergedBlockedEmails
             ),
@@ -5958,6 +6101,7 @@ export default function App() {
             ...(cloudAccess ?? {}),
             ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
             ...(resolvedOwnerEmail ? { ownerEmail: resolvedOwnerEmail } : {}),
+            ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
             joinedDevices: mergedJoined,
             blockedDevices: mergedBlocked,
             blockedEmails: mergedBlockedEmails,
@@ -5983,46 +6127,6 @@ export default function App() {
               updatedAt: new Date().toISOString(),
             });
           }
-
-          const cloudJoinedSig = JSON.stringify(cloudAccess?.joinedDevices ?? []);
-          const nextJoinedSig = JSON.stringify(mergedJoined);
-          const needsBackupPush =
-            Boolean(tok) &&
-            !isLocalPendingGroupId(targetId) &&
-            isOnline &&
-            !getSheetsRateLimitState().isCoolingDown &&
-            (cloudJoinedSig !== nextJoinedSig ||
-              Boolean(resolvedOwnerUid && !cloudAccess?.ownerUid) ||
-              Boolean(resolvedOwnerEmail && !cloudAccess?.ownerEmail));
-
-          if (needsBackupPush && tok) {
-            await syncQueueRef.current
-              .catch(() => {})
-              .then(async () => {
-                await saveGroupAccessConfigToSheet(
-                  tok,
-                  targetId,
-                  nextAccess,
-                  currentSnapshotRef.current.ritmosOrder
-                );
-                const latestCached = loadGroupCache(targetId);
-                if (latestCached) {
-                  const baseSnap = cloudSnap ?? latestCached.snapshot;
-                  const updatedSnap: AtrilRepertoireSnapshot = {
-                    ...baseSnap,
-                    groupAccess: nextAccess,
-                  };
-                  saveGroupCache(targetId, {
-                    ...latestCached,
-                    snapshot: updatedSnap,
-                    syncedSnapshot: updatedSnap,
-                    updatedAt: new Date().toISOString(),
-                    pendingSync: false,
-                  });
-                }
-              })
-              .catch(() => {});
-          }
         } catch {
           // ignore network glitches or 429 cooldown
         }
@@ -6037,7 +6141,7 @@ export default function App() {
         }
       }
     },
-    [session?.spreadsheetId, session?.isDemo, accessToken, activeUserEmail, isOnline]
+    [session?.spreadsheetId, session?.workspaceName, session?.isDemo, accessToken, activeUserEmail, isOnline]
   );
 
   const handleEnablePublicSharing = async () => {
@@ -6045,7 +6149,7 @@ export default function App() {
     setIsEnablingShare(true);
     try {
       const authUid = getCurrentAuthUser()?.uid;
-      const nextAccess: GroupAccessConfig = {
+      let nextAccess: GroupAccessConfig = {
         ...groupAccess,
         ...(authUid ? { ownerUid: groupAccess.ownerUid || authUid } : {}),
         restrictedToMembers: false,
@@ -6055,6 +6159,21 @@ export default function App() {
       });
       if (tok && !session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
         await enableGroupLinkSharing(tok, session.spreadsheetId);
+        if (!nextAccess.accessLogFileId) {
+          const createdLogId = await ensureGroupAccessLogFile(
+            tok,
+            session.spreadsheetId,
+            session.workspaceName || 'GRUPO',
+            nextAccess,
+            ritmosOrder
+          ).catch(() => undefined);
+          if (createdLogId) {
+            nextAccess = {
+              ...nextAccess,
+              accessLogFileId: createdLogId,
+            };
+          }
+        }
         const nextSnap: AtrilRepertoireSnapshot = {
           songs,
           repertorios,
@@ -6075,9 +6194,9 @@ export default function App() {
     if (!session?.spreadsheetId) return;
     setConfirmDialog({
       isOpen: true,
-      title: `Quitar autorización a "${device.name || device.deviceId}"`,
+      title: `Vetar a "${device.name || device.deviceId}"`,
       message: `El dispositivo (${device.deviceId}) pasará a la Lista Negra del grupo y no podrá volver a entrar aunque tenga el enlace.`,
-      confirmLabel: 'Sí, Quitar autorización',
+      confirmLabel: 'Sí, Vetar',
       tone: 'danger',
       onConfirm: async () => {
         setIsConfirmBusy(true);
@@ -6160,7 +6279,7 @@ export default function App() {
       groupAccess: nextAccess,
       trash,
     };
-    queueBackgroundSync(nextSnap);
+    await syncSnapshotToCloud(session, nextSnap);
   };
 
   const handleDeleteCurrentGroup = () => {
@@ -6203,6 +6322,11 @@ export default function App() {
             delete promotedGroupIdMapRef.current[k];
           }
         }
+
+        const accessLogFileIdToTrash =
+          groupAccess.accessLogFileId?.trim() ||
+          loadGroupCache(targetId)?.snapshot.groupAccess?.accessLogFileId?.trim() ||
+          loadGroupCache(rawTargetId)?.snapshot.groupAccess?.accessLogFileId?.trim();
 
         // Instant UI + local cache cleanup (0ms wait)
         if (activeSession.isDemo && !accessTokenRef.current) {
@@ -6261,7 +6385,9 @@ export default function App() {
             });
             if (!silentToken) return;
             try {
-              await trashDriveSpreadsheet(silentToken, targetId);
+              await trashDriveSpreadsheet(silentToken, targetId, {
+                accessLogFileId: accessLogFileIdToTrash,
+              });
               removePendingTrashGroupId(targetId);
             } catch (err) {
               if (err instanceof GoogleWorkspaceError && err.status === 401) {

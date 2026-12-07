@@ -663,7 +663,7 @@ export function checkGroupMemberAccess(
       return {
         allowed: false,
         reason:
-          'Este dispositivo está en la lista negra del grupo. El administrador retiró tu autorización.',
+          'Este dispositivo fue vetado por el director del grupo y no tiene acceso al repertorio.',
       };
     }
   }

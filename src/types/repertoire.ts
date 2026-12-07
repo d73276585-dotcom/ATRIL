@@ -51,6 +51,7 @@ export interface GroupDeviceEntry {
 export interface GroupAccessConfig {
   ownerUid?: string;
   ownerEmail?: string;
+  accessLogFileId?: string;
   restrictedToMembers: boolean;
   members: GroupMember[];
   blockedEmails: string[];
@@ -59,6 +60,10 @@ export interface GroupAccessConfig {
   deleted?: boolean;
   status?: 'ACTIVE' | 'DELETED' | string;
   deletedAt?: string;
+}
+
+export interface GroupAccessLogFile {
+  joins: GroupDeviceEntry[];
 }
 
 export interface SavedJoinedGroup {

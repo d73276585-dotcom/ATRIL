@@ -349,11 +349,11 @@ export function ShareGroupModal({
                   <button
                     type="button"
                     onClick={() => onBlockDevice(dev)}
-                    aria-label={`Quitar autorización a ${dev.name || dev.deviceId}`}
+                    aria-label={`Vetar a ${dev.name || dev.deviceId}`}
                     className="inline-flex items-center gap-1 rounded-xl bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 px-3 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 transition-colors shrink-0"
                   >
                     <UserX className="h-3.5 w-3.5" />
-                    <span>Quitar autorización</span>
+                    <span>Vetar</span>
                   </button>
                 </div>
               ))}
@@ -370,7 +370,7 @@ export function ShareGroupModal({
 
           {blockedDevices.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              No hay dispositivos bloqueados. Si quitas la autorización a alguien arriba, su dispositivo aparecerá aquí y no podrá volver a entrar.
+              No hay dispositivos bloqueados. Si vetas a alguien arriba, su dispositivo aparecerá aquí y no podrá volver a entrar.
             </p>
           ) : (
             <div className="space-y-2 max-h-40 overflow-y-auto pr-0.5">
@@ -390,11 +390,11 @@ export function ShareGroupModal({
                   <button
                     type="button"
                     onClick={() => void onUnblockDevice(dev)}
-                    aria-label={`Volver a autorizar a ${dev.name || dev.deviceId}`}
+                    aria-label={`Desbloquear a ${dev.name || dev.deviceId}`}
                     className="inline-flex items-center gap-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800/60 px-3 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 transition-colors shrink-0"
                   >
                     <UserCheck className="h-3.5 w-3.5" />
-                    <span>Autorizar</span>
+                    <span>Desbloquear</span>
                   </button>
                 </div>
               ))}
