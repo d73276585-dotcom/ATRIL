@@ -35,7 +35,7 @@ jobs:
 
       - name: Build static SPA
         env:
-          VITE_GOOGLE_API_KEY: ${{ secrets.VITE_GOOGLE_API_KEY }}
+          VITE_GOOGLE_API_KEY: ${{ secrets.VITE_GOOGLE_API_KEY || vars.VITE_GOOGLE_API_KEY }}
         run: bun run build
 
       - name: Setup Pages

@@ -1470,43 +1470,46 @@ function throwHaltedError(entry: { status: 403 | 404; message: string }): never 
   throw new GoogleWorkspaceError(entry.message, 403);
 }
 
-function getOptionalPublicDriveApiKey(): string {
+function getPublicDriveApiKey(): string {
   try {
-    const env = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env;
-    return typeof env?.VITE_GOOGLE_API_KEY === 'string' ? env.VITE_GOOGLE_API_KEY.trim() : '';
+    const viteKey = import.meta.env?.VITE_GOOGLE_API_KEY;
+    if (typeof viteKey === 'string' && viteKey.trim()) {
+      return viteKey.trim();
+    }
   } catch {
-    return '';
+    // ignore when import.meta.env is unavailable
   }
+  try {
+    const procEnv = (
+      globalThis as { process?: { env?: Record<string, string | undefined> } }
+    ).process?.env;
+    const nodeKey = procEnv?.VITE_GOOGLE_API_KEY;
+    if (typeof nodeKey === 'string' && nodeKey.trim()) {
+      return nodeKey.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
 }
 
-function isDeletedDriveResponseBody(body: string): boolean {
-  const lower = (body || '').toLowerCase();
-  if (!lower) return false;
-  return (
-    lower.includes('file you have requested does not exist') ||
-    lower.includes('file you have requested has been deleted') ||
-    lower.includes('archivo que solicitaste no existe') ||
-    lower.includes('el archivo que has solicitado no existe') ||
-    lower.includes('archivo que has solicitado ha sido eliminado') ||
-    lower.includes('está en la papelera') ||
-    lower.includes('esta en la papelera') ||
-    lower.includes('moved to trash') ||
-    lower.includes("in owner's trash") ||
-    lower.includes('in the trash')
-  );
-}
-
-function isDriveAccessWallBody(body: string): boolean {
-  const lower = (body || '').toLowerCase();
-  if (!lower) return false;
-  return (
-    lower.includes('accounts.google.com') ||
-    lower.includes('servicelogin') ||
-    lower.includes('request access') ||
-    lower.includes('solicitar acceso') ||
-    lower.includes('need access') ||
-    lower.includes('necesitas acceso')
-  );
+function extractDriveApiErrorMessage(rawBody: string): string {
+  if (!rawBody) return '';
+  try {
+    const parsed = JSON.parse(rawBody) as {
+      error?: { message?: unknown };
+      message?: unknown;
+    };
+    if (typeof parsed?.error?.message === 'string' && parsed.error.message.trim()) {
+      return parsed.error.message.trim();
+    }
+    if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+      return parsed.message.trim();
+    }
+  } catch {
+    // non-JSON response body
+  }
+  return '';
 }
 
 async function fetchPublicDriveGroupJson(
@@ -1516,133 +1519,97 @@ async function fetchPublicDriveGroupJson(
   const cleanId = fileId.trim();
   const driveViewUrl = buildDriveFileViewUrl(cleanId);
   const tsSuffix = cacheBust ? `&_ts=${Date.now()}` : '';
-  const apiKey = getOptionalPublicDriveApiKey();
+  const apiKey = getPublicDriveApiKey();
 
-  const candidates: Array<{ url: string; source: 'drive_api_key' | 'drive_download' }> = [];
-  if (apiKey) {
-    candidates.push({
-      url: `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}${tsSuffix}`,
-      source: 'drive_api_key',
-    });
+  if (!apiKey) {
+    return {
+      kind: 'unavailable',
+      reason:
+        'Falta configurar la variable de entorno VITE_GOOGLE_API_KEY para leer grupos públicos desde Google Drive.',
+    };
   }
-  candidates.push(
-    {
-      url: `https://drive.usercontent.google.com/download?id=${encodeURIComponent(cleanId)}&export=download&confirm=t${tsSuffix}`,
-      source: 'drive_download',
-    },
-    {
-      url: `https://drive.google.com/uc?export=download&id=${encodeURIComponent(cleanId)}${tsSuffix}`,
-      source: 'drive_download',
+
+  const url = `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}${tsSuffix}`;
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      mode: 'cors',
+      redirect: 'follow',
+      cache: 'no-store',
+    });
+
+    if (res.status === 429) {
+      publicConsecutive429Count += 1;
+      const backoffMs = compute429BackoffMs(
+        publicConsecutive429Count,
+        res.headers.get('Retry-After')
+      );
+      public429CooldownUntilMs = Date.now() + backoffMs;
+      return { kind: 'rate_limited', retryAfterMs: backoffMs };
     }
-  );
 
-  let saw404 = false;
-  let sawForbidden = false;
-  let sawNetworkOrCorsFailure = false;
-  let lastHttpStatus = 0;
+    const rawText = (await res.text().catch(() => '')).trim();
 
-  for (const candidate of candidates) {
-    try {
-      const res = await fetch(candidate.url, {
-        method: 'GET',
-        mode: 'cors',
-        redirect: 'follow',
-        cache: 'no-store',
-      });
+    if (res.status === 401 || res.status === 403) {
+      const apiErrMsg = extractDriveApiErrorMessage(rawText);
+      const isKeyConfigError =
+        /api key|referer|referrer|blocked|disabled|has not been used/i.test(apiErrMsg);
+      return {
+        kind: 'forbidden',
+        reason: isKeyConfigError
+          ? `Google Drive API rechazó la clave VITE_GOOGLE_API_KEY (${apiErrMsg}).`
+          : `No se puede acceder al archivo del grupo en Drive. Verifica que el permiso público ("Cualquier persona con el enlace" como Lector) esté activo: ${driveViewUrl}`,
+      };
+    }
 
-      if (res.status === 429) {
-        publicConsecutive429Count += 1;
-        const backoffMs = compute429BackoffMs(
-          publicConsecutive429Count,
-          res.headers.get('Retry-After')
-        );
-        public429CooldownUntilMs = Date.now() + backoffMs;
-        return { kind: 'rate_limited', retryAfterMs: backoffMs };
-      }
+    if (res.status === 404 || res.status === 410) {
+      return {
+        kind: 'deleted',
+        reason:
+          'El administrador eliminó este grupo o el archivo no es público en Google Drive.',
+      };
+    }
 
-      if (res.status === 401 || res.status === 403) {
-        lastHttpStatus = res.status;
-        sawForbidden = true;
-        continue;
-      }
+    if (!res.ok) {
+      return {
+        kind: 'unavailable',
+        reason: `No se pudo leer el archivo JSON público del grupo en Google Drive (HTTP ${res.status}).`,
+      };
+    }
 
-      if (res.status === 404 || res.status === 410) {
-        lastHttpStatus = res.status;
-        saw404 = true;
-        if (candidate.source === 'drive_api_key') {
-          return {
-            kind: 'deleted',
-            reason:
-              'El administrador eliminó este grupo o el archivo no es público en Google Drive.',
-          };
-        }
-        continue;
-      }
-
-      const rawText = (await res.text().catch(() => '')).trim();
-      if (!res.ok) {
-        lastHttpStatus = res.status;
-        continue;
-      }
-
-      if (rawText && (rawText.startsWith('{') || rawText.startsWith('['))) {
-        try {
-          const rawJson = JSON.parse(rawText) as unknown;
-          if (rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)) {
-            const parsed = parseAtrilSnapshotFromJson(rawJson);
-            if (parsed.deleted) {
-              return {
-                kind: 'deleted',
-                reason: 'El administrador eliminó este grupo.',
-              };
-            }
+    if (rawText && (rawText.startsWith('{') || rawText.startsWith('['))) {
+      try {
+        const rawJson = JSON.parse(rawText) as unknown;
+        if (rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)) {
+          const parsed = parseAtrilSnapshotFromJson(rawJson);
+          if (parsed.deleted) {
             return {
-              kind: 'active',
-              title: parsed.title || 'Grupo Compartido - Atril',
-              parsed,
+              kind: 'deleted',
+              reason: 'El administrador eliminó este grupo.',
             };
           }
-        } catch {
-          // Malformed or partial JSON; continue checking next candidate
+          return {
+            kind: 'active',
+            title: parsed.title || 'Grupo Compartido - Atril',
+            parsed,
+          };
         }
+      } catch {
+        // Malformed or partial JSON
       }
-
-      if (isDeletedDriveResponseBody(rawText)) {
-        return {
-          kind: 'deleted',
-          reason: 'El administrador eliminó este grupo.',
-        };
-      }
-
-      if (isDriveAccessWallBody(rawText)) {
-        sawForbidden = true;
-      }
-    } catch {
-      sawNetworkOrCorsFailure = true;
     }
-  }
 
-  if (sawForbidden) {
     return {
-      kind: 'forbidden',
-      reason: `No se puede acceder al archivo del grupo en Drive. Verifica que el permiso público ("Cualquier persona con el enlace" como Lector) esté activo: ${driveViewUrl}`,
+      kind: 'unavailable',
+      reason: 'La respuesta de Google Drive no contiene un JSON válido del grupo.',
+    };
+  } catch {
+    return {
+      kind: 'unavailable',
+      reason: 'No se pudo conectar con Google Drive API para leer el archivo público del grupo.',
     };
   }
-
-  if (saw404 && !sawNetworkOrCorsFailure) {
-    return {
-      kind: 'deleted',
-      reason: 'El administrador eliminó este grupo o ya no existe en Google Drive.',
-    };
-  }
-
-  const missingKeyHint = !apiKey
-    ? ' Configura VITE_GOOGLE_API_KEY para lectura directa CORS en navegadores o verifica el permiso público en Drive.'
-    : '';
-  return {
-    kind: 'unavailable',
-    reason: `No se pudo leer el archivo JSON público del grupo en Google Drive${lastHttpStatus ? ` (HTTP ${lastHttpStatus})` : ''}.${missingKeyHint}`,
-  };
 }
 
 export async function loadPublicGroupSpreadsheet(

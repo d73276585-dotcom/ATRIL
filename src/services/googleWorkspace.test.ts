@@ -389,8 +389,10 @@ test('saveSpreadsheetSnapshot patches JSON content with songs, groupAccess, and 
   }
 });
 
-test('loadPublicGroupSpreadsheet reads public group directly from Google Drive without Apps Script or unkeyed drive/v3/files calls, deduplicates polls, respects minIntervalMs, and backs off on 429', async () => {
+test('loadPublicGroupSpreadsheet reads public group via Google Drive v3 alt=media&key without Apps Script or download redirects, deduplicates polls, respects minIntervalMs, and backs off on 429', async () => {
   const originalFetch = globalThis.fetch;
+  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
+  process.env.VITE_GOOGLE_API_KEY = 'TEST_DRIVE_API_KEY';
   let driveFetchCount = 0;
   let currentSongTitle = 'CANCION INICIAL';
   const requestedUrls: string[] = [];
@@ -406,12 +408,12 @@ test('loadPublicGroupSpreadsheet reads public group directly from Google Drive w
       throw new Error(`Unexpected Authorization header on public group read: ${authHeader}`);
     }
 
-    if (url.includes('drive.usercontent.google.com/download')) {
+    if (url.includes('googleapis.com/drive/v3/files/') && url.includes('alt=media&key=TEST_DRIVE_API_KEY')) {
       driveFetchCount += 1;
-      if (url.includes('id=pub-429')) {
+      if (url.includes('/pub-429?')) {
         return new Response('Too Many Requests', { status: 429 });
       }
-      if (url.includes('id=pub-1')) {
+      if (url.includes('/pub-1?')) {
         return new Response(
           JSON.stringify({
             format: 'atril-json-v1',
@@ -441,7 +443,7 @@ test('loadPublicGroupSpreadsheet reads public group directly from Google Drive w
   }) as typeof fetch;
 
   try {
-    // Concurrent initial calls deduplicate to a single direct Drive download fetch
+    // Concurrent initial calls deduplicate to a single Drive v3 alt=media&key fetch
     const [a, b] = await Promise.all([
       loadPublicGroupSpreadsheet('pub-1', null),
       loadPublicGroupSpreadsheet('pub-1', null),
@@ -450,16 +452,16 @@ test('loadPublicGroupSpreadsheet reads public group directly from Google Drive w
     assert.equal(b.snapshot.songs[0].titulo, 'CANCION INICIAL');
     assert.equal(driveFetchCount, 1);
     assert.equal(
+      requestedUrls.some((u) => u.includes('drive.usercontent.google.com') || u.includes('drive.google.com/uc')),
+      false
+    );
+    assert.equal(
       requestedUrls.some((u) => u.includes('script.google.com')),
       false
     );
     assert.equal(
-      requestedUrls.some((u) => u.includes('googleapis.com/drive/v3')),
-      false
-    );
-    assert.equal(
-      requestedUrls.some((u) => u.includes('docs.google.com/spreadsheets')),
-      false
+      requestedUrls.some((u) => u === 'https://www.googleapis.com/drive/v3/files/pub-1?alt=media&key=TEST_DRIVE_API_KEY'),
+      true
     );
 
     // Non-forced call hits cache (0 fetches)
@@ -475,7 +477,7 @@ test('loadPublicGroupSpreadsheet reads public group directly from Google Drive w
     });
     assert.equal(driveFetchCount, 1);
 
-    // Forced background poll fetches new JSON directly from Drive without touching Apps Script
+    // Forced background poll fetches new JSON directly from Drive v3 alt=media&key with _ts
     currentSongTitle = 'CANCION EDITADA ADMIN';
     const updated = await loadPublicGroupSpreadsheet('pub-1', null, {
       forceRefresh: true,
@@ -504,13 +506,17 @@ test('loadPublicGroupSpreadsheet reads public group directly from Google Drive w
     assert.equal(requestedUrls.length, fetchesAfter429);
   } finally {
     globalThis.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.VITE_GOOGLE_API_KEY;
+    else process.env.VITE_GOOGLE_API_KEY = originalApiKey;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();
   }
 });
 
-test('loadPublicGroupSpreadsheet reads directly from Drive without Authorization header or Apps Script even when member passes an accessToken', async () => {
+test('loadPublicGroupSpreadsheet reads via Drive v3 alt=media&key without Authorization header or Apps Script even when member passes an accessToken', async () => {
   const originalFetch = globalThis.fetch;
+  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
+  process.env.VITE_GOOGLE_API_KEY = 'TEST_DRIVE_API_KEY';
   const calledUrls: string[] = [];
   const authHeadersSeen: Array<string | null> = [];
 
@@ -522,7 +528,9 @@ test('loadPublicGroupSpreadsheet reads directly from Drive without Authorization
     calledUrls.push(url);
     authHeadersSeen.push(new Headers(init?.headers).get('Authorization'));
 
-    if (url.includes('drive.usercontent.google.com/download') && url.includes('id=pub-pref')) {
+    if (
+      url.includes('https://www.googleapis.com/drive/v3/files/pub-pref?alt=media&key=TEST_DRIVE_API_KEY')
+    ) {
       return new Response(
         JSON.stringify({
           format: 'atril-json-v1',
@@ -561,7 +569,7 @@ test('loadPublicGroupSpreadsheet reads directly from Drive without Authorization
       false
     );
     assert.equal(
-      calledUrls.some((u) => u.includes('googleapis.com/drive/v3')),
+      calledUrls.some((u) => u.includes('drive.usercontent.google.com') || u.includes('drive.google.com/uc')),
       false
     );
     assert.equal(
@@ -569,18 +577,26 @@ test('loadPublicGroupSpreadsheet reads directly from Drive without Authorization
       false
     );
     assert.equal(
-      calledUrls.some((u) => u.includes('drive.usercontent.google.com/download') && u.includes('_ts=')),
+      calledUrls.some(
+        (u) =>
+          u.includes('https://www.googleapis.com/drive/v3/files/pub-pref?alt=media&key=TEST_DRIVE_API_KEY') &&
+          u.includes('&_ts=')
+      ),
       true
     );
   } finally {
     globalThis.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.VITE_GOOGLE_API_KEY;
+    else process.env.VITE_GOOGLE_API_KEY = originalApiKey;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();
   }
 });
 
-test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive file with atrilDeleted metadata, and direct public reads detect GroupDeletedError', async () => {
+test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive file with atrilDeleted metadata, and Drive v3 reads detect GroupDeletedError', async () => {
   const originalFetch = globalThis.fetch;
+  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
+  process.env.VITE_GOOGLE_API_KEY = 'TEST_DRIVE_API_KEY';
   const sequence: Array<{ method: string; url: string; body?: string }> = [];
 
   resetSheetsRateLimitState();
@@ -597,7 +613,7 @@ test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive f
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.includes('id=drv-del-marked')) {
+    if (url.includes('/drive/v3/files/drv-del-marked?alt=media&key=TEST_DRIVE_API_KEY')) {
       return new Response(
         JSON.stringify({
           format: 'atril-json-v1',
@@ -612,13 +628,7 @@ test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive f
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('id=drv-del-trashed')) {
-      return new Response(
-        '<!DOCTYPE html><html><body>El archivo que solicitaste está en la papelera.</body></html>',
-        { status: 200, headers: { 'Content-Type': 'text/html' } }
-      );
-    }
-    if (url.includes('drv-del-404')) {
+    if (url.includes('/drive/v3/files/drv-del-404?alt=media&key=TEST_DRIVE_API_KEY')) {
       return new Response('Not Found', { status: 404 });
     }
     return new Response('', { status: 404 });
@@ -650,18 +660,10 @@ test('trashDriveSpreadsheet performs a single fast direct PATCH to trash Drive f
         }),
       (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
     );
-
-    await assert.rejects(
-      () =>
-        loadPublicGroupSpreadsheet('drv-del-trashed', null, {
-          forceRefresh: true,
-          preferPublicFirst: true,
-          skipTitleProbe: false,
-        }),
-      (err: unknown) => err instanceof GroupDeletedError && isGroupDeletedError(err)
-    );
   } finally {
     globalThis.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.VITE_GOOGLE_API_KEY;
+    else process.env.VITE_GOOGLE_API_KEY = originalApiKey;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();
   }
@@ -943,8 +945,10 @@ test('findOrCreateGroupSpreadsheet ensures anyone/reader permission on pre-exist
   }
 });
 
-test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com, script.google.com, or unkeyed drive/v3, and throws 502 (NOT GroupDeletedError) on CORS/network errors', async () => {
+test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com, script.google.com, usercontent, or unkeyed drive/v3, and throws 502 (NOT GroupDeletedError) on CORS/network errors', async () => {
   const originalFetch = globalThis.fetch;
+  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
+  process.env.VITE_GOOGLE_API_KEY = 'TEST_DRIVE_API_KEY';
   const originalConsoleError = console.error;
   const loggedErrors: unknown[][] = [];
   console.error = (...args: unknown[]) => {
@@ -972,7 +976,7 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com, script.go
     if (mode === 'http500') {
       return new Response('Bad Gateway', { status: 502 });
     }
-    if (url.includes(`id=${corsGroupId}`)) {
+    if (url.includes(`/drive/v3/files/${corsGroupId}?alt=media&key=TEST_DRIVE_API_KEY`)) {
       return new Response(
         JSON.stringify({
           format: 'atril-json-v1',
@@ -1006,7 +1010,11 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com, script.go
       false
     );
     assert.equal(
-      calledUrls.some((u) => u.includes('googleapis.com/drive/v3')),
+      calledUrls.some((u) => u.includes('drive.usercontent.google.com') || u.includes('drive.google.com/uc')),
+      false
+    );
+    assert.equal(
+      calledUrls.some((u) => u.includes('googleapis.com/drive/v3') && !u.includes('key=TEST_DRIVE_API_KEY')),
       false
     );
     assert.ok(loggedErrors.length >= 1);
@@ -1033,13 +1041,17 @@ test('loadPublicGroupSpreadsheet never calls firestore.googleapis.com, script.go
   } finally {
     console.error = originalConsoleError;
     globalThis.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.VITE_GOOGLE_API_KEY;
+    else process.env.VITE_GOOGLE_API_KEY = originalApiKey;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();
   }
 });
 
-test('loadPublicGroupSpreadsheet ignores guest OAuth tokens, never calls Apps Script, and halts repeated calls on 403', async () => {
+test('loadPublicGroupSpreadsheet ignores guest OAuth tokens, never calls Apps Script or usercontent, and halts repeated calls on 403', async () => {
   const originalFetch = globalThis.fetch;
+  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
+  process.env.VITE_GOOGLE_API_KEY = 'TEST_DRIVE_API_KEY';
   const originalConsoleError = console.error;
   const loggedErrors: unknown[][] = [];
   console.error = (...args: unknown[]) => {
@@ -1062,16 +1074,22 @@ test('loadPublicGroupSpreadsheet ignores guest OAuth tokens, never calls Apps Sc
     if (url.includes('script.google.com')) {
       throw new Error(`Unexpected Apps Script call: ${url}`);
     }
-    if (url.includes('googleapis.com/drive/v3/files') && !url.includes('key=')) {
+    if (url.includes('drive.usercontent.google.com') || url.includes('drive.google.com/uc')) {
+      throw new Error(`Unexpected legacy download endpoint call: ${url}`);
+    }
+    if (url.includes('googleapis.com/drive/v3/files') && !url.includes('key=TEST_DRIVE_API_KEY')) {
       throw new Error(`Unexpected unkeyed drive/v3/files call: ${url}`);
     }
 
-    if (url.includes(`id=${forbiddenId}`)) {
+    if (url.includes(`/${forbiddenId}?alt=media&key=TEST_DRIVE_API_KEY`)) {
       forbiddenCalls += 1;
-      return new Response('Forbidden', { status: 403 });
+      return new Response(
+        JSON.stringify({ error: { code: 403, message: 'Forbidden' } }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
     }
 
-    if (url.includes(`id=${groupId}`)) {
+    if (url.includes(`/${groupId}?alt=media&key=TEST_DRIVE_API_KEY`)) {
       return new Response(
         JSON.stringify({
           format: 'atril-json-v1',
@@ -1139,7 +1157,7 @@ test('loadPublicGroupSpreadsheet ignores guest OAuth tokens, never calls Apps Sc
       true
     );
     const callsAfterFirst403 = forbiddenCalls;
-    assert.ok(callsAfterFirst403 >= 1);
+    assert.equal(callsAfterFirst403, 1);
 
     await assert.rejects(
       () => loadPublicGroupSpreadsheet(forbiddenId, null, { forceRefresh: true }),
@@ -1149,6 +1167,8 @@ test('loadPublicGroupSpreadsheet ignores guest OAuth tokens, never calls Apps Sc
   } finally {
     console.error = originalConsoleError;
     globalThis.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.VITE_GOOGLE_API_KEY;
+    else process.env.VITE_GOOGLE_API_KEY = originalApiKey;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();
   }
@@ -1292,99 +1312,60 @@ test('saveSpreadsheetSnapshot restores and caches anyone/reader permission for p
   }
 });
 
-test('loadPublicGroupSpreadsheet falls back between direct Drive public download endpoints and throws 403 on Sign-In HTML walls', async () => {
+test('loadPublicGroupSpreadsheet fails with 502 (without calling usercontent/uc or unkeyed drive/v3) when VITE_GOOGLE_API_KEY is missing, and surfaces API key 403 errors cleanly', async () => {
   const originalFetch = globalThis.fetch;
+  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
   const originalConsoleError = console.error;
-  const loggedErrors: unknown[][] = [];
-  console.error = (...args: unknown[]) => {
-    loggedErrors.push(args);
-  };
+  console.error = () => {};
 
-  const crossAccountId = '1CrossAccountPublicGroup2026AbCdEf';
-  const privateId = '1TrulyPrivateGroup2026AbCdEfGhIjKl';
   const calledUrls: string[] = [];
-
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     calledUrls.push(url);
-
-    if (
-      url.includes('drive.usercontent.google.com/download') &&
-      url.includes(`id=${crossAccountId}`)
-    ) {
-      throw new TypeError('Blocked or transient failure on usercontent endpoint');
-    }
-
-    if (
-      url.includes('drive.google.com/uc') &&
-      url.includes(`id=${crossAccountId}`)
-    ) {
-      return new Response(
-        JSON.stringify({
-          format: 'atril-json-v1',
-          type: 'group',
-          name: 'Grupo: CrossAccount.json',
-          songs: [
-            {
-              id: '1',
-              orden: 1,
-              titulo: 'RESPALDO PUBLICO DIRECTO',
-              tonoOriginal: 'G',
-              modalidad: 'MAYOR',
-              genero: 'CUMBIA',
-              ritmo: 'CUMBIA',
-              letraConAcordes: '[G]Funciona',
-              tonosCantantes: {},
-            },
-          ],
-          repertorios: {},
-          ritmosOrder: ['CUMBIA'],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-
-    if (url.includes('drive.usercontent.google.com/download') && url.includes(`id=${privateId}`)) {
-      return new Response('<!DOCTYPE html><html><title>Sign in</title>accounts.google.com</html>', {
-        status: 200,
-        headers: { 'Content-Type': 'text/html' },
-      });
-    }
-
-    return new Response('', { status: 404 });
+    return new Response(
+      JSON.stringify({
+        error: {
+          code: 403,
+          message: 'API key not valid. Please pass a valid API key.',
+        },
+      }),
+      { status: 403, headers: { 'Content-Type': 'application/json' } }
+    );
   }) as typeof fetch;
 
   try {
-    const recovered = await loadPublicGroupSpreadsheet(crossAccountId, null, {
-      forceRefresh: true,
-    });
-    assert.equal(recovered.title, 'Grupo: CrossAccount.json');
-    assert.equal(recovered.snapshot.songs[0].titulo, 'RESPALDO PUBLICO DIRECTO');
-    assert.equal(
-      calledUrls.some((u) => u.includes('script.google.com')),
-      false
-    );
-    assert.equal(
-      calledUrls.some((u) => u.includes('googleapis.com/drive/v3/files')),
-      false
-    );
-
+    delete process.env.VITE_GOOGLE_API_KEY;
     await assert.rejects(
-      () => loadPublicGroupSpreadsheet(privateId, null, { forceRefresh: true }),
-      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 403
+      () => loadPublicGroupSpreadsheet('group-no-key', null, { forceRefresh: true }),
+      (err: unknown) =>
+        err instanceof GoogleWorkspaceError &&
+        err.status === 502 &&
+        err.message.includes('VITE_GOOGLE_API_KEY')
     );
-    assert.equal(
-      loggedErrors.some((args) =>
-        JSON.stringify(args).includes(`drive.google.com/file/d/${privateId}/view`)
-      ),
-      true
+    assert.equal(calledUrls.length, 0);
+
+    process.env.VITE_GOOGLE_API_KEY = 'BAD_KEY_123';
+    await assert.rejects(
+      () => loadPublicGroupSpreadsheet('group-bad-key', null, { forceRefresh: true }),
+      (err: unknown) =>
+        err instanceof GoogleWorkspaceError &&
+        err.status === 403 &&
+        err.message.includes('VITE_GOOGLE_API_KEY')
+    );
+    assert.equal(calledUrls.length, 1);
+    assert.ok(
+      calledUrls[0].startsWith(
+        'https://www.googleapis.com/drive/v3/files/group-bad-key?alt=media&key=BAD_KEY_123&_ts='
+      )
     );
   } finally {
     console.error = originalConsoleError;
     globalThis.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.VITE_GOOGLE_API_KEY;
+    else process.env.VITE_GOOGLE_API_KEY = originalApiKey;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();
   }
