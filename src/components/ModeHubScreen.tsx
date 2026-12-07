@@ -156,11 +156,34 @@ export function ModeHubScreen({
                   }`}
                 />
               </div>
-              {shortUserName && (
-                <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 block truncate max-w-[120px] sm:max-w-[280px] uppercase">
-                  {shortUserName}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                {shortUserName && (
+                  <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 truncate max-w-[115px] sm:max-w-[240px] uppercase">
+                    {shortUserName}
+                  </span>
+                )}
+                {deviceId && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDeviceId()}
+                    title="Copiar código de tu dispositivo"
+                    data-testid="hub-header-device-id"
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer shrink-0"
+                  >
+                    {copiedDeviceId ? (
+                      <>
+                        <Check className="h-2.5 w-2.5 text-emerald-600 shrink-0" />
+                        <span>Copiado</span>
+                      </>
+                    ) : (
+                      <>
+                        <Smartphone className="h-2.5 w-2.5 text-indigo-500 shrink-0" />
+                        <span>{deviceId}</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 

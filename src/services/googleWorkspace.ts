@@ -1131,7 +1131,13 @@ export async function listUserGroupSpreadsheets(
     `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,webViewLink,trashed,appProperties)&orderBy=modifiedTime desc`,
     accessToken
   );
-  if (!res.ok) return [];
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new GoogleWorkspaceError(
+      errText || `No se pudo listar tus grupos en Google Drive (${res.status}).`,
+      res.status
+    );
+  }
   const data = (await res.json()) as {
     files?: Array<
       DriveSheetSummary & {
@@ -1147,6 +1153,40 @@ export async function listUserGroupSpreadsheets(
       name,
       webViewLink: webViewLink ?? buildDriveFileViewUrl(id),
     }));
+}
+
+export async function checkOwnerDriveFileStatus(
+  accessToken: string,
+  fileId: string
+): Promise<'active' | 'deleted' | 'unknown'> {
+  const cleanId = fileId.trim();
+  if (!cleanId) return 'deleted';
+  const res = await googleFetch(
+    `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?fields=id,trashed,appProperties`,
+    accessToken
+  );
+  if (res.status === 404 || res.status === 410) {
+    return 'deleted';
+  }
+  if (res.status === 401 || res.status === 429) {
+    const errText = await res.text().catch(() => '');
+    throw new GoogleWorkspaceError(
+      errText || `No se pudo verificar el archivo en Google Drive (${res.status}).`,
+      res.status
+    );
+  }
+  if (!res.ok) {
+    return 'unknown';
+  }
+  const data = (await res.json().catch(() => null)) as {
+    id?: string;
+    trashed?: boolean;
+    appProperties?: Record<string, string>;
+  } | null;
+  if (!data?.id || data.trashed === true || data.appProperties?.atrilDeleted === 'true') {
+    return 'deleted';
+  }
+  return 'active';
 }
 
 export async function findOrCreateGroupSpreadsheet(

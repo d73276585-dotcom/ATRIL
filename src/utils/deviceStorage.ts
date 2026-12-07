@@ -237,6 +237,23 @@ function scheduleCoalescedIdbWrite(key: string, serialized: string): void {
   pendingIdbTimers.set(key, timer);
 }
 
+function writeWorkspaceCacheImmediate(key: string, serialized: string): void {
+  const prevTimer = pendingIdbTimers.get(key);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    pendingIdbTimers.delete(key);
+  }
+  memoryWorkspaceCache.set(key, serialized);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(key, serialized);
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  void writeIdbStore(WORKSPACE_STORE_NAME, key, serialized);
+}
+
 function isWorkspaceCacheKey(key: string): boolean {
   return (
     key === PERSONAL_CACHE_KEY ||
@@ -523,7 +540,7 @@ export function loadOwnedGroupsCache(): DriveSheetSummary[] {
 
 export function saveOwnedGroupsCache(groups: DriveSheetSummary[]): void {
   const deduped = dedupeGroupSummaries(groups);
-  scheduleCoalescedIdbWrite(OWNED_GROUPS_CACHE_KEY, JSON.stringify(deduped));
+  writeWorkspaceCacheImmediate(OWNED_GROUPS_CACHE_KEY, JSON.stringify(deduped));
 }
 
 export function loadGroupCache(spreadsheetId: string): CachedWorkspaceRecord | null {
@@ -571,13 +588,13 @@ export function saveJoinedGroup(group: SavedJoinedGroup): SavedJoinedGroup[] {
     (g) => g.spreadsheetId !== group.spreadsheetId
   );
   const next = [group, ...current].slice(0, 20);
-  scheduleCoalescedIdbWrite(JOINED_GROUPS_KEY, JSON.stringify(next));
+  writeWorkspaceCacheImmediate(JOINED_GROUPS_KEY, JSON.stringify(next));
   return next;
 }
 
 export function removeJoinedGroup(spreadsheetId: string): SavedJoinedGroup[] {
   const next = loadJoinedGroups().filter((g) => g.spreadsheetId !== spreadsheetId);
-  scheduleCoalescedIdbWrite(JOINED_GROUPS_KEY, JSON.stringify(next));
+  writeWorkspaceCacheImmediate(JOINED_GROUPS_KEY, JSON.stringify(next));
   return next;
 }
 
@@ -611,13 +628,13 @@ export function addPendingTrashGroupId(spreadsheetId: string): void {
   if (!cleanId) return;
   const current = loadPendingTrashGroupIds();
   if (current.includes(cleanId)) return;
-  scheduleCoalescedIdbWrite(PENDING_TRASH_GROUPS_KEY, JSON.stringify([...current, cleanId]));
+  writeWorkspaceCacheImmediate(PENDING_TRASH_GROUPS_KEY, JSON.stringify([...current, cleanId]));
 }
 
 export function removePendingTrashGroupId(spreadsheetId: string): void {
   const cleanId = spreadsheetId.trim();
   const next = loadPendingTrashGroupIds().filter((id) => id !== cleanId);
-  scheduleCoalescedIdbWrite(PENDING_TRASH_GROUPS_KEY, JSON.stringify(next));
+  writeWorkspaceCacheImmediate(PENDING_TRASH_GROUPS_KEY, JSON.stringify(next));
 }
 
 export interface PendingGroupJoinRecord {

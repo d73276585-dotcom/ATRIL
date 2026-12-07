@@ -27,6 +27,8 @@ import {
 } from './utils/supportConfig';
 import {
   buildDriveFileViewUrl,
+  checkOwnerDriveFileStatus,
+  checkPublicDriveFileStatus,
   enableGroupLinkSharing,
   findOrCreateGroupSpreadsheet,
   findOrCreatePersonalSpreadsheet,
@@ -590,6 +592,7 @@ export default function App() {
       if (isViewingDeletedGroup) {
         activeWorkspaceKeyRef.current = '';
         setIsSyncing(false);
+        setIsLoadingWorkspace(false);
         setShareModalOpen(false);
         setTrashSummaryModalOpen(false);
         setImportPersonalModalOpen(false);
@@ -603,6 +606,85 @@ export default function App() {
         setActivationNotice(resolvedMsg);
       } else {
         setAuthError(resolvedMsg);
+      }
+    },
+    [cleanSharedGroupUrlInSameTab, getFallbackStageForAuthState]
+  );
+
+  const evictDeletedOwnedGroup = useCallback(
+    (groupId: string, customMessage?: string) => {
+      const cleanId = groupId.trim();
+      if (!cleanId) return;
+      const idsToEvict = new Set<string>([cleanId]);
+      for (const [k, v] of Object.entries(promotedGroupIdMapRef.current)) {
+        if (k === cleanId || v === cleanId) {
+          idsToEvict.add(k);
+          idsToEvict.add(v);
+          delete promotedGroupIdMapRef.current[k];
+        }
+      }
+
+      for (const id of idsToEvict) {
+        deletedGroupIdsRef.current.add(id);
+        removePendingTrashGroupId(id);
+        removeGroupCache(id);
+        invalidateSpreadsheetCache(id);
+        removeJoinedGroup(id);
+        clearWorkspaceSingersLocalStorage({
+          mode: 'create-group',
+          spreadsheetId: id,
+        });
+      }
+
+      const cleanedOwned = loadOwnedGroupsCache().filter((g) => !idsToEvict.has(g.id));
+      saveOwnedGroupsCache(cleanedOwned);
+      setExistingGroups((prev) => {
+        const filtered = prev.filter((g) => !idsToEvict.has(g.id));
+        return filtered.length === prev.length ? prev : filtered;
+      });
+      setJoinedGroups(
+        excludeOwnedFromJoinedGroups(
+          loadJoinedGroups(),
+          cleanedOwned,
+          promotedGroupIdMapRef.current
+        )
+      );
+
+      const activeSess = sessionRef.current;
+      const isViewingEvictedGroup =
+        (activeSess?.spreadsheetId && idsToEvict.has(activeSess.spreadsheetId)) ||
+        Array.from(idsToEvict).some(
+          (id) =>
+            activeWorkspaceKeyRef.current === `create-group:${id}` ||
+            activeWorkspaceKeyRef.current === `join-group:${id}`
+        );
+
+      if (isViewingEvictedGroup) {
+        const fallback = getFallbackStageForAuthState();
+        const deletedMsg =
+          customMessage ??
+          'Este grupo ya no existe o fue enviado a la papelera de Google Drive.';
+        if (debounceTimerRef.current) {
+          clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        activeWorkspaceKeyRef.current = '';
+        setIsSyncing(false);
+        setIsLoadingWorkspace(false);
+        setShareModalOpen(false);
+        setTrashSummaryModalOpen(false);
+        setImportPersonalModalOpen(false);
+        setSession(null);
+        setWorkspaceSyncNotice(null);
+        cleanSharedGroupUrlInSameTab();
+        setStage(fallback);
+        if (fallback === 'hub') {
+          setHubError(deletedMsg);
+        } else if (fallback === 'activation') {
+          setActivationNotice(deletedMsg);
+        } else {
+          setAuthError(deletedMsg);
+        }
       }
     },
     [cleanSharedGroupUrlInSameTab, getFallbackStageForAuthState]
@@ -1686,9 +1768,7 @@ export default function App() {
             if (errStatus === 403 || errStatus === 404 || errStatus === 410 || isGroupDeletedError(err)) {
               haltedJoinedSyncSheetIdRef.current = targetSheetId;
               setHaltedJoinedSyncSheetId(targetSheetId);
-            }
-            if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
-              evictDeletedGroupForMember(targetSheetId, exactReason || undefined);
+              evictDeletedGroupForMember(targetSheetId, 'El director eliminó este grupo');
               return;
             }
             const clearNoticeMessage =
@@ -2067,11 +2147,13 @@ export default function App() {
           return true;
         } catch (err) {
           const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-          if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
+          if (isGroupDeletedError(err) || errStatus === 403 || errStatus === 404 || errStatus === 410) {
+            haltedJoinedSyncSheetIdRef.current = groupSheetId;
+            setHaltedJoinedSyncSheetId(groupSheetId);
             evictDeletedGroupForMember(groupSheetId, 'El director eliminó este grupo');
             return false;
           }
-          if (cached.lastAccessBlocked || !localAccess.allowed || errStatus === 403) {
+          if (cached.lastAccessBlocked || !localAccess.allowed) {
             const errMsg =
               err instanceof Error && err.message
                 ? err.message
@@ -2327,8 +2409,18 @@ export default function App() {
               try {
                 const driveGroups = await listUserGroupSpreadsheets(tok);
                 const cachedOwned = loadOwnedGroupsCache();
+                const driveIds = new Set(driveGroups.map((g) => g.id));
+                for (const cachedG of cachedOwned) {
+                  if (
+                    !isLocalPendingGroupId(cachedG.id) &&
+                    !cachedG.id.startsWith('demo-group') &&
+                    !driveIds.has(cachedG.id)
+                  ) {
+                    evictDeletedOwnedGroup(cachedG.id);
+                  }
+                }
                 const groupMap = new Map<string, DriveSheetSummary>();
-                for (const g of cachedOwned) {
+                for (const g of loadOwnedGroupsCache()) {
                   if (isLocalPendingGroupId(g.id)) groupMap.set(g.id, g);
                 }
                 for (const g of driveGroups) groupMap.set(g.id, g);
@@ -2902,12 +2994,19 @@ export default function App() {
       token: string,
       liveAuthUser: User | null,
       activeDeviceId: string,
-      options?: { syncAllCachedGroups?: boolean; syncPersonal?: boolean }
+      options?: {
+        syncAllCachedGroups?: boolean;
+        syncPersonal?: boolean;
+        verifyDriveFileStatuses?: boolean;
+      }
     ) => {
       const pauseBetweenSheets = (ms = 220) =>
         new Promise<void>((resolve) => setTimeout(resolve, ms));
       const syncAllCachedGroups = Boolean(options?.syncAllCachedGroups);
       const syncPersonal = Boolean(options?.syncPersonal);
+      const verifyDriveFileStatuses = Boolean(
+        options?.verifyDriveFileStatuses || options?.syncAllCachedGroups
+      );
 
       // 0) Flush any offline-queued Drive group deletions first
       const pendingTrashIds = loadPendingTrashGroupIds();
@@ -3067,10 +3166,65 @@ export default function App() {
         }
       }
 
-      // 3) List Drive group spreadsheets and clean/merge any duplicate files with identical normalized name
-      const rawDriveGroups = (await listUserGroupSpreadsheets(token)).filter(
-        (g) => !remainingTrashIds.has(g.id)
-      );
+      // 3) List Drive group spreadsheets (strictly trashed = false), verify existence, and clean/merge duplicates
+      let listedDriveGroups: DriveSheetSummary[] | null = null;
+      try {
+        listedDriveGroups = (await listUserGroupSpreadsheets(token)).filter(
+          (g) => !remainingTrashIds.has(g.id)
+        );
+      } catch (listErr) {
+        if (listErr instanceof GoogleWorkspaceError && listErr.status === 401) {
+          invalidateAccessToken();
+          setAccessToken(null);
+          throw listErr;
+        }
+        if (listErr instanceof GoogleWorkspaceError && listErr.status === 429) {
+          throw listErr;
+        }
+      }
+
+      if (listedDriveGroups === null) {
+        return { migratedMap };
+      }
+
+      const promotedNewIds = new Set(Array.from(migratedMap.values()).map((s) => s.id));
+      const listedDriveIdSet = new Set(listedDriveGroups.map((g) => g.id));
+      for (const cachedOwned of currentOwned) {
+        if (
+          isLocalPendingGroupId(cachedOwned.id) ||
+          cachedOwned.id.startsWith('demo-group') ||
+          promotedNewIds.has(cachedOwned.id)
+        ) {
+          continue;
+        }
+        if (!listedDriveIdSet.has(cachedOwned.id)) {
+          evictDeletedOwnedGroup(cachedOwned.id);
+        }
+      }
+
+      const rawDriveGroups: DriveSheetSummary[] = [];
+      for (const driveGroup of listedDriveGroups) {
+        if (verifyDriveFileStatuses && !getSheetsRateLimitState().isCoolingDown) {
+          try {
+            const status = await checkOwnerDriveFileStatus(token, driveGroup.id);
+            if (status === 'deleted') {
+              evictDeletedOwnedGroup(driveGroup.id);
+              continue;
+            }
+          } catch (statusErr) {
+            if (statusErr instanceof GoogleWorkspaceError && statusErr.status === 401) {
+              invalidateAccessToken();
+              setAccessToken(null);
+              throw statusErr;
+            }
+            if (statusErr instanceof GoogleWorkspaceError && statusErr.status === 429) {
+              throw statusErr;
+            }
+          }
+        }
+        rawDriveGroups.push(driveGroup);
+      }
+
       const preferredIds = new Set<string>();
       if (sessionRef.current?.spreadsheetId) {
         preferredIds.add(sessionRef.current.spreadsheetId);
@@ -3236,7 +3390,7 @@ export default function App() {
 
       return { migratedMap };
     },
-    [promoteLocalGroupToDriveSingleFlight]
+    [evictDeletedOwnedGroup, promoteLocalGroupToDriveSingleFlight]
   );
 
   const handleSwitchPendingAccount = useCallback(async () => {
@@ -3884,7 +4038,9 @@ export default function App() {
 
         if (token && !isPendingDrive) {
           const authUid = getCurrentAuthUser()?.uid;
-          const loaded = await loadSpreadsheetSnapshot(token, sheet.id);
+          const loaded = await loadSpreadsheetSnapshot(token, sheet.id, {
+            forceRefresh: true,
+          });
           const latestCached = loadGroupCache(sheet.id);
           const { merged, needsCloudPush } = reconcileAtrilSnapshots({
             base: latestCached?.syncedSnapshot,
@@ -3951,32 +4107,28 @@ export default function App() {
           );
           return;
         }
+
+        if (!token && !isPendingDrive && !isOffline) {
+          const publicStatus = await checkPublicDriveFileStatus(sheet.id, true);
+          if (publicStatus.kind === 'deleted') {
+            evictDeletedOwnedGroup(
+              sheet.id,
+              'Este grupo ya no existe o fue enviado a la papelera de Google Drive.'
+            );
+          }
+        }
       } catch (err) {
         if (err instanceof GoogleWorkspaceError && err.status === 401) {
           invalidateAccessToken();
           setAccessToken(null);
-        } else if (isGroupDeletedError(err)) {
-          deletedGroupIdsRef.current.add(sheet.id);
-          removeGroupCache(sheet.id);
-          invalidateSpreadsheetCache(sheet.id);
-          const cleanedOwned = loadOwnedGroupsCache().filter((g) => g.id !== sheet.id);
-          saveOwnedGroupsCache(cleanedOwned);
-          setExistingGroups(cleanedOwned);
-          if (activeWorkspaceKeyRef.current === workspaceKey) {
-            const fallback = getFallbackStageForAuthState();
-            const deletedMsg =
-              'Este grupo ya no existe o fue enviado a la papelera de Google Drive.';
-            activeWorkspaceKeyRef.current = '';
-            setSession(null);
-            setStage(fallback);
-            if (fallback === 'hub') {
-              setHubError(deletedMsg);
-            } else if (fallback === 'activation') {
-              setActivationNotice(deletedMsg);
-            } else {
-              setAuthError(deletedMsg);
-            }
-          }
+        } else if (
+          isGroupDeletedError(err) ||
+          (err instanceof GoogleWorkspaceError && (err.status === 404 || err.status === 410))
+        ) {
+          evictDeletedOwnedGroup(
+            sheet.id,
+            'Este grupo ya no existe o fue enviado a la papelera de Google Drive.'
+          );
         }
       }
     };
@@ -4005,13 +4157,19 @@ export default function App() {
     setIsLoadingWorkspace(true);
     try {
       await refreshGroupInBackground();
+      if (deletedGroupIdsRef.current.has(sheet.id)) {
+        return;
+      }
       if (activeWorkspaceKeyRef.current === workspaceKey && loadGroupCache(sheet.id)) {
         return;
       }
 
       if (!isPendingDrive) {
         try {
-          const loaded = await loadPublicGroupSpreadsheet(sheet.id, null);
+          const loaded = await loadPublicGroupSpreadsheet(sheet.id, null, {
+            forceRefresh: true,
+            clearErrorHalt: true,
+          });
           const nowIso = new Date().toISOString();
           saveGroupCache(sheet.id, {
             title: cleanName,
@@ -4033,7 +4191,18 @@ export default function App() {
             nowIso
           );
           return;
-        } catch {
+        } catch (pubErr) {
+          if (
+            isGroupDeletedError(pubErr) ||
+            (pubErr instanceof GoogleWorkspaceError &&
+              (pubErr.status === 404 || pubErr.status === 410))
+          ) {
+            evictDeletedOwnedGroup(
+              sheet.id,
+              'Este grupo ya no existe o fue enviado a la papelera de Google Drive.'
+            );
+            return;
+          }
           // Group is private in Drive and needs Sync once to fetch without local cache
         }
       }
@@ -4448,9 +4617,7 @@ export default function App() {
           if (errStatus === 403 || errStatus === 404 || errStatus === 410 || isGroupDeletedError(err)) {
             haltedJoinedSyncSheetIdRef.current = sheetId;
             setHaltedJoinedSyncSheetId(sheetId);
-          }
-          if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
-            evictDeletedGroupForMember(sheetId, exactReason || undefined);
+            evictDeletedGroupForMember(sheetId, 'El director eliminó este grupo');
             return;
           }
           const clearNoticeMessage =
@@ -4674,7 +4841,9 @@ export default function App() {
         if (isTabSupersededRef.current) return;
         const exactReason = err instanceof Error && err.message ? err.message : '';
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-        if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
+        if (isGroupDeletedError(err) || errStatus === 403 || errStatus === 404 || errStatus === 410) {
+          haltedJoinedSyncSheetIdRef.current = sheetId;
+          setHaltedJoinedSyncSheetId(sheetId);
           evictDeletedGroupForMember(sheetId, 'El director eliminó este grupo');
           return;
         }
@@ -5074,7 +5243,10 @@ export default function App() {
           tok,
           liveAuthUser,
           deviceIdRef.current || 'DEV-LOCAL',
-          { syncAllCachedGroups: false }
+          {
+            syncAllCachedGroups: false,
+            verifyDriveFileStatuses: forceRefreshHub,
+          }
         );
         autoSync401RetriedRef.current = false;
 
@@ -5229,6 +5401,8 @@ export default function App() {
 
   const hasAccessToken = Boolean(accessToken);
 
+  const lastHubDriveRefreshAtRef = useRef(0);
+
   useEffect(() => {
     if (isTabSuperseded || !isOnline) {
       hasRefreshedHubFromDriveRef.current = false;
@@ -5243,11 +5417,36 @@ export default function App() {
     if (stage !== 'hub' && stage !== 'workspace') return;
     if (autoSync401RetriedRef.current) return;
     reconnectRetryAttemptRef.current = 0;
-    const shouldForceHub = hasAccessToken && !hasRefreshedHubFromDriveRef.current;
-    if (shouldForceHub) {
+    const now = Date.now();
+    const shouldRefreshHubGroups =
+      hasAccessToken &&
+      (!hasRefreshedHubFromDriveRef.current ||
+        (stage === 'hub' && now - lastHubDriveRefreshAtRef.current > 5_000));
+    if (shouldRefreshHubGroups) {
       hasRefreshedHubFromDriveRef.current = true;
+      lastHubDriveRefreshAtRef.current = now;
     }
-    void runAutoBackgroundSync(shouldForceHub).catch(() => {});
+    void runAutoBackgroundSync(shouldRefreshHubGroups).catch(() => {});
+  }, [isTabSuperseded, isOnline, hasAccessToken, stage, runAutoBackgroundSync]);
+
+  useEffect(() => {
+    if (isTabSuperseded || !isOnline || !hasAccessToken || stage !== 'hub') return;
+    const onHubFocusOrVisible = () => {
+      if (isTabSupersededRef.current) return;
+      if (document.visibilityState === 'hidden') return;
+      if (stageRef.current !== 'hub') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const now = Date.now();
+      if (now - lastHubDriveRefreshAtRef.current < 8_000) return;
+      lastHubDriveRefreshAtRef.current = now;
+      void runAutoBackgroundSync(true).catch(() => {});
+    };
+    window.addEventListener('focus', onHubFocusOrVisible);
+    document.addEventListener('visibilitychange', onHubFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onHubFocusOrVisible);
+      document.removeEventListener('visibilitychange', onHubFocusOrVisible);
+    };
   }, [isTabSuperseded, isOnline, hasAccessToken, stage, runAutoBackgroundSync]);
 
   useEffect(() => {
@@ -5403,15 +5602,7 @@ export default function App() {
         if (isTerminal403Or404) {
           haltedJoinedSyncSheetIdRef.current = sheetId;
           setHaltedJoinedSyncSheetId(sheetId);
-          if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
-            evictDeletedGroupForMember(sheetId, exactReason || undefined);
-            return;
-          }
-          setWorkspaceSyncNotice({
-            message:
-              exactReason ||
-              'Se detuvo la sincronización automática por un error de acceso (403). Se conservan las canciones guardadas en el equipo.',
-          });
+          evictDeletedGroupForMember(sheetId, 'El director eliminó este grupo');
           return;
         }
         if (errStatus === 502 || errStatus === 503) {
@@ -5559,11 +5750,13 @@ export default function App() {
           if (cached) {
             saveGroupCache(session.spreadsheetId, { ...cached, lastAccessBlocked: true });
           }
+          setJoinedGroups(removeJoinedGroup(session.spreadsheetId));
           const blockedMsg =
             serverJoin.reason ??
             accessCheck.reason ??
             'El administrador retiró la autorización de este dispositivo.';
           const fallback = getFallbackStageForAuthState();
+          activeWorkspaceKeyRef.current = '';
           setShareModalOpen(false);
           setTrashSummaryModalOpen(false);
           setSession(null);
@@ -5773,8 +5966,29 @@ export default function App() {
         reason: exactReason,
         error: err,
       });
-      if (session.mode === 'join-group' && session.spreadsheetId && isGroupDeletedError(err)) {
-        evictDeletedGroupForMember(session.spreadsheetId, exactReason || undefined);
+      const reloadErrStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
+      if (
+        session.mode === 'join-group' &&
+        session.spreadsheetId &&
+        (isGroupDeletedError(err) ||
+          reloadErrStatus === 403 ||
+          reloadErrStatus === 404 ||
+          reloadErrStatus === 410)
+      ) {
+        haltedJoinedSyncSheetIdRef.current = session.spreadsheetId;
+        setHaltedJoinedSyncSheetId(session.spreadsheetId);
+        evictDeletedGroupForMember(session.spreadsheetId, 'El director eliminó este grupo');
+        return;
+      }
+      if (
+        session.mode === 'create-group' &&
+        session.spreadsheetId &&
+        (isGroupDeletedError(err) || reloadErrStatus === 404 || reloadErrStatus === 410)
+      ) {
+        evictDeletedOwnedGroup(
+          session.spreadsheetId,
+          'Este grupo ya no existe o fue enviado a la papelera de Google Drive.'
+        );
         return;
       }
       if (err instanceof GoogleWorkspaceError && err.status === 401) {

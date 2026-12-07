@@ -4,6 +4,7 @@ import {
   buildAtrilDriveJsonPayload,
   buildDriveFileViewUrl,
   buildGroupAccessLogFileName,
+  checkOwnerDriveFileStatus,
   compute429BackoffMs,
   createGroupAccessLogFile,
   createRepertoireSpreadsheet,
@@ -16,6 +17,7 @@ import {
   GroupDeletedError,
   invalidateSpreadsheetCache,
   isGroupDeletedError,
+  listUserGroupSpreadsheets,
   loadGroupAccessFromSheet,
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
@@ -1608,5 +1610,134 @@ test('ensureGroupAccessLogFile creates Accesos JSON for legacy group, and trashD
     invalidateSpreadsheetCache();
   }
 });
+
+test('listUserGroupSpreadsheets enforces trashed = false in Drive query, filters deleted/trashed files, and throws on HTTP error', async () => {
+  const originalFetch = globalThis.fetch;
+  const requestedUrls: string[] = [];
+  let responseMode: 'ok' | 'http500' | 'http401' = 'ok';
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    requestedUrls.push(url);
+
+    if (responseMode === 'http500') {
+      return new Response('Server Error', { status: 500 });
+    }
+    if (responseMode === 'http401') {
+      return new Response('Unauthorized', { status: 401 });
+    }
+
+    return new Response(
+      JSON.stringify({
+        files: [
+          {
+            id: 'grp-active-1',
+            name: 'Grupo: ACTIVO.json',
+            trashed: false,
+            appProperties: { atrilType: 'group' },
+          },
+          {
+            id: 'grp-trashed-2',
+            name: 'Grupo: PAPELERA.json',
+            trashed: true,
+          },
+          {
+            id: 'grp-marked-3',
+            name: 'Grupo: BORRADO.json',
+            trashed: false,
+            appProperties: { atrilDeleted: 'true' },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const listed = await listUserGroupSpreadsheets('tok-owner');
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].id, 'grp-active-1');
+    const decodedUrl = decodeURIComponent(requestedUrls[0] || '');
+    assert.ok(decodedUrl.includes("name contains 'Grupo:'"));
+    assert.ok(decodedUrl.includes("mimeType = 'application/json'"));
+    assert.ok(decodedUrl.includes('trashed = false'));
+
+    responseMode = 'http500';
+    await assert.rejects(
+      () => listUserGroupSpreadsheets('tok-owner'),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 500
+    );
+
+    responseMode = 'http401';
+    await assert.rejects(
+      () => listUserGroupSpreadsheets('tok-owner'),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 401
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
+test('checkOwnerDriveFileStatus detects active, trashed, atrilDeleted, 404, 410, and throws on 401', async () => {
+  const originalFetch = globalThis.fetch;
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/grp-ok?')) {
+      return new Response(
+        JSON.stringify({ id: 'grp-ok', trashed: false, appProperties: { atrilType: 'group' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/grp-trash?')) {
+      return new Response(JSON.stringify({ id: 'grp-trash', trashed: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/grp-attr?')) {
+      return new Response(
+        JSON.stringify({ id: 'grp-attr', trashed: false, appProperties: { atrilDeleted: 'true' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/grp-404?')) {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (url.includes('/grp-410?')) {
+      return new Response('Gone', { status: 410 });
+    }
+    if (url.includes('/grp-401?')) {
+      return new Response('Unauthorized', { status: 401 });
+    }
+    return new Response('Server Error', { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    assert.equal(await checkOwnerDriveFileStatus('tok-owner', 'grp-ok'), 'active');
+    assert.equal(await checkOwnerDriveFileStatus('tok-owner', 'grp-trash'), 'deleted');
+    assert.equal(await checkOwnerDriveFileStatus('tok-owner', 'grp-attr'), 'deleted');
+    assert.equal(await checkOwnerDriveFileStatus('tok-owner', 'grp-404'), 'deleted');
+    assert.equal(await checkOwnerDriveFileStatus('tok-owner', 'grp-410'), 'deleted');
+    assert.equal(await checkOwnerDriveFileStatus('tok-owner', 'grp-500'), 'unknown');
+    await assert.rejects(
+      () => checkOwnerDriveFileStatus('tok-owner', 'grp-401'),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 401
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+
 
 
