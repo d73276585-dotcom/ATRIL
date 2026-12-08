@@ -6470,7 +6470,7 @@ export default function App() {
 
           let cloudAccess: GroupAccessConfig | undefined;
 
-          if (!isLocalPendingGroupId(targetId) && isOnline && tok) {
+          if (!isLocalPendingGroupId(targetId) && isOnline && tok && !cached?.pendingSync) {
             const canHitDrive = !getSheetsRateLimitState().isCoolingDown;
             if (canHitDrive && forceRefresh) {
               const sheetAccessRes = await loadSpreadsheetSnapshot(tok, targetId, { forceRefresh: true })
@@ -6674,55 +6674,50 @@ export default function App() {
     await syncSnapshotToCloud(session, nextSnap);
   };
 
-  const handleBlockGroupDevice = (device: GroupDeviceEntry) => {
+  const handleBlockGroupDevice = async (device: GroupDeviceEntry) => {
     if (!session?.spreadsheetId) return;
-    setConfirmDialog({
-      isOpen: true,
-      title: `Vetar a "${device.name || device.deviceId}"`,
-      message: `El dispositivo (${device.deviceId}) pasará a la Lista Negra del grupo y no podrá volver a entrar aunque tenga el enlace.`,
-      confirmLabel: 'Sí, Vetar',
-      tone: 'danger',
-      onConfirm: async () => {
-        setIsConfirmBusy(true);
-        try {
-          const nextJoined = joinedDevices.filter(
-            (d) => d.deviceId.toUpperCase() !== device.deviceId.toUpperCase()
-          );
-          const nextBlocked = [
-            device,
-            ...blockedDevices.filter(
-              (d) => d.deviceId.toUpperCase() !== device.deviceId.toUpperCase()
-            ),
-          ];
-          const emailSet = new Set(
-            [...(groupAccess.blockedEmails || []), ...(device.email ? [device.email] : [])]
-              .map((e) => e.trim().toLowerCase())
-              .filter(Boolean)
-          );
-          setJoinedDevices(nextJoined);
-          setBlockedDevices(nextBlocked);
+    const cleanId = device.deviceId.trim().toUpperCase();
+    if (!cleanId) return;
+    const ownDevId = (deviceIdRef.current || '').trim().toUpperCase();
+    if (ownDevId && cleanId === ownDevId) {
+      throw new Error('No puedes vetar tu propio dispositivo administrador.');
+    }
+    const nowIso = new Date().toISOString();
+    const blockedEntry: GroupDeviceEntry = {
+      ...device,
+      deviceId: cleanId,
+      lastSeenAt: nowIso,
+    };
+    const nextJoined = joinedDevices.filter(
+      (d) => d.deviceId.trim().toUpperCase() !== cleanId
+    );
+    const nextBlocked = [
+      blockedEntry,
+      ...blockedDevices.filter((d) => d.deviceId.trim().toUpperCase() !== cleanId),
+    ];
+    const emailSet = new Set(
+      [...(groupAccess.blockedEmails || []), ...(device.email ? [device.email] : [])]
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    setJoinedDevices(nextJoined);
+    setBlockedDevices(nextBlocked);
 
-          const nextAccess: GroupAccessConfig = {
-            ...groupAccess,
-            joinedDevices: nextJoined,
-            blockedDevices: nextBlocked,
-            blockedEmails: Array.from(emailSet),
-          };
-          setGroupAccess(nextAccess);
-          const nextSnap: AtrilRepertoireSnapshot = {
-            songs,
-            repertorios,
-            ritmosOrder,
-            groupAccess: nextAccess,
-            trash,
-          };
-          await syncSnapshotToCloud(session, nextSnap);
-          setConfirmDialog((d) => ({ ...d, isOpen: false }));
-        } finally {
-          setIsConfirmBusy(false);
-        }
-      },
-    });
+    const nextAccess: GroupAccessConfig = {
+      ...groupAccess,
+      joinedDevices: nextJoined,
+      blockedDevices: nextBlocked,
+      blockedEmails: Array.from(emailSet),
+    };
+    setGroupAccess(nextAccess);
+    const nextSnap: AtrilRepertoireSnapshot = {
+      songs,
+      repertorios,
+      ritmosOrder,
+      groupAccess: nextAccess,
+      trash,
+    };
+    await syncSnapshotToCloud(session, nextSnap);
   };
 
   const handleUnblockGroupDevice = async (device: GroupDeviceEntry) => {

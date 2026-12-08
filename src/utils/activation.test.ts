@@ -613,4 +613,33 @@ test('OAuth scope uses drive.file exclusively without spreadsheets, and .json gr
   );
 });
 
+test('checkGroupMemberAccess blocks vetoed deviceId immediately and restores access once unblocked', () => {
+  const blockedConfig = {
+    restrictedToMembers: false,
+    blockedDevices: [
+      {
+        deviceId: 'dev-musician-vetoed',
+        name: 'Luis Saxo',
+        joinedAt: '2026-12-08T01:00:00Z',
+        lastSeenAt: '2026-12-08T01:05:00Z',
+      },
+    ],
+  };
 
+  const vetoedCheck = checkGroupMemberAccess(blockedConfig, null, 'DEV-MUSICIAN-VETOED');
+  assert.equal(vetoedCheck.allowed, false);
+  assert.match(vetoedCheck.reason || '', /vetado por el director/i);
+
+  const otherGuestCheck = checkGroupMemberAccess(blockedConfig, null, 'DEV-MUSICIAN-OK');
+  assert.equal(otherGuestCheck.allowed, true);
+
+  const unblockedCheck = checkGroupMemberAccess(
+    {
+      restrictedToMembers: false,
+      blockedDevices: [],
+    },
+    null,
+    'DEV-MUSICIAN-VETOED'
+  );
+  assert.equal(unblockedCheck.allowed, true);
+});
