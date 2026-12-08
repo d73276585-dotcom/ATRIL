@@ -541,12 +541,13 @@ test('loadPublicGroupSpreadsheet reads public group via Google Drive v3 alt=medi
   }
 });
 
-test('loadPublicGroupSpreadsheet reads via Drive v3 alt=media&key without Authorization header or Apps Script even when member passes an accessToken', async () => {
+test('loadPublicGroupSpreadsheet reads via Drive v3 alt=media&key without Authorization header, &_ts=, or Apps Script even when member passes an accessToken', async () => {
   const originalFetch = globalThis.fetch;
   const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
   process.env.VITE_GOOGLE_API_KEY = 'TEST_DRIVE_API_KEY';
   const calledUrls: string[] = [];
   const authHeadersSeen: Array<string | null> = [];
+  const cacheModesSeen: Array<RequestCache | undefined> = [];
 
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
@@ -555,9 +556,10 @@ test('loadPublicGroupSpreadsheet reads via Drive v3 alt=media&key without Author
     const url = String(input);
     calledUrls.push(url);
     authHeadersSeen.push(new Headers(init?.headers).get('Authorization'));
+    cacheModesSeen.push(init?.cache);
 
     if (
-      url.includes('https://www.googleapis.com/drive/v3/files/pub-pref?fields=id,trashed&key=TEST_DRIVE_API_KEY')
+      url === 'https://www.googleapis.com/drive/v3/files/pub-pref?fields=id,trashed&key=TEST_DRIVE_API_KEY'
     ) {
       return new Response(JSON.stringify({ id: 'pub-pref', trashed: false }), {
         status: 200,
@@ -566,7 +568,7 @@ test('loadPublicGroupSpreadsheet reads via Drive v3 alt=media&key without Author
     }
 
     if (
-      url.includes('https://www.googleapis.com/drive/v3/files/pub-pref?alt=media&key=TEST_DRIVE_API_KEY')
+      url === 'https://www.googleapis.com/drive/v3/files/pub-pref?alt=media&key=TEST_DRIVE_API_KEY'
     ) {
       return new Response(
         JSON.stringify({
@@ -610,14 +612,20 @@ test('loadPublicGroupSpreadsheet reads via Drive v3 alt=media&key without Author
       false
     );
     assert.equal(
+      calledUrls.some((u) => u.includes('&_ts=')),
+      false
+    );
+    assert.equal(
       authHeadersSeen.some((h) => Boolean(h)),
       false
     );
     assert.equal(
+      cacheModesSeen.every((c) => c === 'no-store'),
+      true
+    );
+    assert.equal(
       calledUrls.some(
-        (u) =>
-          u.includes('https://www.googleapis.com/drive/v3/files/pub-pref?alt=media&key=TEST_DRIVE_API_KEY') &&
-          u.includes('&_ts=')
+        (u) => u === 'https://www.googleapis.com/drive/v3/files/pub-pref?alt=media&key=TEST_DRIVE_API_KEY'
       ),
       true
     );
@@ -1435,10 +1443,9 @@ test('loadPublicGroupSpreadsheet fails with 502 (without calling usercontent/uc 
         err.message.includes('VITE_GOOGLE_API_KEY')
     );
     assert.equal(calledUrls.length, 1);
-    assert.ok(
-      calledUrls[0].startsWith(
-        'https://www.googleapis.com/drive/v3/files/group-bad-key?fields=id,trashed&key=BAD_KEY_123&_ts='
-      )
+    assert.equal(
+      calledUrls[0],
+      'https://www.googleapis.com/drive/v3/files/group-bad-key?fields=id,trashed&key=BAD_KEY_123'
     );
   } finally {
     console.error = originalConsoleError;
@@ -1475,15 +1482,32 @@ test('parseAtrilSnapshotFromJson extracts top-level accessLogFileId & blockedDev
   assert.equal(buildGroupAccessLogFileName('Grupo: Banda Norte.json'), 'Accesos: BANDA NORTE.json');
 });
 
-test('registerGuestAccessLogJoin never executes PATCH to upload/drive/v3/files even with accessToken, while helpers normalize join entries', async () => {
+test('registerGuestAccessLogJoin never executes PATCH to upload/drive/v3/files even with accessToken, and relays silently via Apps Script when groupId is provided', async () => {
   const originalFetch = globalThis.fetch;
-  const requests: Array<{ method: string; url: string }> = [];
+  const requests: Array<{ method: string; url: string; body?: string }> = [];
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    requests.push({
-      method: (init?.method || 'GET').toUpperCase(),
-      url: String(input),
-    });
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    requests.push({ method, url, body });
+    if (url.includes('script.google.com')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          updated: true,
+          joins: [
+            {
+              deviceId: 'DEV-GUEST-2',
+              name: 'Pedro Alvarez',
+              joinedAt: '2026-12-08T05:00:00Z',
+              lastSeenAt: '2026-12-08T05:00:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     return new Response('', { status: 404 });
   }) as typeof fetch;
 
@@ -1502,16 +1526,39 @@ test('registerGuestAccessLogJoin never executes PATCH to upload/drive/v3/files e
     assert.equal(upserted[0].joinedAt, '2026-12-01T00:00:00Z');
     assert.equal(upserted[0].lastSeenAt, '2026-12-06T00:00:00Z');
 
-    const guestRes = await registerGuestAccessLogJoin({
+    // Without groupId -> no remote calls
+    const guestNoGroup = await registerGuestAccessLogJoin({
       accessLogFileId: 'acc-log-55',
       deviceId: 'dev-guest-2',
       name: 'Pedro Alvarez',
       email: 'pedro@mail.com',
       accessToken: 'guest-drive-tok',
     });
-    assert.equal(guestRes.updated, false);
-    assert.equal(guestRes.entry.deviceId, 'DEV-GUEST-2');
+    assert.equal(guestNoGroup.updated, false);
     assert.equal(requests.length, 0);
+
+    // With groupId -> silent POST to Apps Script relay, never Drive PATCH
+    const guestWithGroup = await registerGuestAccessLogJoin({
+      groupId: 'grp-shared-55',
+      accessLogFileId: 'acc-log-55',
+      deviceId: 'dev-guest-2',
+      name: 'Pedro Alvarez',
+      email: 'pedro@mail.com',
+      accessToken: 'guest-drive-tok',
+    });
+    assert.equal(guestWithGroup.updated, true);
+    assert.equal(guestWithGroup.entry.deviceId, 'DEV-GUEST-2');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, 'POST');
+    assert.ok(requests[0].url.includes('script.google.com'));
+    assert.equal(
+      requests.some((r) => r.url.includes('upload/drive/v3/files')),
+      false
+    );
+    const sentPayload = JSON.parse(requests[0].body || '{}');
+    assert.equal(sentPayload.action, 'registerGroupJoin');
+    assert.equal(sentPayload.groupId, 'grp-shared-55');
+    assert.equal(sentPayload.deviceId, 'DEV-GUEST-2');
   } finally {
     globalThis.fetch = originalFetch;
     void readGroupAccessLog;

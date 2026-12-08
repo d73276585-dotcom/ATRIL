@@ -15,6 +15,7 @@ import {
 } from '../data/seedRepertoire';
 import { formatGroupDisplayName, formatShortPersonName } from '../utils/activation';
 import { sortSongsCorrelative } from '../utils/correlativeOrder';
+import { registerGroupJoinViaAppsScript } from './googleSheetsPublic';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
@@ -893,9 +894,8 @@ export async function readGroupAccessLog(
     if (!res || res.status === 403 || res.status === 404) {
       const apiKey = getPublicDriveApiKey();
       if (apiKey) {
-        const tsSuffix = options?.forceRefresh ? `&_ts=${Date.now()}` : '';
         res = await fetch(
-          `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}${tsSuffix}`,
+          `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}`,
           {
             method: 'GET',
             mode: 'cors',
@@ -930,6 +930,7 @@ export async function readGroupAccessLog(
 }
 
 export async function registerGuestAccessLogJoin(params: {
+  groupId?: string | null;
   accessLogFileId?: string | null;
   deviceId: string;
   name?: string;
@@ -938,7 +939,11 @@ export async function registerGuestAccessLogJoin(params: {
 }): Promise<{ updated: boolean; entry: GroupDeviceEntry; joins?: GroupDeviceEntry[] }> {
   const nowIso = new Date().toISOString();
   const normDeviceId = (params.deviceId || '').trim().toUpperCase() || 'DEV-LOCAL';
-  const cleanName = formatShortPersonName(params.name || '') || 'Integrante';
+  const rawName = (params.name || '').trim();
+  const cleanName =
+    /^Equipo\s+/i.test(rawName)
+      ? rawName
+      : formatShortPersonName(rawName) || 'Integrante';
   const cleanEmail = (params.email || '').trim().toLowerCase() || undefined;
   const entry: GroupDeviceEntry = {
     deviceId: normDeviceId,
@@ -948,8 +953,23 @@ export async function registerGuestAccessLogJoin(params: {
     lastSeenAt: nowIso,
   };
 
-  // Guests are strictly read-only on the director's public Drive file; never execute unauthenticated/non-owner PATCH requests.
-  return { updated: false, entry };
+  // Guests never execute PATCH to upload/drive/v3/files (which triggers 404/401 without owner OAuth).
+  // Register silently in background via Apps Script Web App when groupId is available.
+  const cleanGroupId = (params.groupId || '').trim();
+  if (!cleanGroupId) {
+    return { updated: false, entry };
+  }
+
+  const remote = await registerGroupJoinViaAppsScript({
+    groupId: cleanGroupId,
+    deviceId: normDeviceId,
+    name: cleanName,
+  });
+  return {
+    updated: remote.updated,
+    entry,
+    ...(remote.joins ? { joins: remote.joins } : {}),
+  };
 }
 
 export async function createRepertoireSpreadsheet(
@@ -1963,11 +1983,10 @@ type PublicDriveFileStatusResult =
 
 export async function checkPublicDriveFileStatus(
   fileId: string,
-  cacheBust = false
+  _cacheBust = false
 ): Promise<PublicDriveFileStatusResult> {
   const cleanId = fileId.trim();
   const driveViewUrl = buildDriveFileViewUrl(cleanId);
-  const tsSuffix = cacheBust ? `&_ts=${Date.now()}` : '';
   const apiKey = getPublicDriveApiKey();
 
   if (!apiKey) {
@@ -1978,7 +1997,7 @@ export async function checkPublicDriveFileStatus(
     };
   }
 
-  const metadataUrl = `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?fields=id,trashed&key=${encodeURIComponent(apiKey)}${tsSuffix}`;
+  const metadataUrl = `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?fields=id,trashed&key=${encodeURIComponent(apiKey)}`;
 
   try {
     const res = await fetch(metadataUrl, {
@@ -2051,11 +2070,10 @@ export async function checkPublicDriveFileStatus(
 
 async function fetchPublicDriveGroupJson(
   fileId: string,
-  cacheBust: boolean
+  _cacheBust: boolean
 ): Promise<DirectPublicDriveFetchResult> {
   const cleanId = fileId.trim();
   const driveViewUrl = buildDriveFileViewUrl(cleanId);
-  const tsSuffix = cacheBust ? `&_ts=${Date.now()}` : '';
   const apiKey = getPublicDriveApiKey();
 
   if (!apiKey) {
@@ -2067,12 +2085,12 @@ async function fetchPublicDriveGroupJson(
   }
 
   // Always check id & trashed first so trashed/deleted files never load from media/cache.
-  const statusCheck = await checkPublicDriveFileStatus(cleanId, cacheBust);
+  const statusCheck = await checkPublicDriveFileStatus(cleanId);
   if (statusCheck.kind !== 'active') {
     return statusCheck;
   }
 
-  const url = `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}${tsSuffix}`;
+  const url = `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}`;
 
   try {
     const res = await fetch(url, {

@@ -31,6 +31,7 @@ import {
   mergeJoinedDeviceLists,
   upsertJoinedDeviceEntry,
   buildCleanSameTabUrl,
+  getFriendlyDeviceLabel,
   GAS_WEB_APP_URL,
 } from './activation';
 import {
@@ -643,3 +644,13 @@ test('checkGroupMemberAccess blocks vetoed deviceId immediately and restores acc
   );
   assert.equal(unblockedCheck.allowed, true);
 });
+
+test('getFriendlyDeviceLabel returns friendly member/device names and never exposes raw DEV- codes', () => {
+  assert.equal(getFriendlyDeviceLabel('Carlos Santana', 'Mozilla/5.0 (Linux; Android 14)'), 'Carlos Santana');
+  assert.equal(getFriendlyDeviceLabel('DEV-123456', 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)'), 'Equipo iPhone');
+  assert.equal(getFriendlyDeviceLabel('', 'Mozilla/5.0 (Linux; Android 14; Pixel 8)'), 'Equipo Android');
+  assert.equal(getFriendlyDeviceLabel('', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'), 'Equipo Windows');
+  assert.equal(getFriendlyDeviceLabel('', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)'), 'Equipo Mac');
+  assert.equal(getFriendlyDeviceLabel('', ''), 'Integrante');
+});
+

@@ -28,13 +28,11 @@ interface ShareGroupModalProps {
   isOnline?: boolean;
   isSyncing?: boolean;
   hasLiveToken?: boolean;
-  currentDeviceId?: string;
   joinedDevices: GroupDeviceEntry[];
   blockedDevices: GroupDeviceEntry[];
   onRefreshAccessLists: (forceRefresh?: boolean) => Promise<void>;
   onEnablePublicSharing: () => Promise<void>;
   onSyncNow?: () => Promise<void>;
-  onAddBlockedDevice?: (deviceId: string, name?: string) => Promise<void> | void;
   onBlockDevice: (device: GroupDeviceEntry) => Promise<void> | void;
   onUnblockDevice: (device: GroupDeviceEntry) => Promise<void>;
   onClose: () => void;
@@ -63,22 +61,17 @@ export function ShareGroupModal({
   isOnline = true,
   isSyncing = false,
   hasLiveToken = false,
-  currentDeviceId,
   joinedDevices,
   blockedDevices,
   onRefreshAccessLists,
   onEnablePublicSharing,
   onSyncNow,
-  onAddBlockedDevice,
   onBlockDevice,
   onUnblockDevice,
   onClose,
 }: ShareGroupModalProps) {
   const [copied, setCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [blockInputId, setBlockInputId] = useState('');
-  const [blockInputName, setBlockInputName] = useState('');
-  const [isAddingBlock, setIsAddingBlock] = useState(false);
   const [blockingDeviceId, setBlockingDeviceId] = useState<string | null>(null);
   const [unblockingDeviceId, setUnblockingDeviceId] = useState<string | null>(null);
   const [blockError, setBlockError] = useState<string | null>(null);
@@ -214,35 +207,6 @@ export function ShareGroupModal({
       );
     } finally {
       setUnblockingDeviceId(null);
-    }
-  };
-
-  const handleSubmitBlockDeviceId = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!onAddBlockedDevice || isAddingBlock) return;
-    const cleanId = blockInputId.trim().toUpperCase();
-    if (!cleanId) {
-      setBlockError('Ingresa el código de dispositivo (ej. DEV-XXXXXX).');
-      return;
-    }
-    if (currentDeviceId && cleanId === currentDeviceId.trim().toUpperCase()) {
-      setBlockError('No puedes vetar tu propio dispositivo administrador.');
-      return;
-    }
-    setBlockError(null);
-    setIsAddingBlock(true);
-    try {
-      await onAddBlockedDevice(cleanId, blockInputName.trim() || undefined);
-      setBlockInputId('');
-      setBlockInputName('');
-    } catch (err) {
-      setBlockError(
-        err instanceof Error && err.message
-          ? err.message
-          : 'No se pudo guardar el bloqueo en Drive.'
-      );
-    } finally {
-      setIsAddingBlock(false);
     }
   };
 
@@ -407,7 +371,7 @@ export function ShareGroupModal({
 
           {joinedDevices.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              No hay dispositivos externos registrados automáticamente en Drive todavía (el enlace público es de solo lectura sin servidor de escritura). Si necesitas vetar un equipo, ingresa su código <span className="font-mono">DEV-...</span> abajo.
+              Aún no hay integrantes registrados en este grupo.
             </p>
           ) : (
             <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
@@ -416,6 +380,7 @@ export function ShareGroupModal({
                 return (
                   <div
                     key={dev.deviceId}
+                    data-device-id={dev.deviceId}
                     className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2.5"
                   >
                     <div className="min-w-0">
@@ -424,18 +389,19 @@ export function ShareGroupModal({
                       </span>
                       <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate">
                         <Smartphone className="h-3 w-3 shrink-0" />
-                        <span className="font-mono">{dev.deviceId}</span>
-                        {dev.lastSeenAt && (
-                          <span>• {formatShortDate(dev.lastSeenAt)}</span>
-                        )}
+                        <span>
+                          {dev.lastSeenAt
+                            ? `Ingresó • ${formatShortDate(dev.lastSeenAt)}`
+                            : 'Integrante conectado'}
+                        </span>
                       </span>
                     </div>
                     <button
                       type="button"
                       disabled={Boolean(blockingDeviceId)}
                       onClick={() => void handleBlockMemberClick(dev)}
-                      aria-label={`Vetar a ${dev.name || dev.deviceId}`}
-                      className="inline-flex items-center gap-1 rounded-xl bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 px-3 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 transition-colors shrink-0 disabled:opacity-50"
+                      aria-label={`Vetar a ${dev.name || 'integrante'}`}
+                      className="inline-flex items-center gap-1 rounded-xl bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 px-3 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
                     >
                       <UserX className="h-3.5 w-3.5" />
                       <span>{isThisBlocking ? 'Vetando...' : 'Vetar'}</span>
@@ -459,51 +425,15 @@ export function ShareGroupModal({
             </h3>
           </div>
 
-          {onAddBlockedDevice && (
-            <form onSubmit={(e) => void handleSubmitBlockDeviceId(e)} className="space-y-2">
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  value={blockInputId}
-                  onChange={(e) => {
-                    setBlockInputId(e.target.value.toUpperCase());
-                    if (blockError) setBlockError(null);
-                  }}
-                  placeholder="Código de dispositivo (ej. DEV-A1B2C3)"
-                  aria-label="Código de dispositivo a vetar"
-                  spellCheck={false}
-                  autoComplete="off"
-                  className="flex-1 min-w-0 min-h-[38px] rounded-xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:border-rose-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
-                />
-                <input
-                  type="text"
-                  value={blockInputName}
-                  onChange={(e) => setBlockInputName(e.target.value)}
-                  placeholder="Nombre (opcional)"
-                  aria-label="Nombre opcional del integrante vetado"
-                  autoComplete="off"
-                  className="sm:w-36 min-w-0 min-h-[38px] rounded-xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:border-rose-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
-                />
-                <button
-                  type="submit"
-                  disabled={isAddingBlock || !blockInputId.trim()}
-                  className="inline-flex min-h-[38px] items-center justify-center gap-1 rounded-xl bg-rose-600 hover:bg-rose-500 px-3.5 py-1.5 text-xs font-bold text-white transition-colors shadow disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  <UserX className="h-3.5 w-3.5" />
-                  <span>{isAddingBlock ? 'Vetando...' : 'Vetar ID'}</span>
-                </button>
-              </div>
-              {blockError && (
-                <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
-                  {blockError}
-                </p>
-              )}
-            </form>
+          {blockError && (
+            <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+              {blockError}
+            </p>
           )}
 
           {blockedDevices.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              No hay dispositivos bloqueados. Pega el código <span className="font-mono">DEV-...</span> de un integrante para vetar su acceso en el archivo del grupo.
+              No hay equipos bloqueados.
             </p>
           ) : (
             <div className="space-y-2 max-h-40 overflow-y-auto pr-0.5">
@@ -512,25 +442,27 @@ export function ShareGroupModal({
                 return (
                   <div
                     key={dev.deviceId}
+                    data-device-id={dev.deviceId}
                     className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-slate-900 px-3 py-2"
                   >
                     <div className="min-w-0">
                       <span className="text-xs font-bold text-slate-900 dark:text-slate-100 block truncate">
-                        {dev.name || 'Dispositivo vetado'}
+                        {dev.name || 'Equipo vetado'}
                       </span>
-                      <span className="text-[11px] font-mono text-rose-600 dark:text-rose-400 block truncate">
-                        {dev.deviceId}
+                      <span className="text-[11px] text-rose-600 dark:text-rose-400 block truncate">
+                        Acceso bloqueado
+                        {dev.lastSeenAt ? ` • ${formatShortDate(dev.lastSeenAt)}` : ''}
                       </span>
                     </div>
                     <button
                       type="button"
                       disabled={Boolean(unblockingDeviceId)}
                       onClick={() => void handleUnblockMemberClick(dev)}
-                      aria-label={`Desbloquear a ${dev.name || dev.deviceId}`}
-                      className="inline-flex items-center gap-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800/60 px-3 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 transition-colors shrink-0 disabled:opacity-50"
+                      aria-label={`Quitar veto a ${dev.name || 'equipo'}`}
+                      className="inline-flex items-center gap-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800/60 px-3 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
                     >
                       <UserCheck className="h-3.5 w-3.5" />
-                      <span>{isThisUnblocking ? 'Quitando...' : 'Desbloquear'}</span>
+                      <span>{isThisUnblocking ? 'Quitando...' : 'Quitar veto'}</span>
                     </button>
                   </div>
                 );

@@ -1104,4 +1104,23 @@ export function buildCleanSameTabUrl(currentHref: string): string {
   }
 }
 
-
+export function getFriendlyDeviceLabel(
+  preferredName?: string | null,
+  userAgent?: string
+): string {
+  const shortName = formatShortPersonName(preferredName || '');
+  if (shortName && !/^DEV-/i.test(shortName)) {
+    return shortName;
+  }
+  const ua = (
+    userAgent ??
+    (typeof navigator !== 'undefined' ? navigator.userAgent || '' : '')
+  ).toLowerCase();
+  if (ua.includes('iphone')) return 'Equipo iPhone';
+  if (ua.includes('ipad')) return 'Equipo iPad';
+  if (ua.includes('android')) return 'Equipo Android';
+  if (ua.includes('windows')) return 'Equipo Windows';
+  if (ua.includes('macintosh') || ua.includes('mac os')) return 'Equipo Mac';
+  if (ua.includes('linux')) return 'Equipo Linux';
+  return 'Integrante';
+}

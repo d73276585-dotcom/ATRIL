@@ -14,6 +14,7 @@ import {
 } from './services/firebaseAuth';
 import {
   buildGroupInviteUrl,
+  fetchGroupJoinsViaAppsScript,
   fetchRemoteSupportConfig,
   verifyLicenseViaAppsScript,
 } from './services/googleSheetsPublic';
@@ -41,6 +42,7 @@ import {
   loadGroupAccessFromSheet,
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
+  registerGuestAccessLogJoin,
   saveSpreadsheetSnapshot,
   trashDriveSpreadsheet,
   type DriveSheetSummary,
@@ -97,6 +99,7 @@ import {
   type AtrilModalName,
 } from './utils/historyNavigation';
 import {
+  clearLastNavigation,
   loadLastNavigation,
   saveLastNavigation,
 } from './utils/userPreferences';
@@ -113,6 +116,7 @@ import {
   findOwnedGroupForSharedLink,
   formatGroupDisplayName,
   formatShortPersonName,
+  getFriendlyDeviceLabel,
   getGlobalSingerStorageKey,
   getLockedAccountMessage,
   isLocalPendingGroupId,
@@ -302,6 +306,7 @@ export default function App() {
     async () => {}
   );
   const deletedGroupIdsRef = useRef<Set<string>>(new Set());
+  const registeredSessionJoinsRef = useRef<Set<string>>(new Set());
   const [isTabSuperseded, setIsTabSuperseded] = useState(false);
   const isTabSupersededRef = useRef(false);
   const singleTabClaimRef = useRef<() => string>(() => '');
@@ -578,6 +583,9 @@ export default function App() {
         mode: 'join-group',
         spreadsheetId: cleanId,
       });
+      if (loadLastNavigation()?.spreadsheetId === cleanId) {
+        clearLastNavigation();
+      }
       cleanSharedGroupUrlInSameTab();
 
       const fallback = getFallbackStageForAuthState();
@@ -634,6 +642,11 @@ export default function App() {
           mode: 'create-group',
           spreadsheetId: id,
         });
+      }
+
+      const lastNav = loadLastNavigation();
+      if (lastNav?.spreadsheetId && idsToEvict.has(lastNav.spreadsheetId)) {
+        clearLastNavigation();
       }
 
       const cleanedOwned = loadOwnedGroupsCache().filter((g) => !idsToEvict.has(g.id));
@@ -1419,7 +1432,7 @@ export default function App() {
       }
     ): Promise<{ allowed: boolean; reason?: string; entry?: GroupDeviceEntry }> => {
       const cleanDevId = (devId || deviceIdRef.current || 'DEV-LOCAL').trim().toUpperCase();
-      const cleanName = formatShortPersonName(name || '') || 'Integrante';
+      const cleanName = getFriendlyDeviceLabel(name);
       const cleanEmail = (email || '').trim().toLowerCase() || undefined;
       const nowIso = new Date().toISOString();
 
@@ -1481,6 +1494,17 @@ export default function App() {
         });
       }
 
+      if (!options?.skipRemote && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        registeredSessionJoinsRef.current.add(`${sheetId}:${cleanDevId}`);
+        void registerGuestAccessLogJoin({
+          groupId: sheetId,
+          accessLogFileId: baseSnap?.groupAccess?.accessLogFileId,
+          deviceId: cleanDevId,
+          name: cleanName,
+          email: cleanEmail,
+        });
+      }
+
       return { allowed: true, entry };
     },
     []
@@ -1534,10 +1558,9 @@ export default function App() {
 
       const emailForCheck = loadedBound?.email ?? getCurrentAuthUser()?.email ?? null;
       const authUidForCheck = getCurrentAuthUser()?.uid ?? null;
-      const shortMemberName =
-        formatShortPersonName(
-          loadMemberDisplayName() || loadedBound?.displayName || ''
-        ) || 'Integrante';
+      const shortMemberName = getFriendlyDeviceLabel(
+        loadMemberDisplayName() || loadedBound?.displayName || ''
+      );
       const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
 
       const ownedCandidates = loadOwnedGroupsCache().filter(
@@ -4343,13 +4366,12 @@ export default function App() {
     if (memberName?.trim()) {
       saveMemberDisplayName(memberName);
     }
-    const effectiveName =
-      formatShortPersonName(
-        memberName?.trim() ||
-          loadMemberDisplayName() ||
-          googleUser?.displayName ||
-          boundAccount?.displayName
-      ) || 'Integrante';
+    const effectiveName = getFriendlyDeviceLabel(
+      memberName?.trim() ||
+        loadMemberDisplayName() ||
+        googleUser?.displayName ||
+        boundAccount?.displayName
+    );
 
     const workspaceKey = `join-group:${sheetId}`;
     activeWorkspaceKeyRef.current = workspaceKey;
@@ -4764,7 +4786,6 @@ export default function App() {
               {
                 groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
                 snapshot: loaded.snapshot,
-                skipRemote: true,
               }
             )
           : { allowed: false, reason: accessCheck.reason };
@@ -5538,6 +5559,24 @@ export default function App() {
             setAuthError(blockedMsg);
           }
           return;
+        }
+
+        const guestDevId = (deviceIdRef.current || '').trim().toUpperCase();
+        const joinRegKey = `${sheetId}:${guestDevId}`;
+        if (guestDevId && !registeredSessionJoinsRef.current.has(joinRegKey)) {
+          registeredSessionJoinsRef.current.add(joinRegKey);
+          const guestFriendlyName = getFriendlyDeviceLabel(
+            loadMemberDisplayName() ||
+              boundAccountRef.current?.displayName ||
+              activeAfterFetch.userName
+          );
+          void registerGuestAccessLogJoin({
+            groupId: sheetId,
+            accessLogFileId: loaded.snapshot.groupAccess?.accessLogFileId,
+            deviceId: guestDevId,
+            name: guestFriendlyName,
+            email: boundAccountRef.current?.email ?? getCurrentAuthUser()?.email ?? undefined,
+          });
         }
 
         const syncedIso = new Date().toISOString();
@@ -6469,18 +6508,28 @@ export default function App() {
             .toLowerCase();
 
           let cloudAccess: GroupAccessConfig | undefined;
+          let remoteAppJoins: GroupDeviceEntry[] = [];
 
-          if (!isLocalPendingGroupId(targetId) && isOnline && tok && !cached?.pendingSync) {
-            const canHitDrive = !getSheetsRateLimitState().isCoolingDown;
-            if (canHitDrive && forceRefresh) {
-              const sheetAccessRes = await loadSpreadsheetSnapshot(tok, targetId, { forceRefresh: true })
-                .then((res) => res.snapshot.groupAccess)
-                .catch(() => undefined);
+          if (!isLocalPendingGroupId(targetId) && isOnline) {
+            const drivePromise =
+              tok && !cached?.pendingSync && !getSheetsRateLimitState().isCoolingDown && forceRefresh
+                ? loadSpreadsheetSnapshot(tok, targetId, { forceRefresh: true })
+                    .then((res) => res.snapshot.groupAccess)
+                    .catch(() => undefined)
+                : Promise.resolve(undefined);
 
-              if (sheetAccessRes) {
-                cloudAccess = sheetAccessRes;
-              }
+            const joinsPromise = fetchGroupJoinsViaAppsScript({ groupId: targetId }).catch(
+              () => []
+            );
+
+            const [sheetAccessRes, fetchedJoins] = await Promise.all([
+              drivePromise,
+              joinsPromise,
+            ]);
+            if (sheetAccessRes) {
+              cloudAccess = sheetAccessRes;
             }
+            remoteAppJoins = fetchedJoins;
           }
 
           const resolvedAccessLogFileId =
@@ -6522,6 +6571,7 @@ export default function App() {
           const mergedJoined = excludeOwnerEntriesFromJoinedDevices(
             mergeJoinedDeviceLists(
               [
+                remoteAppJoins,
                 cloudAccess?.joinedDevices,
                 cached?.snapshot.groupAccess?.joinedDevices,
                 currentAccess.joinedDevices,
@@ -6613,65 +6663,6 @@ export default function App() {
     } finally {
       setIsEnablingShare(false);
     }
-  };
-
-  const handleAddBlockedDeviceById = async (rawDeviceId: string, optionalName?: string) => {
-    if (!session?.spreadsheetId) return;
-    const cleanId = rawDeviceId.trim().toUpperCase();
-    if (!cleanId) return;
-    const ownDevId = (deviceIdRef.current || '').trim().toUpperCase();
-    if (ownDevId && cleanId === ownDevId) {
-      throw new Error('No puedes vetar tu propio dispositivo administrador.');
-    }
-    const existingJoined = joinedDevices.find(
-      (d) => d.deviceId.trim().toUpperCase() === cleanId
-    );
-    const existingBlocked = blockedDevices.find(
-      (d) => d.deviceId.trim().toUpperCase() === cleanId
-    );
-    const resolvedName = optionalName?.trim()
-      ? formatShortPersonName(optionalName) || optionalName.trim()
-      : existingJoined?.name || existingBlocked?.name || 'Dispositivo vetado';
-    const nowIso = new Date().toISOString();
-    const entry: GroupDeviceEntry = {
-      deviceId: cleanId,
-      name: resolvedName,
-      ...((existingJoined?.email || existingBlocked?.email)
-        ? { email: existingJoined?.email || existingBlocked?.email }
-        : {}),
-      joinedAt: existingJoined?.joinedAt || existingBlocked?.joinedAt || nowIso,
-      lastSeenAt: nowIso,
-    };
-    const nextJoined = joinedDevices.filter(
-      (d) => d.deviceId.trim().toUpperCase() !== cleanId
-    );
-    const nextBlocked = [
-      entry,
-      ...blockedDevices.filter((d) => d.deviceId.trim().toUpperCase() !== cleanId),
-    ];
-    const emailSet = new Set(
-      [...(groupAccess.blockedEmails || []), ...(entry.email ? [entry.email] : [])]
-        .map((e) => e.trim().toLowerCase())
-        .filter(Boolean)
-    );
-    setJoinedDevices(nextJoined);
-    setBlockedDevices(nextBlocked);
-
-    const nextAccess: GroupAccessConfig = {
-      ...groupAccess,
-      joinedDevices: nextJoined,
-      blockedDevices: nextBlocked,
-      blockedEmails: Array.from(emailSet),
-    };
-    setGroupAccess(nextAccess);
-    const nextSnap: AtrilRepertoireSnapshot = {
-      songs,
-      repertorios,
-      ritmosOrder,
-      groupAccess: nextAccess,
-      trash,
-    };
-    await syncSnapshotToCloud(session, nextSnap);
   };
 
   const handleBlockGroupDevice = async (device: GroupDeviceEntry) => {
@@ -7455,7 +7446,6 @@ export default function App() {
         hasLiveToken={Boolean(accessToken)}
         joinedDevices={joinedDevices}
         blockedDevices={blockedDevices}
-        currentDeviceId={deviceId}
         onRefreshAccessLists={handleRefreshAccessLists}
         onEnablePublicSharing={handleEnablePublicSharing}
         onSyncNow={async () => {
@@ -7468,7 +7458,6 @@ export default function App() {
             await handleReloadFromCloud();
           }
         }}
-        onAddBlockedDevice={handleAddBlockedDeviceById}
         onBlockDevice={handleBlockGroupDevice}
         onUnblockDevice={handleUnblockGroupDevice}
         onClose={() => setShareModalOpen(false)}

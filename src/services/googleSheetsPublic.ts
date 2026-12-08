@@ -383,3 +383,142 @@ export async function verifyLicenseViaAppsScript(params: {
   inFlightVerifyLicensePromise = runPromise;
   return runPromise;
 }
+
+function normalizeRemoteJoinEntries(rawJoins: unknown): Array<{
+  deviceId: string;
+  name: string;
+  joinedAt: string;
+  lastSeenAt: string;
+}> {
+  if (!Array.isArray(rawJoins)) return [];
+  const out: Array<{
+    deviceId: string;
+    name: string;
+    joinedAt: string;
+    lastSeenAt: string;
+  }> = [];
+  const seen = new Set<string>();
+  const nowIso = new Date().toISOString();
+
+  for (const item of rawJoins) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const deviceId = typeof obj.deviceId === 'string' ? obj.deviceId.trim().toUpperCase() : '';
+    if (!deviceId || seen.has(deviceId)) continue;
+    seen.add(deviceId);
+    const name =
+      (typeof obj.name === 'string' ? obj.name.trim() : '') || 'Integrante';
+    const joinedAt =
+      (typeof obj.joinedAt === 'string' && obj.joinedAt.trim()) || nowIso;
+    const lastSeenAt =
+      (typeof obj.lastSeenAt === 'string' && obj.lastSeenAt.trim()) || joinedAt;
+    out.push({ deviceId, name, joinedAt, lastSeenAt });
+  }
+  return out;
+}
+
+export async function registerGroupJoinViaAppsScript(params: {
+  groupId: string;
+  deviceId: string;
+  name: string;
+}): Promise<{
+  updated: boolean;
+  joins?: Array<{ deviceId: string; name: string; joinedAt: string; lastSeenAt: string }>;
+}> {
+  const cleanGroupId = params.groupId.trim();
+  const cleanDeviceId = params.deviceId.trim().toUpperCase();
+  const cleanName = params.name.trim() || 'Integrante';
+  if (!cleanGroupId || !cleanDeviceId) {
+    return { updated: false };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { updated: false };
+  }
+
+  const controller =
+    typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => {
+        controller.abort();
+      }, 5_000)
+    : null;
+
+  try {
+    const res = await fetch(GAS_WEB_APP_URL, {
+      method: 'POST',
+      mode: 'cors',
+      redirect: 'follow',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify({
+        action: 'registerGroupJoin',
+        groupId: cleanGroupId,
+        deviceId: cleanDeviceId,
+        name: cleanName,
+      }),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) return { updated: false };
+
+    const rawText = await res.text().catch(() => '');
+    if (!rawText || !rawText.trim()) return { updated: false };
+
+    const parsed = JSON.parse(rawText) as { ok?: unknown; updated?: unknown; joins?: unknown };
+    if (parsed?.ok !== true) return { updated: false };
+    return {
+      updated: Boolean(parsed.updated ?? true),
+      joins: normalizeRemoteJoinEntries(parsed.joins),
+    };
+  } catch {
+    return { updated: false };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function fetchGroupJoinsViaAppsScript(params: {
+  groupId: string;
+}): Promise<Array<{ deviceId: string; name: string; joinedAt: string; lastSeenAt: string }>> {
+  const cleanGroupId = params.groupId.trim();
+  if (!cleanGroupId) return [];
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return [];
+  }
+
+  const controller =
+    typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => {
+        controller.abort();
+      }, 5_000)
+    : null;
+
+  try {
+    const url = new URL(GAS_WEB_APP_URL);
+    url.searchParams.set('action', 'getGroupJoins');
+    url.searchParams.set('groupId', cleanGroupId);
+
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      mode: 'cors',
+      redirect: 'follow',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) return [];
+
+    const rawText = await res.text().catch(() => '');
+    if (!rawText || !rawText.trim()) return [];
+
+    const parsed = JSON.parse(rawText) as { ok?: unknown; joins?: unknown };
+    if (!Array.isArray(parsed?.joins)) return [];
+    return normalizeRemoteJoinEntries(parsed.joins);
+  } catch {
+    return [];
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+

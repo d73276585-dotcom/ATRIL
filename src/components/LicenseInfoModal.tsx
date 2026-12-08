@@ -1,5 +1,4 @@
-import { useState } from 'react';
-import { Check, CheckCircle2, Copy, MessageCircle, ShieldCheck, Smartphone, X } from 'lucide-react';
+import { CheckCircle2, MessageCircle, ShieldCheck, X } from 'lucide-react';
 import {
   buildWhatsAppSupportUrl,
   formatSupportPhoneDisplay,
@@ -20,24 +19,11 @@ export function LicenseInfoModal({
   isOpen,
   isActivated,
   activationCode,
-  deviceId,
+  deviceId: _deviceId,
   supportPhone,
   onClose,
 }: LicenseInfoModalProps) {
-  const [copiedDevice, setCopiedDevice] = useState(false);
-
   if (!isOpen) return null;
-
-  const handleCopyDevice = async () => {
-    if (!deviceId) return;
-    try {
-      await navigator.clipboard.writeText(deviceId);
-      setCopiedDevice(true);
-      setTimeout(() => setCopiedDevice(false), 1800);
-    } catch {
-      // ignore
-    }
-  };
 
   const cachedSupport = getCachedSupportPhone();
   const whatsappDisplay = supportPhone
@@ -90,22 +76,6 @@ export function LicenseInfoModal({
             <p className="mt-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
               Código: {activationCode}
             </p>
-          )}
-          {deviceId && (
-            <button
-              type="button"
-              onClick={() => void handleCopyDevice()}
-              title="Copiar código de dispositivo"
-              className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-2.5 py-1 text-[11px] font-mono text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-            >
-              <Smartphone className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
-              <span>Dispositivo: {deviceId}</span>
-              {copiedDevice ? (
-                <Check className="h-3 w-3 text-emerald-600" />
-              ) : (
-                <Copy className="h-3 w-3 text-slate-400" />
-              )}
-            </button>
           )}
         </div>
 
