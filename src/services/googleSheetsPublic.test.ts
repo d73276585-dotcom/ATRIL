@@ -4,13 +4,11 @@ import {
   buildGroupInviteUrl,
   buildPublicSheetCsvUrl,
   extractSpreadsheetTitleFromHtml,
-  fetchGroupJoinsViaAppsScript,
   fetchPublicSheetTabCsv,
   fetchRemoteSupportConfig,
   isDeletedDriveHtml,
   isInvalidSheetCsvResponse,
   probePublicSheetDeleted,
-  registerGroupJoinViaAppsScript,
   resetLicenseVerifyStateForTests,
   resetSupportConfigFetchStateForTests,
   verifyLicenseViaAppsScript,
@@ -259,83 +257,3 @@ test('verifyLicenseViaAppsScript queries ?action=verifyLicense&codigo=..., detec
     globalThis.fetch = originalFetch;
   }
 });
-
-test('registerGroupJoinViaAppsScript and fetchGroupJoinsViaAppsScript send expected payloads and degrade gracefully on errors', async () => {
-  const originalFetch = globalThis.fetch;
-  const calls: Array<{ method: string; url: string; body?: string }> = [];
-  let mode: 'ok' | 'unimplemented' | 'error' = 'ok';
-
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    const method = (init?.method || 'GET').toUpperCase();
-    const body = typeof init?.body === 'string' ? init.body : undefined;
-    calls.push({ method, url, body });
-
-    if (mode === 'error') {
-      return new Response('Server Error', { status: 500 });
-    }
-    if (mode === 'unimplemented') {
-      return new Response(JSON.stringify({ ok: false, reason: 'Acción no reconocida' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-
-    return new Response(
-      JSON.stringify({
-        ok: true,
-        updated: true,
-        joins: [
-          {
-            deviceId: 'dev-m1',
-            name: 'Equipo Android',
-            joinedAt: '2026-12-08T05:10:00Z',
-            lastSeenAt: '2026-12-08T05:10:00Z',
-          },
-        ],
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
-    );
-  }) as typeof fetch;
-
-  try {
-    const reg = await registerGroupJoinViaAppsScript({
-      groupId: 'grp-123',
-      deviceId: 'dev-m1',
-      name: 'Equipo Android',
-    });
-    assert.equal(reg.updated, true);
-    assert.equal(reg.joins?.length, 1);
-    assert.equal(reg.joins?.[0].deviceId, 'DEV-M1');
-    assert.equal(calls[0].method, 'POST');
-    assert.deepEqual(JSON.parse(calls[0].body || '{}'), {
-      action: 'registerGroupJoin',
-      groupId: 'grp-123',
-      deviceId: 'DEV-M1',
-      name: 'Equipo Android',
-    });
-
-    const listed = await fetchGroupJoinsViaAppsScript({ groupId: 'grp-123' });
-    assert.equal(listed.length, 1);
-    assert.equal(listed[0].name, 'Equipo Android');
-    const getUrl = new URL(calls[1].url);
-    assert.equal(getUrl.searchParams.get('action'), 'getGroupJoins');
-    assert.equal(getUrl.searchParams.get('groupId'), 'grp-123');
-
-    mode = 'unimplemented';
-    assert.deepEqual(
-      await registerGroupJoinViaAppsScript({ groupId: 'grp-123', deviceId: 'dev-m2', name: 'Luis' }),
-      { updated: false }
-    );
-    assert.deepEqual(await fetchGroupJoinsViaAppsScript({ groupId: 'grp-123' }), []);
-
-    mode = 'error';
-    assert.deepEqual(await fetchGroupJoinsViaAppsScript({ groupId: 'grp-123' }), []);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-
-
-

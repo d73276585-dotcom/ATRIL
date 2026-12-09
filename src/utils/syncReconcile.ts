@@ -264,6 +264,19 @@ function mergeGroupAccess(
     }
   }
 
+  const pickThreeWayString = (
+    baseVal?: string,
+    localVal?: string,
+    cloudVal?: string
+  ): string | undefined => {
+    const cleanBase = baseVal?.trim() || undefined;
+    const cleanLocal = localVal?.trim() || undefined;
+    const cleanCloud = cloudVal?.trim() || undefined;
+    if (cleanLocal !== cleanBase) return cleanLocal;
+    if (cleanCloud !== cleanBase) return cleanCloud;
+    return cleanLocal ?? cleanCloud;
+  };
+
   const resolvedOwnerUid = localAccess?.ownerUid || cloudAccess?.ownerUid;
   const resolvedOwnerEmail =
     localAccess?.ownerEmail || cloudAccess?.ownerEmail || baseAccess?.ownerEmail;
@@ -271,11 +284,34 @@ function mergeGroupAccess(
     localAccess?.accessLogFileId ||
     cloudAccess?.accessLogFileId ||
     baseAccess?.accessLogFileId;
+  const resolvedAttendanceFormUrl = pickThreeWayString(
+    baseAccess?.attendanceFormUrl,
+    localAccess?.attendanceFormUrl,
+    cloudAccess?.attendanceFormUrl
+  );
+  const resolvedAttendanceSheetId = pickThreeWayString(
+    baseAccess?.attendanceSheetId,
+    localAccess?.attendanceSheetId,
+    cloudAccess?.attendanceSheetId
+  );
+
+  const baseEntriesStr = JSON.stringify(baseAccess?.attendanceEntryIds ?? null);
+  const localEntriesStr = JSON.stringify(localAccess?.attendanceEntryIds ?? null);
+  const cloudEntriesStr = JSON.stringify(cloudAccess?.attendanceEntryIds ?? null);
+  const resolvedAttendanceEntryIds =
+    localEntriesStr !== baseEntriesStr
+      ? localAccess?.attendanceEntryIds
+      : cloudEntriesStr !== baseEntriesStr
+        ? cloudAccess?.attendanceEntryIds
+        : localAccess?.attendanceEntryIds ?? cloudAccess?.attendanceEntryIds;
 
   return {
     ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
     ...(resolvedOwnerEmail ? { ownerEmail: resolvedOwnerEmail } : {}),
     ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
+    ...(resolvedAttendanceFormUrl ? { attendanceFormUrl: resolvedAttendanceFormUrl } : {}),
+    ...(resolvedAttendanceEntryIds ? { attendanceEntryIds: resolvedAttendanceEntryIds } : {}),
+    ...(resolvedAttendanceSheetId ? { attendanceSheetId: resolvedAttendanceSheetId } : {}),
     restrictedToMembers: Boolean(
       localAccess?.restrictedToMembers ?? cloudAccess?.restrictedToMembers
     ),

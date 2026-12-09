@@ -1,6 +1,7 @@
 import type {
   AtrilDeletedSongBackup,
   AtrilRepertoireSnapshot,
+  AttendanceEntryIds,
   GroupAccessConfig,
   GroupAccessLogFile,
   GroupDeviceEntry,
@@ -14,11 +15,16 @@ import {
   SEED_SONGS,
 } from '../data/seedRepertoire';
 import { formatGroupDisplayName, formatShortPersonName } from '../utils/activation';
+import {
+  extractGoogleSheetId,
+  normalizeAttendanceEntryIds,
+  parseAttendanceSheetRows,
+} from '../utils/attendanceMailbox';
 import { sortSongsCorrelative } from '../utils/correlativeOrder';
-import { registerGroupJoinViaAppsScript } from './googleSheetsPublic';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
+const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 
 const PERSONAL_FILE_TITLE = 'Mi Repertorio - Atril.json';
 const PERSONAL_LEGACY_TITLE = 'Mi Repertorio - Atril';
@@ -52,6 +58,9 @@ export interface AtrilDriveFilePayload {
   status?: 'ACTIVE' | 'DELETED' | string;
   deletedAt?: string;
   accessLogFileId?: string;
+  attendanceFormUrl?: string;
+  attendanceEntryIds?: AttendanceEntryIds;
+  attendanceSheetId?: string;
   blockedDevices?: GroupDeviceEntry[];
   songs: Song[];
   repertorios: RepertoriosMap;
@@ -358,6 +367,9 @@ function normalizeGroupAccess(
     status?: string;
     deletedAt?: string;
     accessLogFileId?: string;
+    attendanceFormUrl?: string;
+    attendanceEntryIds?: AttendanceEntryIds;
+    attendanceSheetId?: string;
     blockedDevices?: GroupDeviceEntry[];
   }
 ): GroupAccessConfig | undefined {
@@ -368,12 +380,30 @@ function normalizeGroupAccess(
     typeof topLevel?.accessLogFileId === 'string' && topLevel.accessLogFileId.trim()
       ? topLevel.accessLogFileId.trim()
       : undefined;
+  const topAttendanceFormUrl =
+    typeof topLevel?.attendanceFormUrl === 'string' && topLevel.attendanceFormUrl.trim()
+      ? topLevel.attendanceFormUrl.trim()
+      : undefined;
+  const topAttendanceEntryIds = normalizeAttendanceEntryIds(topLevel?.attendanceEntryIds);
+  const topAttendanceSheetId = extractGoogleSheetId(topLevel?.attendanceSheetId);
   const topBlocked = normalizeDeviceEntryList(topLevel?.blockedDevices);
 
   if (!raw || typeof raw !== 'object') {
-    if (!hasTopDeleted && !topAccessLogId && topBlocked.length === 0) return undefined;
+    if (
+      !hasTopDeleted &&
+      !topAccessLogId &&
+      !topAttendanceFormUrl &&
+      !topAttendanceEntryIds &&
+      !topAttendanceSheetId &&
+      topBlocked.length === 0
+    ) {
+      return undefined;
+    }
     return {
       ...(topAccessLogId ? { accessLogFileId: topAccessLogId } : {}),
+      ...(topAttendanceFormUrl ? { attendanceFormUrl: topAttendanceFormUrl } : {}),
+      ...(topAttendanceEntryIds ? { attendanceEntryIds: topAttendanceEntryIds } : {}),
+      ...(topAttendanceSheetId ? { attendanceSheetId: topAttendanceSheetId } : {}),
       restrictedToMembers: false,
       members: [],
       blockedEmails: [],
@@ -404,6 +434,15 @@ function normalizeGroupAccess(
       ? parsed.accessLogFileId.trim()
       : undefined) ?? topAccessLogId;
 
+  const resolvedAttendanceFormUrl =
+    (typeof parsed.attendanceFormUrl === 'string' && parsed.attendanceFormUrl.trim()
+      ? parsed.attendanceFormUrl.trim()
+      : undefined) ?? topAttendanceFormUrl;
+  const resolvedAttendanceEntryIds =
+    normalizeAttendanceEntryIds(parsed.attendanceEntryIds) ?? topAttendanceEntryIds;
+  const resolvedAttendanceSheetId =
+    extractGoogleSheetId(parsed.attendanceSheetId) ?? topAttendanceSheetId;
+
   const parsedBlocked = normalizeDeviceEntryList(parsed.blockedDevices);
   const resolvedBlocked =
     Array.isArray(parsed.blockedDevices)
@@ -418,6 +457,9 @@ function normalizeGroupAccess(
       ? { ownerEmail: parsed.ownerEmail.trim().toLowerCase() }
       : {}),
     ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
+    ...(resolvedAttendanceFormUrl ? { attendanceFormUrl: resolvedAttendanceFormUrl } : {}),
+    ...(resolvedAttendanceEntryIds ? { attendanceEntryIds: resolvedAttendanceEntryIds } : {}),
+    ...(resolvedAttendanceSheetId ? { attendanceSheetId: resolvedAttendanceSheetId } : {}),
     restrictedToMembers: Boolean(parsed.restrictedToMembers),
     members: Array.isArray(parsed.members) ? parsed.members : [],
     blockedEmails: Array.isArray(parsed.blockedEmails)
@@ -468,6 +510,17 @@ export function buildAtrilDriveJsonPayload(params: {
     params.snapshot.groupAccess.accessLogFileId.trim()
       ? params.snapshot.groupAccess.accessLogFileId.trim()
       : undefined;
+  const resolvedAttendanceFormUrl =
+    typeof params.snapshot.groupAccess?.attendanceFormUrl === 'string' &&
+    params.snapshot.groupAccess.attendanceFormUrl.trim()
+      ? params.snapshot.groupAccess.attendanceFormUrl.trim()
+      : undefined;
+  const resolvedAttendanceEntryIds = normalizeAttendanceEntryIds(
+    params.snapshot.groupAccess?.attendanceEntryIds
+  );
+  const resolvedAttendanceSheetId = extractGoogleSheetId(
+    params.snapshot.groupAccess?.attendanceSheetId
+  );
   const resolvedBlockedDevices = normalizeDeviceEntryList(
     params.snapshot.groupAccess?.blockedDevices
   );
@@ -485,6 +538,9 @@ export function buildAtrilDriveJsonPayload(params: {
             ? { ownerEmail: params.snapshot.groupAccess.ownerEmail }
             : {}),
           ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
+          ...(resolvedAttendanceFormUrl ? { attendanceFormUrl: resolvedAttendanceFormUrl } : {}),
+          ...(resolvedAttendanceEntryIds ? { attendanceEntryIds: resolvedAttendanceEntryIds } : {}),
+          ...(resolvedAttendanceSheetId ? { attendanceSheetId: resolvedAttendanceSheetId } : {}),
           joinedDevices: params.snapshot.groupAccess?.joinedDevices ?? [],
           blockedDevices: resolvedBlockedDevices,
           ...(isDeleted ? { deleted: true, status: 'DELETED' } : {}),
@@ -504,6 +560,9 @@ export function buildAtrilDriveJsonPayload(params: {
     ...(params.type === 'group'
       ? {
           ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
+          ...(resolvedAttendanceFormUrl ? { attendanceFormUrl: resolvedAttendanceFormUrl } : {}),
+          ...(resolvedAttendanceEntryIds ? { attendanceEntryIds: resolvedAttendanceEntryIds } : {}),
+          ...(resolvedAttendanceSheetId ? { attendanceSheetId: resolvedAttendanceSheetId } : {}),
           blockedDevices: resolvedBlockedDevices,
         }
       : {}),
@@ -605,6 +664,16 @@ export function parseAtrilSnapshotFromJson(rawJson: unknown): {
     typeof obj.accessLogFileId === 'string' && obj.accessLogFileId.trim()
       ? obj.accessLogFileId.trim()
       : undefined;
+  const topAttendanceFormUrl =
+    typeof obj.attendanceFormUrl === 'string' && obj.attendanceFormUrl.trim()
+      ? obj.attendanceFormUrl.trim()
+      : undefined;
+  const topAttendanceEntryIds = normalizeAttendanceEntryIds(
+    obj.attendanceEntryIds as Partial<AttendanceEntryIds> | undefined
+  );
+  const topAttendanceSheetId = extractGoogleSheetId(
+    typeof obj.attendanceSheetId === 'string' ? obj.attendanceSheetId : undefined
+  );
   const topBlockedDevices = normalizeDeviceEntryList(obj.blockedDevices);
 
   const groupAccess = normalizeGroupAccess(obj.groupAccess, {
@@ -612,6 +681,9 @@ export function parseAtrilSnapshotFromJson(rawJson: unknown): {
     status: topStatus,
     deletedAt: topDeletedAt,
     accessLogFileId: topAccessLogFileId,
+    attendanceFormUrl: topAttendanceFormUrl,
+    attendanceEntryIds: topAttendanceEntryIds,
+    attendanceSheetId: topAttendanceSheetId,
     blockedDevices: topBlockedDevices,
   });
 
@@ -929,9 +1001,118 @@ export async function readGroupAccessLog(
   }
 }
 
+export async function submitAttendanceFormJoin(params: {
+  formUrl: string;
+  entryIds?: AttendanceEntryIds;
+  groupId: string;
+  deviceId: string;
+  name: string;
+}): Promise<boolean> {
+  const cleanFormUrl = (params.formUrl || '').trim();
+  const cleanGroupId = (params.groupId || '').trim();
+  const normDeviceId = (params.deviceId || '').trim().toUpperCase();
+  const cleanName = (params.name || '').trim() || 'Integrante';
+  const entryIds = normalizeAttendanceEntryIds(params.entryIds);
+  if (!cleanFormUrl || !normDeviceId || !entryIds) {
+    return false;
+  }
+  if (!entryIds.deviceId && !entryIds.name && !entryIds.groupId) {
+    return false;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+
+  const formBody = new URLSearchParams();
+  if (entryIds.deviceId) {
+    formBody.set(entryIds.deviceId, normDeviceId);
+  }
+  if (entryIds.name) {
+    formBody.set(entryIds.name, cleanName);
+  }
+  if (entryIds.groupId && cleanGroupId) {
+    formBody.set(entryIds.groupId, cleanGroupId);
+  }
+
+  try {
+    await fetch(cleanFormUrl, {
+      method: 'POST',
+      mode: 'no-cors',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      },
+      body: formBody.toString(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function readPublicAttendanceSheetJoins(
+  sheetId: string,
+  targetGroupId?: string | null
+): Promise<{
+  ok: boolean;
+  joins: GroupDeviceEntry[];
+  status?: number;
+  reason?: string;
+}> {
+  const cleanSheetId = extractGoogleSheetId(sheetId);
+  if (!cleanSheetId) {
+    return { ok: false, joins: [], reason: 'ID de Google Sheet inválido.' };
+  }
+
+  const apiKey = getPublicDriveApiKey();
+  if (!apiKey) {
+    return {
+      ok: false,
+      joins: [],
+      reason:
+        'Falta configurar la variable de entorno VITE_GOOGLE_API_KEY para leer el buzón público de respuestas.',
+    };
+  }
+
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(cleanSheetId)}/values/A1:Z1000?key=${encodeURIComponent(apiKey)}`;
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      mode: 'cors',
+      redirect: 'follow',
+      cache: 'no-store',
+    });
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        joins: [],
+        status: res.status,
+        reason:
+          res.status === 403 || res.status === 404
+            ? 'No se pudo leer el Google Sheet del buzón. Verifica que tenga permiso público ("Cualquier persona con el enlace" como Lector) y que Google Sheets API esté activa.'
+            : `No se pudo leer el buzón de respuestas (HTTP ${res.status}).`,
+      };
+    }
+
+    const data = (await res.json()) as { values?: unknown[][] };
+    const joins = parseAttendanceSheetRows(data.values || [], targetGroupId);
+    return { ok: true, joins };
+  } catch {
+    return {
+      ok: false,
+      joins: [],
+      reason: 'No se pudo conectar con Google Sheets API para leer los integrantes.',
+    };
+  }
+}
+
 export async function registerGuestAccessLogJoin(params: {
   groupId?: string | null;
   accessLogFileId?: string | null;
+  attendanceFormUrl?: string | null;
+  attendanceEntryIds?: AttendanceEntryIds | null;
   deviceId: string;
   name?: string;
   email?: string;
@@ -953,22 +1134,25 @@ export async function registerGuestAccessLogJoin(params: {
     lastSeenAt: nowIso,
   };
 
-  // Guests never execute PATCH to upload/drive/v3/files (which triggers 404/401 without owner OAuth).
-  // Register silently in background via Apps Script Web App when groupId is available.
+  // Guests never execute PATCH to upload/drive/v3/files and never call the license Apps Script.
+  // If the director configured an autonomous Google Form attendance mailbox, submit silently with no-cors.
+  const cleanFormUrl = (params.attendanceFormUrl || '').trim();
   const cleanGroupId = (params.groupId || '').trim();
-  if (!cleanGroupId) {
+  if (!cleanFormUrl || !cleanGroupId) {
     return { updated: false, entry };
   }
 
-  const remote = await registerGroupJoinViaAppsScript({
+  const submitted = await submitAttendanceFormJoin({
+    formUrl: cleanFormUrl,
+    entryIds: params.attendanceEntryIds ?? undefined,
     groupId: cleanGroupId,
     deviceId: normDeviceId,
     name: cleanName,
   });
+
   return {
-    updated: remote.updated,
+    updated: submitted,
     entry,
-    ...(remote.joins ? { joins: remote.joins } : {}),
   };
 }
 
@@ -1414,6 +1598,48 @@ export async function enableGroupLinkSharing(
     skipExistingCheck: false,
     throwOnError: true,
   });
+}
+
+export async function regenerateGroupDriveFile(params: {
+  accessToken: string;
+  oldFileId: string;
+  groupName: string;
+  snapshot: AtrilRepertoireSnapshot;
+}): Promise<DriveSheetSummary> {
+  const safeName = formatGroupDisplayName(params.groupName) || 'MI BANDA';
+  const title = `Grupo: ${safeName}.json`;
+  const cleanOldId = params.oldFileId.trim();
+
+  const nextSnapshot: AtrilRepertoireSnapshot = {
+    ...params.snapshot,
+    groupAccess: {
+      ...(params.snapshot.groupAccess ?? {
+        restrictedToMembers: false,
+        members: [],
+        blockedEmails: [],
+        joinedDevices: [],
+        blockedDevices: [],
+      }),
+      restrictedToMembers: false,
+      deleted: false,
+      status: 'ACTIVE',
+      deletedAt: undefined,
+    },
+  };
+
+  const created = await createRepertoireSpreadsheet(
+    params.accessToken,
+    title,
+    nextSnapshot
+  );
+
+  if (cleanOldId && cleanOldId !== created.id) {
+    await trashDriveSpreadsheet(params.accessToken, cleanOldId, {
+      accessLogFileId: params.snapshot.groupAccess?.accessLogFileId,
+    }).catch(() => {});
+  }
+
+  return created;
 }
 
 export async function disableAnyonePublicSharing(

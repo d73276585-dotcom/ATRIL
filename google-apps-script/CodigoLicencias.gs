@@ -223,130 +223,10 @@ function processVerifyLicense_(codigoInput) {
   }
 }
 
-function normalizeGroupJoinId_(value) {
-  var clean = String(value || '').trim();
-  return /^[a-zA-Z0-9_-]{8,128}$/.test(clean) ? clean : '';
-}
-
-function normalizeJoinDeviceId_(value) {
-  return String(value || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9_-]/g, '')
-    .slice(0, 64);
-}
-
-function normalizeJoinName_(value) {
-  return String(value || '')
-    .trim()
-    .replace(/\s+/g, ' ')
-    .slice(0, 80) || 'Integrante';
-}
-
-function readGroupJoinsList_(groupId) {
-  var raw = PropertiesService.getScriptProperties().getProperty('ATRIL_GRP_JOINS_' + groupId);
-  if (!raw) return [];
-  try {
-    var parsed = JSON.parse(raw);
-    return Array.isArray(parsed && parsed.joins) ? parsed.joins : [];
-  } catch (err) {
-    return [];
-  }
-}
-
-function processRegisterGroupJoin_(groupIdInput, deviceIdInput, nameInput) {
-  var groupId = normalizeGroupJoinId_(groupIdInput);
-  var deviceId = normalizeJoinDeviceId_(deviceIdInput);
-  if (!groupId || !deviceId) {
-    return {
-      ok: false,
-      updated: false,
-      reason: 'groupId o deviceId inválido.',
-    };
-  }
-
-  var lock = LockService.getScriptLock();
-  lock.waitLock(5000);
-  try {
-    var nowIso = new Date().toISOString();
-    var cleanName = normalizeJoinName_(nameInput);
-    var joins = readGroupJoinsList_(groupId);
-    var updated = [];
-    var existingJoinedAt = '';
-
-    for (var i = 0; i < joins.length; i++) {
-      var item = joins[i];
-      if (!item || !item.deviceId) continue;
-      var itemId = normalizeJoinDeviceId_(item.deviceId);
-      if (!itemId) continue;
-      if (itemId === deviceId) {
-        existingJoinedAt = String(item.joinedAt || '');
-        continue;
-      }
-      updated.push({
-        deviceId: itemId,
-        name: normalizeJoinName_(item.name),
-        joinedAt: String(item.joinedAt || nowIso),
-        lastSeenAt: String(item.lastSeenAt || item.joinedAt || nowIso),
-      });
-    }
-
-    var entry = {
-      deviceId: deviceId,
-      name: cleanName,
-      joinedAt: existingJoinedAt || nowIso,
-      lastSeenAt: nowIso,
-    };
-    updated.unshift(entry);
-    if (updated.length > 60) {
-      updated = updated.slice(0, 60);
-    }
-
-    PropertiesService.getScriptProperties().setProperty(
-      'ATRIL_GRP_JOINS_' + groupId,
-      JSON.stringify({ joins: updated })
-    );
-
-    return {
-      ok: true,
-      updated: true,
-      entry: entry,
-      joins: updated,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      updated: false,
-      reason: 'No se pudo registrar el ingreso: ' + String(err),
-    };
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-function processGetGroupJoins_(groupIdInput) {
-  var groupId = normalizeGroupJoinId_(groupIdInput);
-  if (!groupId) {
-    return { ok: true, joins: [] };
-  }
-  return {
-    ok: true,
-    joins: readGroupJoinsList_(groupId),
-  };
-}
-
 function doGet(e) {
   var params = (e && e.parameter) || {};
   var action = String(params.action || '').trim();
 
-  if (action === 'getGroupJoins' && params.groupId) {
-    return buildJsonResponse_(processGetGroupJoins_(params.groupId));
-  }
-  if (action === 'registerGroupJoin' && params.groupId && params.deviceId) {
-    return buildJsonResponse_(
-      processRegisterGroupJoin_(params.groupId, params.deviceId, params.name)
-    );
-  }
   if (action === 'verifyLicense' && params.codigo) {
     return buildJsonResponse_(processVerifyLicense_(params.codigo));
   }
@@ -378,14 +258,6 @@ function doPost(e) {
   }
 
   var action = String(body.action || '').trim();
-  if (action === 'registerGroupJoin') {
-    return buildJsonResponse_(
-      processRegisterGroupJoin_(body.groupId, body.deviceId, body.name)
-    );
-  }
-  if (action === 'getGroupJoins') {
-    return buildJsonResponse_(processGetGroupJoins_(body.groupId));
-  }
   if (action === 'verifyLicense' && body.codigo) {
     return buildJsonResponse_(processVerifyLicense_(body.codigo));
   }

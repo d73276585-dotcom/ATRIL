@@ -48,10 +48,19 @@ export interface GroupDeviceEntry {
   lastSeenAt: string;
 }
 
+export interface AttendanceEntryIds {
+  deviceId?: string;
+  name?: string;
+  groupId?: string;
+}
+
 export interface GroupAccessConfig {
   ownerUid?: string;
   ownerEmail?: string;
   accessLogFileId?: string;
+  attendanceFormUrl?: string;
+  attendanceEntryIds?: AttendanceEntryIds;
+  attendanceSheetId?: string;
   restrictedToMembers: boolean;
   members: GroupMember[];
   blockedEmails: string[];

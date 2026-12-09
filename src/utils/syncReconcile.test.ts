@@ -206,3 +206,62 @@ test('3-way sync reconciles trash additions, restores, and empty-trash equality'
   const snapB = { ...makeSnapshot([makeSong('1')]), trash: [] };
   assert.equal(areSnapshotsEqual(snapA, snapB), true);
 });
+
+test('reconcileAtrilSnapshots preserves local attendance mailbox edits across concurrent cloud pulls and allows unlinking', () => {
+  const base: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1')]),
+    groupAccess: {
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: [],
+      joinedDevices: [],
+      blockedDevices: [],
+    },
+  };
+  const localConfigured: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1')]),
+    groupAccess: {
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: [],
+      joinedDevices: [],
+      blockedDevices: [],
+      attendanceFormUrl: 'https://docs.google.com/forms/d/e/1FAIpQLSdTestForm123/formResponse',
+      attendanceEntryIds: { deviceId: 'entry.111111', name: 'entry.222222' },
+      attendanceSheetId: '1AbCdEfGhIjKlMnOpQrStUvWxYz_123456',
+    },
+  };
+  const cloudUpdatedSong: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1', { titulo: 'UPDATED REMOTE' })]),
+    groupAccess: {
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: [],
+      joinedDevices: [],
+      blockedDevices: [],
+    },
+  };
+
+  const mergedSave = reconcileAtrilSnapshots({
+    base,
+    local: localConfigured,
+    cloud: cloudUpdatedSong,
+    hasLocalPendingChanges: true,
+  });
+
+  assert.equal(mergedSave.merged.songs[0].titulo, 'UPDATED REMOTE');
+  assert.equal(
+    mergedSave.merged.groupAccess?.attendanceFormUrl,
+    'https://docs.google.com/forms/d/e/1FAIpQLSdTestForm123/formResponse'
+  );
+  assert.deepEqual(mergedSave.merged.groupAccess?.attendanceEntryIds, {
+    deviceId: 'entry.111111',
+    name: 'entry.222222',
+  });
+  assert.equal(
+    mergedSave.merged.groupAccess?.attendanceSheetId,
+    '1AbCdEfGhIjKlMnOpQrStUvWxYz_123456'
+  );
+  assert.equal(mergedSave.needsCloudPush, true);
+});
+

@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  FileSpreadsheet,
   Link2,
   MessageCircle,
   RefreshCw,
+  RotateCcw,
   Share2,
   ShieldBan,
   ShieldCheck,
@@ -14,9 +18,20 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { GroupDeviceEntry } from '../types/repertoire';
+import type { AttendanceEntryIds, GroupDeviceEntry } from '../types/repertoire';
 import { buildGroupInviteUrl } from '../services/googleSheetsPublic';
 import { formatGroupDisplayName, isLocalPendingGroupId } from '../utils/activation';
+import {
+  extractGoogleSheetId,
+  normalizeAttendanceEntryIds,
+  parseAttendanceFormInput,
+} from '../utils/attendanceMailbox';
+
+export interface AttendanceMailboxConfigInput {
+  attendanceFormUrl?: string;
+  attendanceEntryIds?: AttendanceEntryIds;
+  attendanceSheetId?: string;
+}
 
 interface ShareGroupModalProps {
   isOpen: boolean;
@@ -30,8 +45,14 @@ interface ShareGroupModalProps {
   hasLiveToken?: boolean;
   joinedDevices: GroupDeviceEntry[];
   blockedDevices: GroupDeviceEntry[];
+  attendanceFormUrl?: string;
+  attendanceEntryIds?: AttendanceEntryIds;
+  attendanceSheetId?: string;
+  attendanceReadError?: string | null;
   onRefreshAccessLists: (forceRefresh?: boolean) => Promise<void>;
   onEnablePublicSharing: () => Promise<void>;
+  onRegenerateInviteLink?: () => Promise<void>;
+  onSaveAttendanceMailbox?: (config: AttendanceMailboxConfigInput) => Promise<void>;
   onSyncNow?: () => Promise<void>;
   onBlockDevice: (device: GroupDeviceEntry) => Promise<void> | void;
   onUnblockDevice: (device: GroupDeviceEntry) => Promise<void>;
@@ -63,8 +84,14 @@ export function ShareGroupModal({
   hasLiveToken = false,
   joinedDevices,
   blockedDevices,
+  attendanceFormUrl = '',
+  attendanceEntryIds,
+  attendanceSheetId = '',
+  attendanceReadError = null,
   onRefreshAccessLists,
   onEnablePublicSharing,
+  onRegenerateInviteLink,
+  onSaveAttendanceMailbox,
   onSyncNow,
   onBlockDevice,
   onUnblockDevice,
@@ -72,6 +99,20 @@ export function ShareGroupModal({
 }: ShareGroupModalProps) {
   const [copied, setCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isRegenerating, setIsRegenerating] = useState(false);
+  const [regeneratedBanner, setRegeneratedBanner] = useState(false);
+  const [linkActionError, setLinkActionError] = useState<string | null>(null);
+
+  const [mailboxExpanded, setMailboxExpanded] = useState(false);
+  const [formUrlInput, setFormUrlInput] = useState(attendanceFormUrl);
+  const [entryDeviceInput, setEntryDeviceInput] = useState(attendanceEntryIds?.deviceId || '');
+  const [entryNameInput, setEntryNameInput] = useState(attendanceEntryIds?.name || '');
+  const [entryGroupInput, setEntryGroupInput] = useState(attendanceEntryIds?.groupId || '');
+  const [sheetInput, setSheetInput] = useState(attendanceSheetId);
+  const [mailboxError, setMailboxError] = useState<string | null>(null);
+  const [mailboxSavedNotice, setMailboxSavedNotice] = useState(false);
+  const [isSavingMailbox, setIsSavingMailbox] = useState(false);
+
   const [blockingDeviceId, setBlockingDeviceId] = useState<string | null>(null);
   const [unblockingDeviceId, setUnblockingDeviceId] = useState<string | null>(null);
   const [blockError, setBlockError] = useState<string | null>(null);
@@ -83,14 +124,32 @@ export function ShareGroupModal({
   const isPendingDrive = Boolean(
     spreadsheetId && isLocalPendingGroupId(spreadsheetId) && !isDemoGroup
   );
+  const hasMailboxConfigured = Boolean(
+    attendanceFormUrl.trim() && attendanceSheetId.trim()
+  );
 
   useEffect(() => {
     if (!isOpen) {
       setBlockError(null);
+      setLinkActionError(null);
+      setMailboxError(null);
+      setMailboxSavedNotice(false);
+      setRegeneratedBanner(false);
       setBlockingDeviceId(null);
       setUnblockingDeviceId(null);
+      setIsRegenerating(false);
+      setIsSavingMailbox(false);
       return;
     }
+    setFormUrlInput(attendanceFormUrl || '');
+    setEntryDeviceInput(attendanceEntryIds?.deviceId || '');
+    setEntryNameInput(attendanceEntryIds?.name || '');
+    setEntryGroupInput(attendanceEntryIds?.groupId || '');
+    setSheetInput(attendanceSheetId || '');
+  }, [isOpen, attendanceFormUrl, attendanceEntryIds, attendanceSheetId]);
+
+  useEffect(() => {
+    if (!isOpen) return;
     if (!spreadsheetId) return;
 
     let active = true;
@@ -137,7 +196,7 @@ export function ShareGroupModal({
       if (document.visibilityState === 'hidden') return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       void runPoll(false, false);
-    }, 4_000);
+    }, 5_000);
 
     return () => {
       active = false;
@@ -173,6 +232,125 @@ export function ShareGroupModal({
       await onRefreshAccessLists(true);
     } finally {
       setIsRefreshing(false);
+    }
+  };
+
+  const handleRegenerateClick = async () => {
+    if (!onRegenerateInviteLink || isRegenerating) return;
+    setLinkActionError(null);
+    setRegeneratedBanner(false);
+    setIsRegenerating(true);
+    try {
+      await onRegenerateInviteLink();
+      setRegeneratedBanner(true);
+    } catch (err) {
+      setLinkActionError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'No se pudo regenerar el enlace del grupo en Google Drive.'
+      );
+    } finally {
+      setIsRegenerating(false);
+    }
+  };
+
+  const handleFormUrlChange = (val: string) => {
+    setFormUrlInput(val);
+    setMailboxError(null);
+    setMailboxSavedNotice(false);
+    const parsed = parseAttendanceFormInput(val, {
+      deviceId: entryDeviceInput,
+      name: entryNameInput,
+      groupId: entryGroupInput,
+    });
+    if (!parsed.error && parsed.detectedFromPrefill) {
+      if (parsed.entryIds.deviceId) setEntryDeviceInput(parsed.entryIds.deviceId);
+      if (parsed.entryIds.name) setEntryNameInput(parsed.entryIds.name);
+      if (parsed.entryIds.groupId) setEntryGroupInput(parsed.entryIds.groupId);
+    }
+  };
+
+  const handleSaveMailboxClick = async () => {
+    if (!onSaveAttendanceMailbox || isSavingMailbox) return;
+    setMailboxError(null);
+    setMailboxSavedNotice(false);
+
+    const parsedForm = parseAttendanceFormInput(formUrlInput, {
+      deviceId: entryDeviceInput,
+      name: entryNameInput,
+      groupId: entryGroupInput,
+    });
+    if (parsedForm.error || !parsedForm.formUrl) {
+      setMailboxError(parsedForm.error || 'Ingresa un enlace válido de Google Forms.');
+      return;
+    }
+
+    const normalizedEntries = normalizeAttendanceEntryIds(parsedForm.entryIds);
+    if (!normalizedEntries?.deviceId || !normalizedEntries?.name) {
+      setMailboxError(
+        'Ingresa los IDs entry.XXXX del formulario para equipo y nombre (o pega un enlace prellenado de Google Forms).'
+      );
+      return;
+    }
+
+    const extractedSheetId = extractGoogleSheetId(sheetInput);
+    if (!extractedSheetId) {
+      setMailboxError(
+        'Pega el enlace o ID del Google Sheet público vinculado a las respuestas de tu formulario.'
+      );
+      return;
+    }
+
+    setIsSavingMailbox(true);
+    try {
+      await onSaveAttendanceMailbox({
+        attendanceFormUrl: parsedForm.formUrl,
+        attendanceEntryIds: normalizedEntries,
+        attendanceSheetId: extractedSheetId,
+      });
+      setFormUrlInput(parsedForm.formUrl);
+      setEntryDeviceInput(normalizedEntries.deviceId || '');
+      setEntryNameInput(normalizedEntries.name || '');
+      setEntryGroupInput(normalizedEntries.groupId || '');
+      setSheetInput(extractedSheetId);
+      setIsSavingMailbox(false);
+      setMailboxSavedNotice(true);
+      void onRefreshAccessLists(true).catch(() => {});
+    } catch (err) {
+      setMailboxError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'No se pudo guardar el buzón de asistencia en Google Drive.'
+      );
+      setIsSavingMailbox(false);
+    }
+  };
+
+  const handleClearMailboxClick = async () => {
+    if (!onSaveAttendanceMailbox || isSavingMailbox) return;
+    setMailboxError(null);
+    setMailboxSavedNotice(false);
+    setIsSavingMailbox(true);
+    try {
+      await onSaveAttendanceMailbox({
+        attendanceFormUrl: undefined,
+        attendanceEntryIds: undefined,
+        attendanceSheetId: undefined,
+      });
+      setFormUrlInput('');
+      setEntryDeviceInput('');
+      setEntryNameInput('');
+      setEntryGroupInput('');
+      setSheetInput('');
+      setMailboxExpanded(false);
+    } catch (err) {
+      setMailboxError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'No se pudo desvincular el buzón de asistencia.'
+      );
+    } finally {
+      setIsSavingMailbox(false);
     }
   };
 
@@ -239,7 +417,7 @@ export function ShareGroupModal({
           </button>
         </div>
 
-        {/* 1. Simple Link Sharing */}
+        {/* 1. Simple Link Sharing + Regenerate Link */}
         <div className="min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 sm:p-4 space-y-3">
           {isPendingDrive ? (
             <div className="space-y-2.5">
@@ -343,12 +521,220 @@ export function ShareGroupModal({
                   <MessageCircle className="h-4 w-4" />
                   Enviar enlace por WhatsApp
                 </a>
+                {onRegenerateInviteLink && !isDemoGroup && (
+                  <button
+                    type="button"
+                    disabled={isRegenerating || !isOnline}
+                    onClick={() => void handleRegenerateClick()}
+                    title="Crea un enlace nuevo e invalida inmediatamente el archivo anterior"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 px-3.5 py-1.5 text-xs font-bold text-amber-800 dark:text-amber-200 transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    <RotateCcw className={`h-3.5 w-3.5 ${isRegenerating ? 'animate-spin' : ''}`} />
+                    <span>{isRegenerating ? 'Regenerando...' : 'Regenerar enlace'}</span>
+                  </button>
+                )}
               </div>
+
+              {regeneratedBanner && (
+                <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                  Nuevo enlace generado. El enlace anterior fue invalidado y los accesos previos quedaron bloqueados.
+                </p>
+              )}
+              {linkActionError && (
+                <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                  {linkActionError}
+                </p>
+              )}
             </>
           )}
         </div>
 
-        {/* 2. Members who joined (1-click Veto to Lista Negra) */}
+        {/* 2. Autonomous Attendance Mailbox (Google Form + Public Google Sheet) */}
+        {!isDemoGroup && !isPendingDrive && onSaveAttendanceMailbox && (
+          <div
+            data-testid="share-attendance-mailbox-section"
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 sm:p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <FileSpreadsheet className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">
+                  Buzón de asistencia
+                </span>
+                <span
+                  className={`text-[10px] font-bold uppercase tracking-wider ${
+                    hasMailboxConfigured
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {hasMailboxConfigured ? '• Activo' : '• Opcional'}
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-expanded={mailboxExpanded}
+                onClick={() => setMailboxExpanded((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+              >
+                <span>{hasMailboxConfigured ? 'Editar buzón' : 'Configurar buzón'}</span>
+                {mailboxExpanded ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+
+            {!mailboxExpanded && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {hasMailboxConfigured
+                  ? 'Cada invitado que abra el enlace quedará registrado automáticamente en tu Google Sheet de respuestas.'
+                  : 'Vincula tu Google Form y hoja de respuestas pública para registrar automáticamente a cada músico que entre sin usar servidores externos.'}
+              </p>
+            )}
+
+            {mailboxExpanded && (
+              <div className="space-y-3 pt-1">
+                <div className="space-y-1">
+                  <label
+                    htmlFor="attendance-form-url"
+                    className="block text-[11px] font-bold text-slate-700 dark:text-slate-300"
+                  >
+                    Enlace de tu Google Form (prellenado o /formResponse)
+                  </label>
+                  <input
+                    id="attendance-form-url"
+                    type="url"
+                    value={formUrlInput}
+                    onChange={(e) => handleFormUrlChange(e.target.value)}
+                    placeholder="https://docs.google.com/forms/d/e/.../viewform?usp=pp_url&entry.1=..."
+                    className="w-full min-h-[36px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="attendance-entry-device"
+                      className="block text-[10px] font-bold text-slate-600 dark:text-slate-400"
+                    >
+                      Campo ID equipo (entry.)
+                    </label>
+                    <input
+                      id="attendance-entry-device"
+                      type="text"
+                      value={entryDeviceInput}
+                      onChange={(e) => {
+                        setEntryDeviceInput(e.target.value);
+                        setMailboxError(null);
+                      }}
+                      placeholder="entry.111111"
+                      className="w-full min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs chord-font text-slate-800 dark:text-slate-200"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="attendance-entry-name"
+                      className="block text-[10px] font-bold text-slate-600 dark:text-slate-400"
+                    >
+                      Campo Nombre (entry.)
+                    </label>
+                    <input
+                      id="attendance-entry-name"
+                      type="text"
+                      value={entryNameInput}
+                      onChange={(e) => {
+                        setEntryNameInput(e.target.value);
+                        setMailboxError(null);
+                      }}
+                      placeholder="entry.222222"
+                      className="w-full min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs chord-font text-slate-800 dark:text-slate-200"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="attendance-entry-group"
+                      className="block text-[10px] font-bold text-slate-600 dark:text-slate-400"
+                    >
+                      Campo Grupo (opcional)
+                    </label>
+                    <input
+                      id="attendance-entry-group"
+                      type="text"
+                      value={entryGroupInput}
+                      onChange={(e) => {
+                        setEntryGroupInput(e.target.value);
+                        setMailboxError(null);
+                      }}
+                      placeholder="entry.333333"
+                      className="w-full min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs chord-font text-slate-800 dark:text-slate-200"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="attendance-sheet-id"
+                    className="block text-[11px] font-bold text-slate-700 dark:text-slate-300"
+                  >
+                    Google Sheet público de respuestas (enlace o ID)
+                  </label>
+                  <input
+                    id="attendance-sheet-id"
+                    type="text"
+                    value={sheetInput}
+                    onChange={(e) => {
+                      setSheetInput(e.target.value);
+                      setMailboxError(null);
+                      setMailboxSavedNotice(false);
+                    }}
+                    placeholder="https://docs.google.com/spreadsheets/d/..."
+                    className="w-full min-h-[36px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200"
+                  />
+                </div>
+
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Comparte esa hoja de respuestas en Google Sheets como &ldquo;Cualquier persona con el enlace (Lector)&rdquo; para ver quién ingresa.
+                </p>
+
+                {mailboxError && (
+                  <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                    {mailboxError}
+                  </p>
+                )}
+                {mailboxSavedNotice && (
+                  <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                    Buzón de asistencia guardado en el archivo del grupo.
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isSavingMailbox}
+                    onClick={() => void handleSaveMailboxClick()}
+                    className="rounded-xl bg-blue-600 hover:bg-blue-500 px-3.5 py-1.5 text-xs font-bold text-white transition-colors shadow disabled:opacity-50 cursor-pointer"
+                  >
+                    {isSavingMailbox ? 'Guardando...' : 'Guardar buzón'}
+                  </button>
+                  {hasMailboxConfigured && (
+                    <button
+                      type="button"
+                      disabled={isSavingMailbox}
+                      onClick={() => void handleClearMailboxClick()}
+                      className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-300 transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      Quitar buzón
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 3. Members who joined (1-click Veto to Lista Negra) */}
         <div
           data-testid="share-joined-members-section"
           className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-3"
@@ -369,9 +755,17 @@ export function ShareGroupModal({
             </button>
           </div>
 
+          {attendanceReadError && (
+            <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+              {attendanceReadError}
+            </p>
+          )}
+
           {joinedDevices.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Aún no hay integrantes registrados en este grupo.
+              {hasMailboxConfigured
+                ? 'Aún no hay integrantes registrados en tu buzón para este grupo.'
+                : 'Aún no hay integrantes registrados. Configura tu buzón de asistencia arriba o usa Regenerar enlace para cortar acceso al instante.'}
             </p>
           ) : (
             <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
@@ -413,7 +807,7 @@ export function ShareGroupModal({
           )}
         </div>
 
-        {/* 3. Autonomous Device Blacklist stored in Grupo: [Nombre].json */}
+        {/* 4. Autonomous Device Blacklist stored in Grupo: [Nombre].json */}
         <div
           data-testid="share-blacklist-section"
           className="rounded-xl border border-rose-200/80 dark:border-rose-900/50 bg-rose-50/40 dark:bg-rose-950/20 p-4 space-y-3"
