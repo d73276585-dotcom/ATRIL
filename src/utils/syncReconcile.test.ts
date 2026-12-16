@@ -119,6 +119,7 @@ test('reconcileAtrilSnapshots preserves locally merged joinedDevices, ownerUid, 
     groupAccess: {
       ownerUid: 'admin-uid-1',
       ownerEmail: 'admin@banda.com',
+      attendanceFolderId: 'fld-asist-local-1',
       accessLogFileId: 'drv-log-local-1',
       restrictedToMembers: false,
       members: [],
@@ -162,6 +163,7 @@ test('reconcileAtrilSnapshots preserves locally merged joinedDevices, ownerUid, 
   assert.equal(res.merged.songs[0].titulo, 'NEW FROM CLOUD');
   assert.equal(res.merged.groupAccess?.ownerUid, 'admin-uid-1');
   assert.equal(res.merged.groupAccess?.ownerEmail, 'admin@banda.com');
+  assert.equal(res.merged.groupAccess?.attendanceFolderId, 'fld-asist-local-1');
   assert.equal(res.merged.groupAccess?.accessLogFileId, 'drv-log-local-1');
   assert.deepEqual(
     (res.merged.groupAccess?.joinedDevices || []).map((d) => d.deviceId).sort(),
@@ -207,7 +209,7 @@ test('3-way sync reconciles trash additions, restores, and empty-trash equality'
   assert.equal(areSnapshotsEqual(snapA, snapB), true);
 });
 
-test('reconcileAtrilSnapshots preserves local attendance mailbox edits across concurrent cloud pulls and allows unlinking', () => {
+test('reconcileAtrilSnapshots keeps blockedDevices while reconciling concurrent song updates', () => {
   const base: AtrilRepertoireSnapshot = {
     ...makeSnapshot([makeSong('1')]),
     groupAccess: {
@@ -218,17 +220,21 @@ test('reconcileAtrilSnapshots preserves local attendance mailbox edits across co
       blockedDevices: [],
     },
   };
-  const localConfigured: AtrilRepertoireSnapshot = {
+  const localBlocked: AtrilRepertoireSnapshot = {
     ...makeSnapshot([makeSong('1')]),
     groupAccess: {
       restrictedToMembers: false,
       members: [],
       blockedEmails: [],
       joinedDevices: [],
-      blockedDevices: [],
-      attendanceFormUrl: 'https://docs.google.com/forms/d/e/1FAIpQLSdTestForm123/formResponse',
-      attendanceEntryIds: { deviceId: 'entry.111111', name: 'entry.222222' },
-      attendanceSheetId: '1AbCdEfGhIjKlMnOpQrStUvWxYz_123456',
+      blockedDevices: [
+        {
+          deviceId: 'DEV-VETO-9',
+          name: 'Carlos Perez',
+          joinedAt: '2026-12-16T08:00:00Z',
+          lastSeenAt: '2026-12-16T08:05:00Z',
+        },
+      ],
     },
   };
   const cloudUpdatedSong: AtrilRepertoireSnapshot = {
@@ -244,24 +250,14 @@ test('reconcileAtrilSnapshots preserves local attendance mailbox edits across co
 
   const mergedSave = reconcileAtrilSnapshots({
     base,
-    local: localConfigured,
+    local: localBlocked,
     cloud: cloudUpdatedSong,
     hasLocalPendingChanges: true,
   });
 
   assert.equal(mergedSave.merged.songs[0].titulo, 'UPDATED REMOTE');
-  assert.equal(
-    mergedSave.merged.groupAccess?.attendanceFormUrl,
-    'https://docs.google.com/forms/d/e/1FAIpQLSdTestForm123/formResponse'
-  );
-  assert.deepEqual(mergedSave.merged.groupAccess?.attendanceEntryIds, {
-    deviceId: 'entry.111111',
-    name: 'entry.222222',
-  });
-  assert.equal(
-    mergedSave.merged.groupAccess?.attendanceSheetId,
-    '1AbCdEfGhIjKlMnOpQrStUvWxYz_123456'
-  );
+  assert.equal(mergedSave.merged.groupAccess?.blockedDevices?.[0].deviceId, 'DEV-VETO-9');
   assert.equal(mergedSave.needsCloudPush, true);
 });
+
 

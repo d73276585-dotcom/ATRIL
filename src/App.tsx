@@ -30,21 +30,23 @@ import {
   checkOwnerDriveFileStatus,
   checkPublicDriveFileStatus,
   enableGroupLinkSharing,
+  ensureGroupAttendanceFolder,
   findOrCreateGroupSpreadsheet,
   findOrCreatePersonalSpreadsheet,
   getSheetsRateLimitState,
   GoogleWorkspaceError,
   invalidateSpreadsheetCache,
   isGroupDeletedError,
+  listGroupAttendanceFolderEntries,
   listSpreadsheetPermissions,
   listUserGroupSpreadsheets,
   loadGroupAccessFromSheet,
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
-  readPublicAttendanceSheetJoins,
   regenerateGroupDriveFile,
   registerGuestAccessLogJoin,
   saveSpreadsheetSnapshot,
+  trashAttendanceFolderDeviceEntries,
   trashDriveSpreadsheet,
   type DriveSheetSummary,
 } from './services/googleWorkspace';
@@ -267,7 +269,6 @@ export default function App() {
   const [lastDriveSyncAt, setLastDriveSyncAt] = useState<string | null>(null);
   const [joinedDevices, setJoinedDevices] = useState<GroupDeviceEntry[]>([]);
   const [blockedDevices, setBlockedDevices] = useState<GroupDeviceEntry[]>([]);
-  const [attendanceReadError, setAttendanceReadError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const syncQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingSyncCountRef = useRef(0);
@@ -297,6 +298,7 @@ export default function App() {
   const inFlightGroupPromotionsRef = useRef<Map<string, Promise<DriveSheetSummary>>>(new Map());
   const inFlightCreateGroupNamesRef = useRef<Map<string, Promise<void>>>(new Map());
   const inFlightAccessRefreshRef = useRef<Map<string, Promise<void>>>(new Map());
+  const accessMutationVersionRef = useRef(0);
   const hasRefreshedHubFromDriveRef = useRef(false);
   const rateLimitBackoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1496,17 +1498,16 @@ export default function App() {
         });
       }
 
-      const effectiveAccessForJoin = options?.snapshot?.groupAccess ?? baseSnap?.groupAccess;
       if (!options?.skipRemote && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
         registeredSessionJoinsRef.current.add(`${sheetId}:${cleanDevId}`);
         void registerGuestAccessLogJoin({
           groupId: sheetId,
-          accessLogFileId: effectiveAccessForJoin?.accessLogFileId,
-          attendanceFormUrl: effectiveAccessForJoin?.attendanceFormUrl,
-          attendanceEntryIds: effectiveAccessForJoin?.attendanceEntryIds,
+          attendanceFolderId:
+            baseSnap?.groupAccess?.attendanceFolderId ?? baseAccess?.attendanceFolderId,
           deviceId: cleanDevId,
           name: cleanName,
           email: cleanEmail,
+          accessToken: accessTokenRef.current ?? undefined,
         });
       }
 
@@ -2838,12 +2839,15 @@ export default function App() {
           sheet.webViewLink ?? buildDriveFileViewUrl(sheet.id);
 
         if (createdNew) {
-          if (sheet.accessLogFileId) {
+          if (sheet.attendanceFolderId || sheet.accessLogFileId) {
             resolvedSnapshot = {
               ...params.snapshot,
               groupAccess: {
                 ...(params.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS),
-                accessLogFileId: sheet.accessLogFileId,
+                ...(sheet.attendanceFolderId
+                  ? { attendanceFolderId: sheet.attendanceFolderId }
+                  : {}),
+                ...(sheet.accessLogFileId ? { accessLogFileId: sheet.accessLogFileId } : {}),
                 blockedDevices: params.snapshot.groupAccess?.blockedDevices ?? [],
               },
             };
@@ -2896,6 +2900,9 @@ export default function App() {
             !deletedGroupIdsRef.current.has(sheet.id) &&
             !loadPendingTrashGroupIds().includes(sheet.id)
           ) {
+            const preservedAttendanceFolderId =
+              latestLocalDuringPromo.snapshot.groupAccess?.attendanceFolderId ||
+              resolvedSnapshot.groupAccess?.attendanceFolderId;
             const preservedLogId =
               latestLocalDuringPromo.snapshot.groupAccess?.accessLogFileId ||
               resolvedSnapshot.groupAccess?.accessLogFileId;
@@ -2903,6 +2910,9 @@ export default function App() {
               ...latestLocalDuringPromo.snapshot,
               groupAccess: {
                 ...(latestLocalDuringPromo.snapshot.groupAccess ?? DEFAULT_GROUP_ACCESS),
+                ...(preservedAttendanceFolderId
+                  ? { attendanceFolderId: preservedAttendanceFolderId }
+                  : {}),
                 ...(preservedLogId ? { accessLogFileId: preservedLogId } : {}),
               },
             };
@@ -2940,6 +2950,8 @@ export default function App() {
           deletedGroupIdsRef.current.add(sheet.id);
           addPendingTrashGroupId(sheet.id);
           void trashDriveSpreadsheet(params.token, sheet.id, {
+            attendanceFolderId:
+              resolvedSnapshot.groupAccess?.attendanceFolderId || sheet.attendanceFolderId,
             accessLogFileId: resolvedSnapshot.groupAccess?.accessLogFileId || sheet.accessLogFileId,
           })
             .then(() => removePendingTrashGroupId(sheet.id))
@@ -5577,12 +5589,11 @@ export default function App() {
           );
           void registerGuestAccessLogJoin({
             groupId: sheetId,
-            accessLogFileId: loaded.snapshot.groupAccess?.accessLogFileId,
-            attendanceFormUrl: loaded.snapshot.groupAccess?.attendanceFormUrl,
-            attendanceEntryIds: loaded.snapshot.groupAccess?.attendanceEntryIds,
+            attendanceFolderId: loaded.snapshot.groupAccess?.attendanceFolderId,
             deviceId: guestDevId,
             name: guestFriendlyName,
             email: boundAccountRef.current?.email ?? getCurrentAuthUser()?.email ?? undefined,
+            accessToken: accessTokenRef.current ?? undefined,
           });
         }
 
@@ -6469,6 +6480,7 @@ export default function App() {
       }
 
       const refreshTask = (async () => {
+        const startMutationVersion = accessMutationVersionRef.current;
         const currentAccess = currentSnapshotRef.current.groupAccess ?? DEFAULT_GROUP_ACCESS;
         try {
           if (session.isDemo) {
@@ -6515,78 +6527,62 @@ export default function App() {
             .toLowerCase();
 
           let cloudAccess: GroupAccessConfig | undefined;
-          let sheetAttendanceJoins: GroupDeviceEntry[] = [];
+          let folderJoins: GroupDeviceEntry[] = [];
 
-          const preliminarySheetId =
-            cached?.snapshot.groupAccess?.attendanceSheetId?.trim() ||
-            currentAccess.attendanceSheetId?.trim() ||
-            '';
+          const mappedTargetId = promotedGroupIdMapRef.current[targetId];
+          const resolvedGroupDriveId =
+            mappedTargetId && !isLocalPendingGroupId(mappedTargetId)
+              ? mappedTargetId
+              : targetId;
 
-          if (!isLocalPendingGroupId(targetId) && isOnline) {
-            const drivePromise =
-              tok && !cached?.pendingSync && !getSheetsRateLimitState().isCoolingDown && forceRefresh
-                ? loadSpreadsheetSnapshot(tok, targetId, { forceRefresh: true })
-                    .then((res) => res.snapshot.groupAccess)
-                    .catch(() => undefined)
-                : Promise.resolve(undefined);
-
-            const sheetPromise = preliminarySheetId
-              ? readPublicAttendanceSheetJoins(preliminarySheetId, targetId).catch(() => null)
-              : Promise.resolve(null);
-
-            const [sheetAccessRes, firstAttendanceRes] = await Promise.all([
-              drivePromise,
-              sheetPromise,
-            ]);
-            if (sheetAccessRes) {
-              cloudAccess = sheetAccessRes;
+          if (!isLocalPendingGroupId(resolvedGroupDriveId) && isOnline) {
+            if (tok && !cached?.pendingSync && !getSheetsRateLimitState().isCoolingDown && forceRefresh) {
+              cloudAccess = await loadSpreadsheetSnapshot(tok, resolvedGroupDriveId, {
+                forceRefresh: true,
+              })
+                .then((res) => res.snapshot.groupAccess)
+                .catch(() => undefined);
             }
+          }
 
-            const resolvedAttendanceSheetIdAfterDrive =
-              cloudAccess?.attendanceSheetId?.trim() || preliminarySheetId;
+          let resolvedAttendanceFolderId =
+            cloudAccess?.attendanceFolderId?.trim() ||
+            cached?.snapshot.groupAccess?.attendanceFolderId?.trim() ||
+            currentAccess.attendanceFolderId?.trim();
 
-            if (
-              resolvedAttendanceSheetIdAfterDrive &&
-              resolvedAttendanceSheetIdAfterDrive !== preliminarySheetId
-            ) {
-              const secondAttendanceRes = await readPublicAttendanceSheetJoins(
-                resolvedAttendanceSheetIdAfterDrive,
-                targetId
-              ).catch(() => null);
-              if (secondAttendanceRes?.ok) {
-                sheetAttendanceJoins = secondAttendanceRes.joins;
-                setAttendanceReadError(null);
-              } else if (secondAttendanceRes?.reason) {
-                setAttendanceReadError(secondAttendanceRes.reason);
-              }
-            } else if (!resolvedAttendanceSheetIdAfterDrive) {
-              setAttendanceReadError(null);
-            } else if (firstAttendanceRes?.ok) {
-              sheetAttendanceJoins = firstAttendanceRes.joins;
-              setAttendanceReadError(null);
-            } else if (firstAttendanceRes?.reason) {
-              setAttendanceReadError(firstAttendanceRes.reason);
+          if (
+            session.mode === 'create-group' &&
+            session.isAdmin &&
+            !resolvedAttendanceFolderId &&
+            !isLocalPendingGroupId(resolvedGroupDriveId) &&
+            isOnline &&
+            tok &&
+            !cached?.pendingSync &&
+            !getSheetsRateLimitState().isCoolingDown
+          ) {
+            try {
+              resolvedAttendanceFolderId = await ensureGroupAttendanceFolder(
+                tok,
+                resolvedGroupDriveId,
+                session.workspaceName,
+                cloudAccess ?? cached?.snapshot.groupAccess ?? currentAccess,
+                currentSnapshotRef.current.ritmosOrder
+              );
+            } catch {
+              // ignore transient folder creation failures; retry on next poll
             }
-          } else if (!preliminarySheetId) {
-            setAttendanceReadError(null);
+          }
+
+          if (resolvedAttendanceFolderId && isOnline) {
+            folderJoins = await listGroupAttendanceFolderEntries(resolvedAttendanceFolderId, {
+              accessToken: tok,
+            }).catch(() => []);
           }
 
           const resolvedAccessLogFileId =
             cloudAccess?.accessLogFileId?.trim() ||
             cached?.snapshot.groupAccess?.accessLogFileId?.trim() ||
             currentAccess.accessLogFileId?.trim();
-          const resolvedAttendanceFormUrl =
-            cloudAccess?.attendanceFormUrl?.trim() ||
-            cached?.snapshot.groupAccess?.attendanceFormUrl?.trim() ||
-            currentAccess.attendanceFormUrl?.trim();
-          const resolvedAttendanceEntryIds =
-            cloudAccess?.attendanceEntryIds ??
-            cached?.snapshot.groupAccess?.attendanceEntryIds ??
-            currentAccess.attendanceEntryIds;
-          const resolvedAttendanceSheetId =
-            cloudAccess?.attendanceSheetId?.trim() ||
-            cached?.snapshot.groupAccess?.attendanceSheetId?.trim() ||
-            currentAccess.attendanceSheetId?.trim();
 
           const baseBlocked = [
             ...(cloudAccess?.blockedDevices ??
@@ -6622,7 +6618,7 @@ export default function App() {
           const mergedJoined = excludeOwnerEntriesFromJoinedDevices(
             mergeJoinedDeviceLists(
               [
-                sheetAttendanceJoins,
+                folderJoins,
                 cloudAccess?.joinedDevices,
                 cached?.snapshot.groupAccess?.joinedDevices,
                 currentAccess.joinedDevices,
@@ -6642,14 +6638,21 @@ export default function App() {
             ...(cloudAccess ?? {}),
             ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
             ...(resolvedOwnerEmail ? { ownerEmail: resolvedOwnerEmail } : {}),
+            ...(resolvedAttendanceFolderId
+              ? { attendanceFolderId: resolvedAttendanceFolderId }
+              : {}),
             ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
-            ...(resolvedAttendanceFormUrl ? { attendanceFormUrl: resolvedAttendanceFormUrl } : {}),
-            ...(resolvedAttendanceEntryIds ? { attendanceEntryIds: resolvedAttendanceEntryIds } : {}),
-            ...(resolvedAttendanceSheetId ? { attendanceSheetId: resolvedAttendanceSheetId } : {}),
             joinedDevices: mergedJoined,
             blockedDevices: mergedBlocked,
             blockedEmails: mergedBlockedEmails,
           };
+
+          if (
+            isTabSupersededRef.current ||
+            accessMutationVersionRef.current !== startMutationVersion
+          ) {
+            return;
+          }
 
           setJoinedDevices((prev) =>
             JSON.stringify(prev) === JSON.stringify(mergedJoined) ? prev : mergedJoined
@@ -6685,7 +6688,7 @@ export default function App() {
         }
       }
     },
-    [session?.spreadsheetId, session?.isDemo, accessToken, activeUserEmail, isOnline]
+    [session?.spreadsheetId, session?.workspaceName, session?.mode, session?.isAdmin, session?.isDemo, accessToken, activeUserEmail, isOnline]
   );
 
   const handleEnablePublicSharing = async () => {
@@ -6727,6 +6730,7 @@ export default function App() {
     if (ownDevId && cleanId === ownDevId) {
       throw new Error('No puedes vetar tu propio dispositivo administrador.');
     }
+    accessMutationVersionRef.current += 1;
     const nowIso = new Date().toISOString();
     const blockedEntry: GroupDeviceEntry = {
       ...device,
@@ -6762,11 +6766,31 @@ export default function App() {
       groupAccess: nextAccess,
       trash,
     };
-    await syncSnapshotToCloud(session, nextSnap);
+    currentSnapshotRef.current = nextSnap;
+    persistSnapshotToCache(session, nextSnap, true);
+    const mappedId = promotedGroupIdMapRef.current[session.spreadsheetId];
+    const targetDriveId =
+      mappedId && !isLocalPendingGroupId(mappedId) ? mappedId : session.spreadsheetId;
+    const targetAttendanceFolderId =
+      groupAccess.attendanceFolderId?.trim() ||
+      loadGroupCache(targetDriveId)?.snapshot.groupAccess?.attendanceFolderId?.trim() ||
+      loadGroupCache(session.spreadsheetId)?.snapshot.groupAccess?.attendanceFolderId?.trim();
+    const trashAttendancePromise: Promise<void> =
+      !session.isDemo && !isLocalPendingGroupId(targetDriveId) && targetAttendanceFolderId
+        ? getFreshDriveAccessToken({ emailHint: activeUserEmail })
+            .then((silentTok) =>
+              silentTok
+                ? trashAttendanceFolderDeviceEntries(silentTok, targetAttendanceFolderId, cleanId)
+                : undefined
+            )
+            .catch(() => {})
+        : Promise.resolve();
+    await Promise.all([syncSnapshotToCloud(session, nextSnap), trashAttendancePromise]);
   };
 
   const handleUnblockGroupDevice = async (device: GroupDeviceEntry) => {
     if (!session?.spreadsheetId) return;
+    accessMutationVersionRef.current += 1;
     const nextBlocked = blockedDevices.filter(
       (d) => d.deviceId.toUpperCase() !== device.deviceId.toUpperCase()
     );
@@ -6790,38 +6814,8 @@ export default function App() {
       groupAccess: nextAccess,
       trash,
     };
-    await syncSnapshotToCloud(session, nextSnap);
-  };
-
-  const handleSaveAttendanceMailbox = async (config: {
-    attendanceFormUrl?: string;
-    attendanceEntryIds?: GroupAccessConfig['attendanceEntryIds'];
-    attendanceSheetId?: string;
-  }) => {
-    if (!session?.spreadsheetId || session.mode !== 'create-group' || !session.isAdmin) {
-      return;
-    }
-    const cleanFormUrl = config.attendanceFormUrl?.trim() || undefined;
-    const cleanSheetId = config.attendanceSheetId?.trim() || undefined;
-    const nextAccess: GroupAccessConfig = {
-      ...groupAccess,
-      attendanceFormUrl: cleanFormUrl,
-      attendanceEntryIds: cleanFormUrl ? config.attendanceEntryIds : undefined,
-      attendanceSheetId: cleanSheetId,
-    };
-    if (!cleanFormUrl) delete nextAccess.attendanceFormUrl;
-    if (!cleanFormUrl || !nextAccess.attendanceEntryIds) delete nextAccess.attendanceEntryIds;
-    if (!cleanSheetId) delete nextAccess.attendanceSheetId;
-
-    setGroupAccess(nextAccess);
-    setAttendanceReadError(null);
-    const nextSnap: AtrilRepertoireSnapshot = {
-      songs,
-      repertorios,
-      ritmosOrder,
-      groupAccess: nextAccess,
-      trash,
-    };
+    currentSnapshotRef.current = nextSnap;
+    persistSnapshotToCache(session, nextSnap, true);
     await syncSnapshotToCloud(session, nextSnap);
   };
 
@@ -6835,6 +6829,7 @@ export default function App() {
     ) {
       return;
     }
+    accessMutationVersionRef.current += 1;
     const rawTargetId = activeSession.spreadsheetId;
     const mappedId = promotedGroupIdMapRef.current[rawTargetId];
     const oldDriveId =
@@ -6876,13 +6871,24 @@ export default function App() {
       spreadsheetId: oldDriveId,
     });
 
+    const { accessLogFileId: _discardOldLogId, ...restRegenAccess } = groupAccess;
+    const updatedGroupAccess: GroupAccessConfig = {
+      ...restRegenAccess,
+      ...(created.attendanceFolderId ? { attendanceFolderId: created.attendanceFolderId } : {}),
+    };
+    setGroupAccess(updatedGroupAccess);
+    const updatedSnap: AtrilRepertoireSnapshot = {
+      ...currentSnap,
+      groupAccess: updatedGroupAccess,
+    };
+
     const cleanName = cleanGroupTitle(created.name) || cleanGroupTitle(activeSession.workspaceName) || 'GRUPO';
     const newUrl = created.webViewLink || buildDriveFileViewUrl(created.id);
     const newSummary: DriveSheetSummary = {
       id: created.id,
       name: created.name,
       webViewLink: newUrl,
-      ...(groupAccess.accessLogFileId ? { accessLogFileId: groupAccess.accessLogFileId } : {}),
+      ...(created.attendanceFolderId ? { attendanceFolderId: created.attendanceFolderId } : {}),
     };
 
     const nextOwned = dedupeGroupSummaries([
@@ -6898,8 +6904,8 @@ export default function App() {
       spreadsheetId: created.id,
       spreadsheetUrl: newUrl,
       isPublicReadOnly: true,
-      snapshot: currentSnap,
-      syncedSnapshot: currentSnap,
+      snapshot: updatedSnap,
+      syncedSnapshot: updatedSnap,
       updatedAt: nowIso,
       lastSyncedAt: nowIso,
       pendingSync: false,
@@ -6975,6 +6981,10 @@ export default function App() {
           }
         }
 
+        const attendanceFolderIdToTrash =
+          groupAccess.attendanceFolderId?.trim() ||
+          loadGroupCache(targetId)?.snapshot.groupAccess?.attendanceFolderId?.trim() ||
+          loadGroupCache(rawTargetId)?.snapshot.groupAccess?.attendanceFolderId?.trim();
         const accessLogFileIdToTrash =
           groupAccess.accessLogFileId?.trim() ||
           loadGroupCache(targetId)?.snapshot.groupAccess?.accessLogFileId?.trim() ||
@@ -7038,6 +7048,7 @@ export default function App() {
             if (!silentToken) return;
             try {
               await trashDriveSpreadsheet(silentToken, targetId, {
+                attendanceFolderId: attendanceFolderIdToTrash,
                 accessLogFileId: accessLogFileIdToTrash,
               });
               removePendingTrashGroupId(targetId);
@@ -7641,14 +7652,9 @@ export default function App() {
         hasLiveToken={Boolean(accessToken)}
         joinedDevices={joinedDevices}
         blockedDevices={blockedDevices}
-        attendanceFormUrl={groupAccess.attendanceFormUrl}
-        attendanceEntryIds={groupAccess.attendanceEntryIds}
-        attendanceSheetId={groupAccess.attendanceSheetId}
-        attendanceReadError={attendanceReadError}
         onRefreshAccessLists={handleRefreshAccessLists}
         onEnablePublicSharing={handleEnablePublicSharing}
         onRegenerateInviteLink={handleRegenerateGroupLink}
-        onSaveAttendanceMailbox={handleSaveAttendanceMailbox}
         onSyncNow={async () => {
           if (accessTokenRef.current) {
             await handleReloadFromCloud();

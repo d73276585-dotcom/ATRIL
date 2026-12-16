@@ -4,12 +4,13 @@ import {
   buildAtrilDriveJsonPayload,
   buildDriveFileViewUrl,
   buildGroupAccessLogFileName,
+  buildGroupAttendanceFolderName,
   checkOwnerDriveFileStatus,
   compute429BackoffMs,
-  createGroupAccessLogFile,
+  createGroupAttendanceFolder,
   createRepertoireSpreadsheet,
   enableGroupLinkSharing,
-  ensureGroupAccessLogFile,
+  ensureGroupAttendanceFolder,
   findOrCreateGroupSpreadsheet,
   findOrCreatePersonalSpreadsheet,
   getSheetsRateLimitState,
@@ -17,6 +18,7 @@ import {
   GroupDeletedError,
   invalidateSpreadsheetCache,
   isGroupDeletedError,
+  listGroupAttendanceFolderEntries,
   listUserGroupSpreadsheets,
   loadGroupAccessFromSheet,
   loadPublicGroupSpreadsheet,
@@ -24,13 +26,13 @@ import {
   parseAtrilSnapshotFromJson,
   parseGroupAccessLogJson,
   readGroupAccessLog,
-  readPublicAttendanceSheetJoins,
   regenerateGroupDriveFile,
   registerGuestAccessLogJoin,
+  resetAttendanceRegistrationCacheForTests,
   resetSheetsRateLimitState,
   saveGroupAccessConfigToSheet,
   saveSpreadsheetSnapshot,
-  submitAttendanceFormJoin,
+  trashAttendanceFolderDeviceEntries,
   trashDriveSpreadsheet,
   upsertGroupAccessLogJoin,
 } from './googleWorkspace';
@@ -44,7 +46,7 @@ test('compute429BackoffMs increases progressively and honors Retry-After headers
   assert.equal(compute429BackoffMs(1, '12'), 12_000);
 });
 
-test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create Grupo JSON (anyone/reader) with blockedDevices: [] in single upload + permission without Accesos extra file', async () => {
+test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create Grupo JSON (anyone/reader) and Asistencia folder (anyone/writer) with attendanceFolderId & blockedDevices saved inside JSON', async () => {
   const originalFetch = globalThis.fetch;
   const requests: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -62,6 +64,18 @@ test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create Grupo JS
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
+    }
+    if (url.endsWith('/drive/v3/files?fields=id,name') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'fld-asistencia-101', name: 'Asistencia: BANDA SUR' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/fld-asistencia-101/permissions') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'anyoneWithLinkWriter', type: 'anyone', role: 'writer' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
     }
     if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
       return new Response(
@@ -111,8 +125,9 @@ test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create Grupo JS
 
     assert.equal(createdNew, true);
     assert.equal(sheet.id, 'drv-group-101');
+    assert.equal(sheet.attendanceFolderId, 'fld-asistencia-101');
     assert.equal(
-      requests.some((r) => r.url.includes('sheets.googleapis.com')),
+      requests.some((r) => r.url.includes('sheets.googleapis.com') || r.url.includes('script.google.com')),
       false
     );
     assert.equal(
@@ -120,10 +135,31 @@ test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create Grupo JS
       false
     );
 
+    const folderReq = requests.find(
+      (r) => r.method === 'POST' && r.url.endsWith('/drive/v3/files?fields=id,name')
+    );
+    assert.ok(folderReq);
+    assert.deepEqual(JSON.parse(folderReq.body || '{}'), {
+      name: 'Asistencia: BANDA SUR',
+      mimeType: 'application/vnd.google-apps.folder',
+      appProperties: {
+        atrilFormat: 'attendance-folder-v1',
+        atrilType: 'group-attendance-folder',
+      },
+    });
+
+    const folderPermReq = requests.find((r) => r.url.includes('/fld-asistencia-101/permissions'));
+    assert.ok(folderPermReq);
+    assert.deepEqual(JSON.parse(folderPermReq.body || '{}'), {
+      role: 'writer',
+      type: 'anyone',
+    });
+
     const groupUploadReq = requests.find(
       (r) => r.url.includes('uploadType=multipart') && r.body?.includes('"format":"atril-json-v1"')
     );
     assert.ok(groupUploadReq?.body?.includes('"mimeType":"application/json"'));
+    assert.ok(groupUploadReq?.body?.includes('"attendanceFolderId":"fld-asistencia-101"'));
     assert.ok(groupUploadReq?.body?.includes('"blockedDevices":[]'));
     assert.ok(groupUploadReq?.body?.includes('"titulo":"CLAVELES"'));
 
@@ -139,6 +175,7 @@ test('createRepertoireSpreadsheet & findOrCreateGroupSpreadsheet create Grupo JS
       buildDriveFileViewUrl('drv-group-101'),
       'https://drive.google.com/file/d/drv-group-101/view'
     );
+    assert.equal(buildGroupAttendanceFolderName('Grupo: Banda Sur.json'), 'Asistencia: BANDA SUR');
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();
@@ -1265,7 +1302,7 @@ test('loadPublicGroupSpreadsheet ignores guest OAuth tokens, never calls Apps Sc
   }
 });
 
-test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Grupo JSON with anyone/reader permission in 2 calls without files.list or GET permissions', async () => {
+test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Asistencia folder + Grupo JSON with anyone/reader permission without files.list or GET permissions', async () => {
   const originalFetch = globalThis.fetch;
   const requests: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -1278,6 +1315,18 @@ test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Grupo JSON wi
     const body = typeof init?.body === 'string' ? init.body : undefined;
     requests.push({ method, url, body });
 
+    if (url.endsWith('/drive/v3/files?fields=id,name') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'fld-fast-999', name: 'Asistencia: FLASH' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/fld-fast-999/permissions') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'anyoneWriter', type: 'anyone', role: 'writer' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
       return new Response(
         JSON.stringify({
@@ -1306,11 +1355,14 @@ test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Grupo JSON wi
     );
     assert.equal(createdNew, true);
     assert.equal(sheet.id, 'drv-fast-999');
+    assert.equal(sheet.attendanceFolderId, 'fld-fast-999');
     await enableGroupLinkSharing('tok-admin', sheet.id);
 
-    assert.equal(requests.length, 2);
-    assert.ok(requests[0].url.includes('uploadType=multipart'));
-    assert.ok(requests[1].url.includes('/drv-fast-999/permissions'));
+    assert.equal(requests.length, 4);
+    assert.ok(requests[0].url.endsWith('/drive/v3/files?fields=id,name'));
+    assert.ok(requests[1].url.includes('/fld-fast-999/permissions'));
+    assert.ok(requests[2].url.includes('uploadType=multipart'));
+    assert.ok(requests[3].url.includes('/drv-fast-999/permissions'));
     assert.equal(
       requests.some((r) => r.method === 'GET'),
       false
@@ -1460,11 +1512,12 @@ test('loadPublicGroupSpreadsheet fails with 502 (without calling usercontent/uc 
   }
 });
 
-test('parseAtrilSnapshotFromJson extracts top-level accessLogFileId & blockedDevices into groupAccess', () => {
+test('parseAtrilSnapshotFromJson extracts top-level attendanceFolderId, accessLogFileId & blockedDevices into groupAccess', () => {
   const parsed = parseAtrilSnapshotFromJson({
     format: 'atril-json-v1',
     type: 'group',
     name: 'Grupo: Vetados.json',
+    attendanceFolderId: 'fld-asist-top-77',
     accessLogFileId: 'drv-log-top-77',
     blockedDevices: [
       {
@@ -1479,22 +1532,85 @@ test('parseAtrilSnapshotFromJson extracts top-level accessLogFileId & blockedDev
     ritmosOrder: ['CUMBIA'],
   });
 
+  assert.equal(parsed.snapshot.groupAccess?.attendanceFolderId, 'fld-asist-top-77');
   assert.equal(parsed.snapshot.groupAccess?.accessLogFileId, 'drv-log-top-77');
   assert.equal(parsed.snapshot.groupAccess?.blockedDevices?.length, 1);
   assert.equal(parsed.snapshot.groupAccess?.blockedDevices?.[0].deviceId, 'DEV-VETO-1');
   assert.equal(buildGroupAccessLogFileName('Grupo: Banda Norte.json'), 'Accesos: BANDA NORTE.json');
+  assert.equal(buildGroupAttendanceFolderName('Grupo: Banda Norte.json'), 'Asistencia: BANDA NORTE');
 });
 
-test('registerGuestAccessLogJoin & submitAttendanceFormJoin submit silently via Google Form no-cors only when configured (never Apps Script or Drive PATCH)', async () => {
+test('registerGuestAccessLogJoin creates attendance JSON inside Asistencia folder in Drive (never PATCH or Apps Script) and listGroupAttendanceFolderEntries reads members', async () => {
   const originalFetch = globalThis.fetch;
-  const requests: Array<{ method: string; url: string; mode?: RequestMode; body?: string }> = [];
+  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
+  process.env.VITE_GOOGLE_API_KEY = 'TEST_DRIVE_KEY';
+  resetAttendanceRegistrationCacheForTests();
+
+  const requests: Array<{ method: string; url: string; auth?: string | null; body?: string }> = [];
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method || 'GET').toUpperCase();
+    const auth = new Headers(init?.headers).get('Authorization');
     const body = typeof init?.body === 'string' ? init.body : undefined;
-    requests.push({ method, url, mode: init?.mode, body });
-    return new Response('', { status: 200 });
+    requests.push({ method, url, auth, body });
+
+    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'att-entry-1', name: 'DEV-GUEST-2.json' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/drive/v3/files?q=') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          files: [
+            {
+              id: 'att-entry-1',
+              name: 'DEV-GUEST-2.json',
+              description: 'DEV-GUEST-2|Pedro Alvarez',
+              appProperties: {
+                atrilType: 'group-attendance-entry',
+                atrilDeviceId: 'DEV-GUEST-2',
+                atrilDeviceName: 'Pedro Alvarez',
+                atrilJoinedAt: '2026-12-16T08:00:00Z',
+              },
+              createdTime: '2026-12-16T08:00:00Z',
+              modifiedTime: '2026-12-16T08:02:00Z',
+            },
+            {
+              id: 'att-entry-2',
+              name: 'DEV-GUEST-3.json',
+              createdTime: '2026-12-16T08:05:00Z',
+              modifiedTime: '2026-12-16T08:05:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('/drive/v3/files/att-entry-2?alt=media') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          deviceId: 'dev-guest-3',
+          name: 'Lucia Mamani',
+          joinedAt: '2026-12-16T08:05:00Z',
+          lastSeenAt: '2026-12-16T08:05:00Z',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.endsWith('/drive/v3/files/att-entry-1') && method === 'PATCH') {
+      return new Response(JSON.stringify({ id: 'att-entry-1', trashed: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response('', { status: 404 });
   }) as typeof fetch;
 
   try {
@@ -1509,91 +1625,101 @@ test('registerGuestAccessLogJoin & submitAttendanceFormJoin submit silently via 
       lastSeenAt: '2026-12-06T00:00:00Z',
     });
     assert.equal(upserted.length, 1);
-    assert.equal(upserted[0].joinedAt, '2026-12-01T00:00:00Z');
-    assert.equal(upserted[0].lastSeenAt, '2026-12-06T00:00:00Z');
 
-    // Without attendanceFormUrl -> 0 network requests
-    const guestNoMailbox = await registerGuestAccessLogJoin({
+    // Missing attendanceFolderId skips network call cleanly
+    const missingFolder = await registerGuestAccessLogJoin({
       groupId: 'grp-shared-55',
       deviceId: 'dev-guest-2',
       name: 'Pedro Alvarez',
-      email: 'pedro@mail.com',
-      accessToken: 'guest-drive-tok',
     });
-    assert.equal(guestNoMailbox.updated, false);
+    assert.equal(missingFolder.updated, false);
     assert.equal(requests.length, 0);
 
-    // With attendanceFormUrl & entryIds -> silent POST with mode: 'no-cors', never Apps Script or Drive PATCH
-    const guestWithMailbox = await registerGuestAccessLogJoin({
+    // Guest without OAuth creates JSON entry inside parents:[attendanceFolderId] using API key
+    const guestJoin = await registerGuestAccessLogJoin({
       groupId: 'grp-shared-55',
-      attendanceFormUrl: 'https://docs.google.com/forms/d/e/1FAIpQLSdTestForm123/formResponse',
-      attendanceEntryIds: {
-        deviceId: 'entry.111111',
-        name: 'entry.222222',
-        groupId: 'entry.333333',
-      },
+      attendanceFolderId: 'fld-asistencia-55',
       deviceId: 'dev-guest-2',
       name: 'Pedro Alvarez',
       email: 'pedro@mail.com',
-      accessToken: 'guest-drive-tok',
     });
-    assert.equal(guestWithMailbox.updated, true);
-    assert.equal(guestWithMailbox.entry.deviceId, 'DEV-GUEST-2');
+    assert.equal(guestJoin.updated, true);
+    assert.equal(guestJoin.entry.deviceId, 'DEV-GUEST-2');
     assert.equal(requests.length, 1);
     assert.equal(requests[0].method, 'POST');
-    assert.equal(requests[0].mode, 'no-cors');
-    assert.ok(requests[0].url.includes('docs.google.com/forms/d/e/1FAIpQLSdTestForm123/formResponse'));
+    assert.ok(requests[0].url.includes('/upload/drive/v3/files?uploadType=multipart'));
+    assert.ok(requests[0].url.includes('key=TEST_DRIVE_KEY'));
+    assert.ok(requests[0].body?.includes('"parents":["fld-asistencia-55"]'));
+    assert.ok(requests[0].body?.includes('"deviceId":"DEV-GUEST-2"'));
+    assert.ok(requests[0].body?.includes('"name":"Pedro Alvarez"'));
     assert.equal(
-      requests.some((r) => r.url.includes('script.google.com') || r.url.includes('upload/drive/v3/files')),
+      requests.some((r) => r.method === 'PATCH' || r.url.includes('script.google.com') || r.url.includes('docs.google.com')),
       false
     );
-    const params = new URLSearchParams(requests[0].body || '');
-    assert.equal(params.get('entry.111111'), 'DEV-GUEST-2');
-    assert.equal(params.get('entry.222222'), 'Pedro Alvarez');
-    assert.equal(params.get('entry.333333'), 'grp-shared-55');
 
-    // Direct submitAttendanceFormJoin with missing entry IDs returns false without fetching
-    const skipped = await submitAttendanceFormJoin({
-      formUrl: 'https://docs.google.com/forms/d/e/1FAIpQLSdTestForm123/formResponse',
+    // Duplicate registration with same name in same folder is deduplicated cleanly
+    const repeatJoin = await registerGuestAccessLogJoin({
       groupId: 'grp-shared-55',
-      deviceId: 'DEV-GUEST-2',
-      name: 'Pedro A.',
+      attendanceFolderId: 'fld-asistencia-55',
+      deviceId: 'dev-guest-2',
+      name: 'Pedro Alvarez',
     });
-    assert.equal(skipped, false);
+    assert.equal(repeatJoin.updated, true);
+    assert.equal(requests.length, 1);
+
+    // Director lists Asistencia folder entries (parses metadata + fallback alt=media JSON)
+    const entries = await listGroupAttendanceFolderEntries('fld-asistencia-55', {
+      accessToken: 'tok-dir-1',
+    });
+    assert.equal(entries.length, 2);
+    assert.deepEqual(
+      entries.map((e) => ({ deviceId: e.deviceId, name: e.name })),
+      [
+        { deviceId: 'DEV-GUEST-3', name: 'Lucia Mamani' },
+        { deviceId: 'DEV-GUEST-2', name: 'Pedro Alvarez' },
+      ]
+    );
+
+    // Director trashing entries for a vetoed device trashes matching file inside folder
+    await trashAttendanceFolderDeviceEntries('tok-dir-1', 'fld-asistencia-55', 'DEV-GUEST-2');
+    assert.equal(
+      requests.some((r) => r.method === 'PATCH' && r.url.endsWith('/drive/v3/files/att-entry-1')),
+      true
+    );
   } finally {
+    resetAttendanceRegistrationCacheForTests();
     globalThis.fetch = originalFetch;
+    if (originalApiKey === undefined) delete process.env.VITE_GOOGLE_API_KEY;
+    else process.env.VITE_GOOGLE_API_KEY = originalApiKey;
     void readGroupAccessLog;
   }
 });
 
-test('readPublicAttendanceSheetJoins fetches Google Sheets API v4 without _ts and parses deduplicated members; regenerateGroupDriveFile creates public file and trashes old ID', async () => {
+test('regenerateGroupDriveFile creates new public file + new Asistencia folder with blockedDevices intact and trashes old file & folder', async () => {
   const originalFetch = globalThis.fetch;
-  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
-  const calls: Array<{ method: string; url: string; cache?: RequestCache; body?: string }> = [];
+  const calls: Array<{ method: string; url: string; body?: string }> = [];
 
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
-  process.env.VITE_GOOGLE_API_KEY = 'TEST_SHEETS_KEY_99';
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method || 'GET').toUpperCase();
     const body = typeof init?.body === 'string' ? init.body : undefined;
-    calls.push({ method, url, cache: init?.cache, body });
+    calls.push({ method, url, body });
 
-    if (url.includes('sheets.googleapis.com/v4/spreadsheets/1AbCdEfGhIjKlMnOpQrStUvWxYz_123456/values/')) {
+    if (url.endsWith('/drive/v3/files?fields=id,name') && method === 'POST') {
       return new Response(
-        JSON.stringify({
-          values: [
-            ['Marca temporal', 'Dispositivo', 'Nombre', 'Grupo'],
-            ['08/12/2026 10:00:00', 'dev-x1', 'Sofia Reyes', 'grp-target-1'],
-            ['08/12/2026 10:02:00', 'DEV-X2', 'Otro Grupo', 'grp-other-2'],
-          ],
-        }),
+        JSON.stringify({ id: 'fld-asist-regenerated', name: 'Asistencia: BANDA NUEVA' }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-
+    if (url.includes('/drive/v3/files/fld-asist-regenerated/permissions') && method === 'POST') {
+      return new Response(JSON.stringify({ id: 'anyoneWriter', type: 'anyone', role: 'writer' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
       return new Response(
         JSON.stringify({ id: 'grp-regenerated-new', name: 'Grupo: BANDA NUEVA.json' }),
@@ -1606,8 +1732,11 @@ test('readPublicAttendanceSheetJoins fetches Google Sheets API v4 without _ts an
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.includes('/drive/v3/files/grp-old-123') && method === 'PATCH') {
-      return new Response(JSON.stringify({ id: 'grp-old-123', trashed: true }), {
+    if (
+      (url.includes('/drive/v3/files/grp-old-123') || url.includes('/drive/v3/files/fld-asist-old')) &&
+      method === 'PATCH'
+    ) {
+      return new Response(JSON.stringify({ trashed: true }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1617,18 +1746,6 @@ test('readPublicAttendanceSheetJoins fetches Google Sheets API v4 without _ts an
   }) as typeof fetch;
 
   try {
-    const sheetRes = await readPublicAttendanceSheetJoins(
-      'https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz_123456/edit',
-      'grp-target-1'
-    );
-    assert.equal(sheetRes.ok, true);
-    assert.equal(sheetRes.joins.length, 1);
-    assert.equal(sheetRes.joins[0].deviceId, 'DEV-X1');
-    assert.equal(sheetRes.joins[0].name, 'Sofia Reyes');
-    assert.equal(calls[0].cache, 'no-store');
-    assert.equal(calls[0].url.includes('_ts='), false);
-    assert.ok(calls[0].url.includes('key=TEST_SHEETS_KEY_99'));
-
     const created = await regenerateGroupDriveFile({
       accessToken: 'tok-dir-1',
       oldFileId: 'grp-old-123',
@@ -1638,6 +1755,7 @@ test('readPublicAttendanceSheetJoins fetches Google Sheets API v4 without _ts an
         repertorios: {},
         ritmosOrder: ['CUMBIA'],
         groupAccess: {
+          attendanceFolderId: 'fld-asist-old',
           restrictedToMembers: true,
           members: [],
           blockedEmails: [],
@@ -1650,32 +1768,41 @@ test('readPublicAttendanceSheetJoins fetches Google Sheets API v4 without _ts an
               lastSeenAt: '2026-12-08T00:00:00Z',
             },
           ],
-          attendanceFormUrl: 'https://docs.google.com/forms/d/e/1FAIpQLSdTestForm123/formResponse',
-          attendanceEntryIds: { deviceId: 'entry.111111' },
-          attendanceSheetId: '1AbCdEfGhIjKlMnOpQrStUvWxYz_123456',
         },
       },
     });
     assert.equal(created.id, 'grp-regenerated-new');
+    assert.equal(created.attendanceFolderId, 'fld-asist-regenerated');
     const oldTrashCall = calls.find(
       (c) => c.method === 'PATCH' && c.url.endsWith('/drive/v3/files/grp-old-123')
     );
     assert.ok(oldTrashCall);
     assert.ok(oldTrashCall?.body?.includes('"trashed":true'));
+    const deadline = Date.now() + 1500;
+    while (
+      Date.now() < deadline &&
+      !calls.some((c) => c.method === 'PATCH' && c.url.endsWith('/drive/v3/files/fld-asist-old'))
+    ) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(
+      calls.some((c) => c.method === 'PATCH' && c.url.endsWith('/drive/v3/files/fld-asist-old')),
+      true
+    );
     const multipartCall = calls.find(
       (c) => c.method === 'POST' && c.url.includes('/upload/drive/v3/files?uploadType=multipart')
     );
-    assert.ok(multipartCall?.body?.includes('"attendanceSheetId":"1AbCdEfGhIjKlMnOpQrStUvWxYz_123456"'));
+    assert.ok(multipartCall?.body?.includes('"deviceId":"DEV-BAD"'));
+    assert.ok(multipartCall?.body?.includes('"attendanceFolderId":"fld-asist-regenerated"'));
+    assert.equal(multipartCall?.body?.includes('attendanceFormUrl'), false);
   } finally {
     globalThis.fetch = originalFetch;
-    if (originalApiKey === undefined) delete process.env.VITE_GOOGLE_API_KEY;
-    else process.env.VITE_GOOGLE_API_KEY = originalApiKey;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();
   }
 });
 
-test('ensureGroupAccessLogFile creates Accesos JSON for legacy group, and trashDriveSpreadsheet trashes both Grupo and Accesos files', async () => {
+test('ensureGroupAttendanceFolder creates Asistencia folder for legacy group, and trashDriveSpreadsheet trashes both Grupo JSON and Asistencia folder', async () => {
   const originalFetch = globalThis.fetch;
   const requests: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -1688,13 +1815,13 @@ test('ensureGroupAccessLogFile creates Accesos JSON for legacy group, and trashD
     const body = typeof init?.body === 'string' ? init.body : undefined;
     requests.push({ method, url, body });
 
-    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
-      return new Response(JSON.stringify({ id: 'acc-legacy-88', name: 'Accesos: LEGACY.json' }), {
+    if (url.endsWith('/drive/v3/files?fields=id,name') && method === 'POST') {
+      return new Response(JSON.stringify({ id: 'fld-legacy-88', name: 'Asistencia: LEGACY' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.includes('/drive/v3/files/acc-legacy-88/permissions') && method === 'POST') {
+    if (url.includes('/drive/v3/files/fld-legacy-88/permissions') && method === 'POST') {
       return new Response(JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'writer' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -1725,8 +1852,8 @@ test('ensureGroupAccessLogFile creates Accesos JSON for legacy group, and trashD
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.includes('/drive/v3/files/acc-legacy-88') && method === 'PATCH') {
-      return new Response(JSON.stringify({ id: 'acc-legacy-88', trashed: true }), {
+    if (url.includes('/drive/v3/files/fld-legacy-88') && method === 'PATCH') {
+      return new Response(JSON.stringify({ id: 'fld-legacy-88', trashed: true }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1735,20 +1862,19 @@ test('ensureGroupAccessLogFile creates Accesos JSON for legacy group, and trashD
   }) as typeof fetch;
 
   try {
-    const createdLogId = await ensureGroupAccessLogFile('tok-admin', 'grp-legacy-88', 'LEGACY');
-    assert.equal(createdLogId, 'acc-legacy-88');
+    const createdFolderId = await ensureGroupAttendanceFolder('tok-admin', 'grp-legacy-88', 'LEGACY');
+    assert.equal(createdFolderId, 'fld-legacy-88');
 
     const groupPatch = requests.find(
       (r) => r.method === 'PATCH' && r.url.includes('/upload/drive/v3/files/grp-legacy-88?uploadType=media')
     );
-    assert.ok(groupPatch?.body?.includes('"accessLogFileId":"acc-legacy-88"'));
+    assert.ok(groupPatch?.body?.includes('"attendanceFolderId":"fld-legacy-88"'));
 
-    // Also test direct createGroupAccessLogFile + trashing both files
-    await trashDriveSpreadsheet('tok-admin', 'grp-legacy-88', { accessLogFileId: createdLogId });
+    await trashDriveSpreadsheet('tok-admin', 'grp-legacy-88', { attendanceFolderId: createdFolderId });
     const deadline = Date.now() + 1500;
     while (
       Date.now() < deadline &&
-      !requests.some((r) => r.method === 'PATCH' && r.url.endsWith('/drive/v3/files/acc-legacy-88'))
+      !requests.some((r) => r.method === 'PATCH' && r.url.endsWith('/drive/v3/files/fld-legacy-88'))
     ) {
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -1757,10 +1883,11 @@ test('ensureGroupAccessLogFile creates Accesos JSON for legacy group, and trashD
       true
     );
     assert.equal(
-      requests.some((r) => r.method === 'PATCH' && r.url.endsWith('/drive/v3/files/acc-legacy-88')),
+      requests.some((r) => r.method === 'PATCH' && r.url.endsWith('/drive/v3/files/fld-legacy-88')),
       true
     );
-    void createGroupAccessLogFile;
+    void createGroupAttendanceFolder;
+    void ensureGroupAttendanceFolder;
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();

@@ -257,3 +257,4 @@ test('verifyLicenseViaAppsScript queries ?action=verifyLicense&codigo=..., detec
     globalThis.fetch = originalFetch;
   }
 });
+
