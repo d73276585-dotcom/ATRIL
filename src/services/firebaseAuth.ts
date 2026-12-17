@@ -709,6 +709,8 @@ export interface EnsureSilentTokenOptions {
   marginMs?: number;
   /** Must be true (direct user button click) to allow GIS requestAccessToken */
   userInitiated?: boolean;
+  /** Internal escape hatch for immediate 401/403 retry inside validateAndRefreshDriveToken */
+  bypassCooldown?: boolean;
 }
 
 /**
@@ -782,7 +784,7 @@ export const ensureDriveTokenSilently = async (
     return fallbackValidToken;
   }
 
-  if (Date.now() - lastDriveTokenRequestAt < DRIVE_TOKEN_REQUEST_COOLDOWN_MS) {
+  if (!options?.bypassCooldown && Date.now() - lastDriveTokenRequestAt < DRIVE_TOKEN_REQUEST_COOLDOWN_MS) {
     return fallbackValidToken;
   }
 
@@ -919,6 +921,108 @@ export const getAccessToken = async (expectedEmail?: string | null): Promise<str
     cachedAccessToken = restored;
   }
   return restored;
+};
+
+export interface ValidateDriveTokenOptions {
+  expectedEmail?: string | null;
+  userInitiated?: boolean;
+  forceRefresh?: boolean;
+  verifyLive?: boolean;
+  allowInteractiveFallback?: boolean;
+}
+
+async function verifyDriveTokenLive(
+  token: string,
+  expectedEmail?: string | null
+): Promise<'valid' | 'invalid' | 'network_error'> {
+  try {
+    const res = await fetch(
+      'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)',
+      {
+        method: 'GET',
+        mode: 'cors',
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+    if (res.status === 401 || res.status === 403) {
+      return 'invalid';
+    }
+    if (!res.ok) {
+      return 'valid';
+    }
+    const data = (await res.json().catch(() => null)) as {
+      user?: { emailAddress?: string };
+    } | null;
+    const tokenEmail = (data?.user?.emailAddress || '').trim().toLowerCase();
+    const normExpected = (expectedEmail || '').trim().toLowerCase();
+    if (normExpected && tokenEmail && tokenEmail !== normExpected) {
+      return 'invalid';
+    }
+    return 'valid';
+  } catch {
+    return 'network_error';
+  }
+}
+
+export const validateAndRefreshDriveToken = async (
+  options?: ValidateDriveTokenOptions
+): Promise<string | null> => {
+  const effectiveEmail =
+    options?.expectedEmail ??
+    getStoredDriveUserEmail() ??
+    currentAuthUser?.email ??
+    getBoundGoogleAccount()?.email ??
+    null;
+  const userInitiated = Boolean(options?.userInitiated);
+
+  if (!options?.forceRefresh) {
+    const candidate = await ensureDriveTokenSilently({
+      force: false,
+      expectedEmail: effectiveEmail,
+      userInitiated,
+    });
+    if (candidate) {
+      if (!options?.verifyLive) {
+        return candidate;
+      }
+      const status = await verifyDriveTokenLive(candidate, effectiveEmail);
+      if (status !== 'invalid') {
+        return candidate;
+      }
+      invalidateAccessToken();
+    }
+  } else {
+    invalidateAccessToken();
+  }
+
+  const refreshed = await ensureDriveTokenSilently({
+    force: true,
+    expectedEmail: effectiveEmail,
+    userInitiated,
+    bypassCooldown: true,
+  });
+  if (refreshed) {
+    return refreshed;
+  }
+
+  if (userInitiated && options?.allowInteractiveFallback) {
+    try {
+      const outcome = await googleSignIn({
+        loginHint: effectiveEmail || undefined,
+        forcePrompt: false,
+      });
+      if (outcome?.accessToken) {
+        return outcome.accessToken;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
 };
 
 export const logoutGoogle = async (): Promise<void> => {

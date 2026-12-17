@@ -43,6 +43,7 @@ export interface GroupMember {
 export interface GroupDeviceEntry {
   deviceId: string;
   name: string;
+  browser?: string;
   email?: string;
   joinedAt: string;
   lastSeenAt: string;

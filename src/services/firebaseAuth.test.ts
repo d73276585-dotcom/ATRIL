@@ -9,6 +9,7 @@ import {
   logoutGoogle,
   resetDriveTokenRequestGuardForTests,
   resetSilentDriveRenewalState,
+  validateAndRefreshDriveToken,
 } from './firebaseAuth';
 import {
   clearCachedDriveToken,
@@ -241,6 +242,68 @@ test('googleSignIn wraps popup/COOP errors cleanly without polling window.closed
   } finally {
     await logoutGoogle();
     resetDriveTokenRequestGuardForTests();
+    (globalThis as { localStorage?: Storage }).localStorage = origLocal;
+    (globalThis as { sessionStorage?: Storage }).sessionStorage = origSession;
+    (globalThis as { window?: unknown }).window = origWindow;
+  }
+});
+
+test('validateAndRefreshDriveToken detects 403 on live check, invalidates stale token, and refreshes via GIS', async () => {
+  const origLocal = (globalThis as { localStorage?: Storage }).localStorage;
+  const origSession = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origFetch = globalThis.fetch;
+
+  const localStore = createMemoryStorage();
+  const sessionStore = createMemoryStorage();
+  const aboutCalls: string[] = [];
+  let gisCalls = 0;
+
+  (globalThis as { localStorage?: Storage }).localStorage = localStore;
+  (globalThis as { sessionStorage?: Storage }).sessionStorage = sessionStore;
+  (globalThis as { window?: unknown }).window = {
+    google: {
+      accounts: {
+        oauth2: {
+          initTokenClient: (config: {
+            callback: (resp: { access_token?: string; expires_in?: number }) => void;
+          }) => ({
+            requestAccessToken: () => {
+              gisCalls += 1;
+              config.callback({ access_token: 'ya29.refreshed_after_403', expires_in: 3600 });
+            },
+          }),
+        },
+      },
+    },
+  };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    aboutCalls.push(`${url}|${String((init?.headers as Record<string, string>)?.Authorization || '')}`);
+    return new Response(JSON.stringify({ error: { code: 403 } }), { status: 403 });
+  }) as typeof fetch;
+
+  try {
+    clearCachedDriveToken();
+    resetSilentDriveRenewalState();
+    resetDriveTokenRequestGuardForTests();
+    saveCachedDriveToken('ya29.stale_403_token', 'director@gmail.com', 20 * 60 * 1000);
+
+    const token = await validateAndRefreshDriveToken({
+      expectedEmail: 'director@gmail.com',
+      userInitiated: true,
+      verifyLive: true,
+    });
+
+    assert.equal(token, 'ya29.refreshed_after_403');
+    assert.equal(gisCalls, 1);
+    assert.equal(aboutCalls.length, 1);
+    assert.ok(aboutCalls[0].includes('drive/v3/about'));
+    assert.ok(aboutCalls[0].includes('ya29.stale_403_token'));
+  } finally {
+    await logoutGoogle();
+    resetDriveTokenRequestGuardForTests();
+    globalThis.fetch = origFetch;
     (globalThis as { localStorage?: Storage }).localStorage = origLocal;
     (globalThis as { sessionStorage?: Storage }).sessionStorage = origSession;
     (globalThis as { window?: unknown }).window = origWindow;

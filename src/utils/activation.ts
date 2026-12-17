@@ -951,7 +951,15 @@ export function mergeJoinedDeviceLists(
       const normEmail = typeof raw.email === 'string' ? raw.email.trim().toLowerCase() : '';
       if (normEmail && blockedEmailSet.has(normEmail)) continue;
 
-      const cleanName = (raw.name || '').trim() || 'Integrante';
+      const cleanBrowser =
+        typeof raw.browser === 'string' &&
+        raw.browser.trim() &&
+        !/^DEV-/i.test(raw.browser.trim())
+          ? raw.browser.trim()
+          : undefined;
+      const rawName = (raw.name || '').trim();
+      const cleanName =
+        rawName && !/^DEV-/i.test(rawName) ? rawName : cleanBrowser || 'Integrante';
       const joinedAt = (raw.joinedAt || '').trim() || new Date().toISOString();
       const lastSeenAt = (raw.lastSeenAt || '').trim() || joinedAt;
 
@@ -960,6 +968,7 @@ export function mergeJoinedDeviceLists(
         byDeviceId.set(normId, {
           deviceId: normId,
           name: cleanName,
+          ...(cleanBrowser ? { browser: cleanBrowser } : {}),
           ...(normEmail ? { email: normEmail } : {}),
           joinedAt,
           lastSeenAt,
@@ -979,9 +988,14 @@ export function mergeJoinedDeviceLists(
             : existing.name !== 'Integrante'
               ? existing.name
               : cleanName;
+        const chosenBrowser =
+          latestSeen === lastSeenAt && cleanBrowser
+            ? cleanBrowser
+            : existing.browser || cleanBrowser;
         byDeviceId.set(normId, {
           deviceId: normId,
           name: chosenName,
+          ...(chosenBrowser ? { browser: chosenBrowser } : {}),
           ...(normEmail || existing.email ? { email: normEmail || existing.email } : {}),
           joinedAt: earliestJoined,
           lastSeenAt: latestSeen,
@@ -1123,4 +1137,60 @@ export function getFriendlyDeviceLabel(
   if (ua.includes('macintosh') || ua.includes('mac os')) return 'Equipo Mac';
   if (ua.includes('linux')) return 'Equipo Linux';
   return 'Integrante';
+}
+
+export function getFriendlyBrowserModelLabel(userAgent?: string): string {
+  const ua = (
+    userAgent ??
+    (typeof navigator !== 'undefined' ? navigator.userAgent || '' : '')
+  ).toLowerCase();
+
+  let browser = 'Navegador';
+  if (ua.includes('edg/') || ua.includes('edga/') || ua.includes('edgios/')) {
+    browser = 'Edge';
+  } else if (ua.includes('opr/') || ua.includes('opera')) {
+    browser = 'Opera';
+  } else if (ua.includes('samsungbrowser')) {
+    browser = 'Samsung Internet';
+  } else if (ua.includes('firefox') || ua.includes('fxios')) {
+    browser = 'Firefox';
+  } else if (ua.includes('crios') || (ua.includes('chrome') && !ua.includes('edg'))) {
+    browser = 'Chrome';
+  } else if (ua.includes('safari') && !ua.includes('chrome')) {
+    browser = 'Safari';
+  }
+
+  let platform = 'Equipo';
+  if (ua.includes('iphone')) {
+    platform = 'iPhone';
+  } else if (ua.includes('ipad')) {
+    platform = 'iPad';
+  } else if (ua.includes('android')) {
+    platform = 'Android';
+  } else if (ua.includes('windows')) {
+    platform = 'Windows';
+  } else if (ua.includes('macintosh') || ua.includes('mac os')) {
+    platform = 'Mac';
+  } else if (ua.includes('linux')) {
+    platform = 'Linux';
+  }
+
+  return `${browser} · ${platform}`;
+}
+
+export function resolveGuestDisplayLabel(
+  preferredName?: string | null,
+  userAgent?: string
+): { name: string; browser: string } {
+  const browser = getFriendlyBrowserModelLabel(userAgent);
+  const raw = (preferredName || '').trim();
+  if (raw && !/^DEV-/i.test(raw) && !/^AT-/i.test(raw)) {
+    const isFallbackDeviceLabel =
+      raw.includes(' · ') || /^Equipo\s+/i.test(raw) || raw === browser;
+    const clean = isFallbackDeviceLabel ? raw : formatShortPersonName(raw) || raw;
+    if (clean && !/^DEV-/i.test(clean)) {
+      return { name: clean, browser };
+    }
+  }
+  return { name: browser, browser };
 }

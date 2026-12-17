@@ -2,7 +2,6 @@ import type {
   AtrilDeletedSongBackup,
   AtrilRepertoireSnapshot,
   GroupAccessConfig,
-  GroupAccessLogFile,
   GroupDeviceEntry,
   RepertoireItem,
   RepertoriosMap,
@@ -16,13 +15,12 @@ import {
 import {
   formatGroupDisplayName,
   formatShortPersonName,
-  getFriendlyDeviceLabel,
+  resolveGuestDisplayLabel,
 } from '../utils/activation';
 import { sortSongsCorrelative } from '../utils/correlativeOrder';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
-const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
 
 const PERSONAL_FILE_TITLE = 'Mi Repertorio - Atril.json';
 const PERSONAL_LEGACY_TITLE = 'Mi Repertorio - Atril';
@@ -31,8 +29,6 @@ const DRIVE_MIN_SPACING_MS = 120;
 const BASE_429_BACKOFF_MS = 4_000;
 const MAX_429_BACKOFF_MS = 60_000;
 const MAX_DELETED_SONGS_BACKUP = 200;
-const MAX_ACCESS_LOG_JOINS = 500;
-const ATTENDANCE_SENT_STORAGE_PREFIX = 'atril_attendance_sent_v1:';
 
 export function buildDriveFileViewUrl(fileId: string): string {
   return `https://drive.google.com/file/d/${encodeURIComponent(fileId.trim())}/view`;
@@ -43,7 +39,6 @@ export interface DriveSheetSummary {
   name: string;
   webViewLink?: string;
   attendanceFolderId?: string;
-  accessLogFileId?: string;
 }
 
 export type { AtrilDeletedSongBackup };
@@ -57,8 +52,6 @@ export interface AtrilDriveFilePayload {
   deleted?: boolean;
   status?: 'ACTIVE' | 'DELETED' | string;
   deletedAt?: string;
-  attendanceFolderId?: string;
-  accessLogFileId?: string;
   blockedDevices?: GroupDeviceEntry[];
   songs: Song[];
   repertorios: RepertoriosMap;
@@ -156,11 +149,6 @@ const inFlightConfigAccessReads = new Map<
 
 const verifiedPublicAnyoneGroupIds = new Set<string>();
 const haltedPublicGroupErrors = new Map<string, { status: 403 | 404; message: string }>();
-const sentAttendanceMemory = new Map<string, string>();
-
-export function resetAttendanceRegistrationCacheForTests(): void {
-  sentAttendanceMemory.clear();
-}
 
 export function getSheetsRateLimitState(): {
   isCoolingDown: boolean;
@@ -186,7 +174,6 @@ export function resetSheetsRateLimitState(): void {
   publicConsecutive429Count = 0;
   verifiedPublicAnyoneGroupIds.clear();
   haltedPublicGroupErrors.clear();
-  sentAttendanceMemory.clear();
 }
 
 export function invalidateSpreadsheetCache(fileId?: string): void {
@@ -320,10 +307,21 @@ function normalizeDeviceEntryList(rawList: unknown): GroupDeviceEntry[] {
     const rec = raw as Partial<GroupDeviceEntry>;
     const cleanId = typeof rec.deviceId === 'string' ? rec.deviceId.trim().toUpperCase() : '';
     if (!cleanId) continue;
+    const rawName = typeof rec.name === 'string' ? rec.name.trim() : '';
+    const cleanBrowser =
+      typeof rec.browser === 'string' && rec.browser.trim() && !/^DEV-/i.test(rec.browser.trim())
+        ? rec.browser.trim()
+        : undefined;
+    const isDeviceFallbackLabel =
+      Boolean(cleanBrowser && rawName === cleanBrowser) ||
+      rawName.includes(' · ') ||
+      /^Equipo\s+/i.test(rawName);
     const cleanName =
-      typeof rec.name === 'string' && rec.name.trim()
-        ? formatShortPersonName(rec.name.trim()) || rec.name.trim()
-        : 'Integrante';
+      rawName && !/^DEV-/i.test(rawName)
+        ? isDeviceFallbackLabel
+          ? rawName
+          : formatShortPersonName(rawName) || rawName
+        : cleanBrowser || 'Integrante';
     const cleanEmail =
       typeof rec.email === 'string' && rec.email.trim()
         ? rec.email.trim().toLowerCase()
@@ -339,6 +337,7 @@ function normalizeDeviceEntryList(rawList: unknown): GroupDeviceEntry[] {
       map.set(cleanId, {
         deviceId: cleanId,
         name: cleanName,
+        ...(cleanBrowser ? { browser: cleanBrowser } : {}),
         ...(cleanEmail ? { email: cleanEmail } : {}),
         joinedAt,
         lastSeenAt,
@@ -352,9 +351,12 @@ function normalizeDeviceEntryList(rawList: unknown): GroupDeviceEntry[] {
           : prev.name !== 'Integrante'
             ? prev.name
             : cleanName;
+      const resolvedBrowser =
+        latestSeen === lastSeenAt && cleanBrowser ? cleanBrowser : prev.browser || cleanBrowser;
       map.set(cleanId, {
         deviceId: cleanId,
         name: resolvedName,
+        ...(resolvedBrowser ? { browser: resolvedBrowser } : {}),
         ...((cleanEmail || prev.email) ? { email: cleanEmail || prev.email } : {}),
         joinedAt: earliestJoined,
         lastSeenAt: latestSeen,
@@ -739,102 +741,58 @@ function buildMultipartBody(metadata: Record<string, unknown>, jsonContent: stri
   return { boundary, body };
 }
 
-export function buildGroupAttendanceFolderName(groupTitle: string): string {
-  const cleanName = formatGroupDisplayName(groupTitle) || 'MI BANDA';
+export function buildGroupAttendanceFolderName(titleOrName: string): string {
+  const cleanName = formatGroupDisplayName(titleOrName) || 'MI BANDA';
   return `Asistencia: ${cleanName}`;
 }
 
-export function buildGroupAccessLogFileName(groupTitle: string): string {
-  const cleanName = formatGroupDisplayName(groupTitle) || 'MI BANDA';
-  return `Accesos: ${cleanName}.json`;
-}
-
-export function parseGroupAccessLogJson(rawJson: unknown): GroupAccessLogFile {
-  if (!rawJson || typeof rawJson !== 'object') {
-    return { joins: [] };
-  }
-  const obj = rawJson as { joins?: unknown; joinedDevices?: unknown };
-  const rawList = Array.isArray(obj.joins)
-    ? obj.joins
-    : Array.isArray(obj.joinedDevices)
-      ? obj.joinedDevices
-      : [];
-  const joins = normalizeDeviceEntryList(rawList)
-    .sort((a, b) => (b.lastSeenAt || '').localeCompare(a.lastSeenAt || ''))
-    .slice(0, MAX_ACCESS_LOG_JOINS);
-  return { joins };
-}
-
-export function upsertGroupAccessLogJoin(
-  existingJoins: ReadonlyArray<GroupDeviceEntry>,
-  incoming: GroupDeviceEntry
-): GroupDeviceEntry[] {
-  const normId = incoming.deviceId.trim().toUpperCase();
-  if (!normId) return [...existingJoins];
-  const nowIso = new Date().toISOString();
-  const cleanName =
-    formatShortPersonName(incoming.name || '') || incoming.name?.trim() || 'Integrante';
-  const cleanEmail = incoming.email?.trim().toLowerCase() || undefined;
-  const incomingJoinedAt = incoming.joinedAt?.trim() || nowIso;
-  const incomingLastSeenAt = incoming.lastSeenAt?.trim() || nowIso;
-
-  const map = new Map<string, GroupDeviceEntry>();
-  for (const item of normalizeDeviceEntryList(existingJoins)) {
-    map.set(item.deviceId, item);
-  }
-  const prev = map.get(normId);
-  if (!prev) {
-    map.set(normId, {
-      deviceId: normId,
-      name: cleanName,
-      ...(cleanEmail ? { email: cleanEmail } : {}),
-      joinedAt: incomingJoinedAt,
-      lastSeenAt: incomingLastSeenAt,
-    });
-  } else {
-    map.set(normId, {
-      deviceId: normId,
-      name: cleanName !== 'Integrante' ? cleanName : prev.name,
-      ...((cleanEmail || prev.email) ? { email: cleanEmail || prev.email } : {}),
-      joinedAt: prev.joinedAt && prev.joinedAt <= incomingJoinedAt ? prev.joinedAt : incomingJoinedAt,
-      lastSeenAt:
-        prev.lastSeenAt && prev.lastSeenAt >= incomingLastSeenAt
-          ? prev.lastSeenAt
-          : incomingLastSeenAt,
-    });
-  }
-
-  return Array.from(map.values())
-    .sort((a, b) => (b.lastSeenAt || '').localeCompare(a.lastSeenAt || ''))
-    .slice(0, MAX_ACCESS_LOG_JOINS);
-}
-
-async function grantAnyoneWriterPermission(
+export async function grantAnyoneWriterPermission(
   accessToken: string,
-  fileId: string
+  fileId: string,
+  options?: { throwOnError?: boolean }
 ): Promise<void> {
-  const cleanId = encodeURIComponent(fileId.trim());
+  const trimmedId = fileId.trim();
+  if (!trimmedId) return;
+  let lastErrText = '';
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await googleFetch(`${DRIVE_FILES_API}/${cleanId}/permissions`, accessToken, {
-        method: 'POST',
-        body: JSON.stringify({
-          role: 'writer',
-          type: 'anyone',
-        }),
-      });
-      if (res.ok) return;
+      const res = await googleFetch(
+        `${DRIVE_FILES_API}/${encodeURIComponent(trimmedId)}/permissions`,
+        accessToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            role: 'writer',
+            type: 'anyone',
+          }),
+        }
+      );
+      if (res.ok) {
+        return;
+      }
+      lastErrText = await res.text().catch(() => '');
       if (res.status === 401 || res.status === 403 || res.status === 429) {
+        if (options?.throwOnError && (res.status === 401 || res.status === 403)) {
+          throw new GoogleWorkspaceError(
+            lastErrText || 'No se pudo asignar permiso público de escritura a la carpeta de asistencia.',
+            res.status
+          );
+        }
         break;
       }
     } catch (err) {
-      if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 429)) {
-        throw err;
+      if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 403 || err.status === 429)) {
+        if (options?.throwOnError) throw err;
+        return;
       }
+      lastErrText = err instanceof Error ? err.message : String(err ?? '');
     }
     if (attempt === 0) {
-      await sleepMs(250);
+      await sleepMs(200);
     }
+  }
+  if (options?.throwOnError && lastErrText) {
+    throw new Error(`No se pudo asignar permiso público a Asistencia: ${lastErrText}`);
   }
 }
 
@@ -843,562 +801,66 @@ export async function createGroupAttendanceFolder(
   groupTitle: string
 ): Promise<string> {
   const folderName = buildGroupAttendanceFolderName(groupTitle);
-  const createRes = await googleFetch(`${DRIVE_FILES_API}?fields=id,name`, accessToken, {
-    method: 'POST',
-    body: JSON.stringify({
-      name: folderName,
-      mimeType: DRIVE_FOLDER_MIME,
-      appProperties: {
-        atrilFormat: 'attendance-folder-v1',
-        atrilType: 'group-attendance-folder',
-      },
-    }),
-  });
-
+  const createRes = await googleFetch(
+    `${DRIVE_FILES_API}?fields=id,name`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        name: folderName,
+        mimeType: 'application/vnd.google-apps.folder',
+        appProperties: {
+          atrilFormat: 'json-v1',
+          atrilType: 'group-attendance',
+        },
+      }),
+    }
+  );
   if (!createRes.ok) {
     const errText = await createRes.text().catch(() => '');
     throw new GoogleWorkspaceError(
-      `No se pudo crear la carpeta ${folderName} en Google Drive: ${errText}`,
+      errText || 'No se pudo crear la carpeta de asistencia en Google Drive.',
       createRes.status
     );
   }
-
   const created = (await createRes.json()) as { id?: string };
   const folderId = typeof created?.id === 'string' ? created.id.trim() : '';
   if (!folderId) {
     throw new GoogleWorkspaceError(
-      `Google Drive no devolvió un ID válido para ${folderName}.`,
+      'Google Drive no devolvió un ID válido para la carpeta de asistencia.',
       500
     );
   }
-
-  await grantAnyoneWriterPermission(accessToken, folderId).catch((err) => {
-    if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 429)) {
-      throw err;
+  await grantAnyoneWriterPermission(accessToken, folderId, { throwOnError: false }).catch(
+    (err) => {
+      console.error('[ATRIL Drive] No se pudo asignar permiso público anyone/writer a Asistencia:', {
+        folderId,
+        folderName,
+        error: err,
+      });
     }
-    console.error('[ATRIL Drive] No se pudo asignar permiso público anyone/writer a Asistencia:', {
-      attendanceFolderId: folderId,
-      name: folderName,
-      error: err,
-    });
-  });
-
+  );
   return folderId;
 }
 
 export async function ensureGroupAttendanceFolder(
   accessToken: string,
-  groupFileId: string,
   groupTitle: string,
-  currentGroupAccess?: GroupAccessConfig,
-  ritmosOrder: string[] = [...DEFAULT_RITMOS_ORDER]
+  existingFolderId?: string | null
 ): Promise<string> {
-  const existingId = currentGroupAccess?.attendanceFolderId?.trim();
-  if (existingId) {
-    return existingId;
-  }
-  const newFolderId = await createGroupAttendanceFolder(accessToken, groupTitle);
-  const nextAccess: GroupAccessConfig = {
-    ...(currentGroupAccess ?? {
-      restrictedToMembers: false,
-      members: [],
-      blockedEmails: [],
-      joinedDevices: [],
-      blockedDevices: [],
-    }),
-    attendanceFolderId: newFolderId,
-    blockedDevices: currentGroupAccess?.blockedDevices ?? [],
-  };
-  await saveGroupAccessConfigToSheet(accessToken, groupFileId, nextAccess, ritmosOrder);
-  return newFolderId;
-}
-
-export async function createGroupAccessLogFile(
-  accessToken: string,
-  groupTitle: string
-): Promise<string> {
-  const accessLogFileName = buildGroupAccessLogFileName(groupTitle);
-  const initialLog: GroupAccessLogFile = { joins: [] };
-  const { boundary, body } = buildMultipartBody(
-    {
-      name: accessLogFileName,
-      mimeType: 'application/json',
-      appProperties: {
-        atrilFormat: 'access-log-v1',
-        atrilType: 'group-access-log',
-      },
-    },
-    JSON.stringify(initialLog)
-  );
-
-  const createRes = await googleFetch(
-    `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name`,
-    accessToken,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': `multipart/related; boundary=${boundary}`,
-      },
-      body,
-    }
-  );
-
-  if (!createRes.ok) {
-    const errText = await createRes.text().catch(() => '');
-    throw new GoogleWorkspaceError(
-      `No se pudo crear el archivo ${accessLogFileName} en Google Drive: ${errText}`,
-      createRes.status
+  const cleanExisting = (existingFolderId || '').trim();
+  if (cleanExisting) {
+    const status = await checkOwnerDriveFileStatus(accessToken, cleanExisting).catch(
+      () => 'unknown' as const
     );
-  }
-
-  const created = (await createRes.json()) as { id?: string };
-  const logFileId = typeof created?.id === 'string' ? created.id.trim() : '';
-  if (!logFileId) {
-    throw new GoogleWorkspaceError(
-      `Google Drive no devolvió un ID válido para ${accessLogFileName}.`,
-      500
-    );
-  }
-
-  await grantAnyoneWriterPermission(accessToken, logFileId).catch((err) => {
-    if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 429)) {
-      throw err;
-    }
-    console.error('[ATRIL Drive] No se pudo asignar permiso público anyone/writer a Accesos:', {
-      accessLogFileId: logFileId,
-      name: accessLogFileName,
-      error: err,
-    });
-  });
-
-  return logFileId;
-}
-
-export async function ensureGroupAccessLogFile(
-  accessToken: string,
-  groupFileId: string,
-  groupTitle: string,
-  currentGroupAccess?: GroupAccessConfig,
-  ritmosOrder: string[] = [...DEFAULT_RITMOS_ORDER]
-): Promise<string> {
-  return ensureGroupAttendanceFolder(
-    accessToken,
-    groupFileId,
-    groupTitle,
-    currentGroupAccess,
-    ritmosOrder
-  );
-}
-
-interface DriveAttendanceFileItem {
-  id?: string;
-  name?: string;
-  description?: string;
-  appProperties?: Record<string, string>;
-  createdTime?: string;
-  modifiedTime?: string;
-}
-
-function parseAttendanceEntryFromDriveFile(
-  file: DriveAttendanceFileItem
-): GroupDeviceEntry | null {
-  const props = file.appProperties ?? {};
-  const descParts =
-    typeof file.description === 'string' && file.description.includes('|')
-      ? file.description.split('|')
-      : [];
-  const rawNameDevice =
-    typeof file.name === 'string' && /^DEV-/i.test(file.name.trim())
-      ? file.name.trim().replace(/\.json$/i, '')
-      : '';
-
-  const rawDeviceId =
-    (typeof props.atrilDeviceId === 'string' && props.atrilDeviceId.trim()) ||
-    (descParts[0]?.trim() || '') ||
-    rawNameDevice;
-  const cleanDeviceId = rawDeviceId.trim().toUpperCase();
-  if (!cleanDeviceId) return null;
-
-  const rawDisplayName =
-    (typeof props.atrilDeviceName === 'string' && props.atrilDeviceName.trim()) ||
-    (descParts.slice(1).join('|').trim() || '');
-  const cleanName = getFriendlyDeviceLabel(rawDisplayName, '');
-  const joinedAt =
-    (typeof props.atrilJoinedAt === 'string' && props.atrilJoinedAt.trim()) ||
-    (typeof file.createdTime === 'string' && file.createdTime.trim()) ||
-    new Date().toISOString();
-  const lastSeenAt =
-    (typeof file.modifiedTime === 'string' && file.modifiedTime.trim()) || joinedAt;
-
-  return {
-    deviceId: cleanDeviceId,
-    name: cleanName,
-    ...(typeof props.atrilDeviceEmail === 'string' && props.atrilDeviceEmail.trim()
-      ? { email: props.atrilDeviceEmail.trim().toLowerCase() }
-      : {}),
-    joinedAt,
-    lastSeenAt,
-  };
-}
-
-export async function listGroupAttendanceFolderEntries(
-  attendanceFolderId: string,
-  options?: { accessToken?: string | null; maxMediaFallbacks?: number }
-): Promise<GroupDeviceEntry[]> {
-  const cleanFolderId = (attendanceFolderId || '').trim();
-  if (!cleanFolderId) return [];
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return [];
-
-  const query = encodeURIComponent(`'${cleanFolderId}' in parents and trashed = false`);
-  const fields = encodeURIComponent(
-    'files(id,name,description,appProperties,createdTime,modifiedTime)'
-  );
-  const orderBy = encodeURIComponent('modifiedTime desc');
-
-  try {
-    let res: Response | null = null;
-    if (isUsableBearerToken(options?.accessToken)) {
-      res = await googleFetch(
-        `${DRIVE_FILES_API}?q=${query}&fields=${fields}&orderBy=${orderBy}&pageSize=200`,
-        options.accessToken
+    if (status === 'active' || status === 'unknown') {
+      await grantAnyoneWriterPermission(accessToken, cleanExisting, { throwOnError: false }).catch(
+        () => {}
       );
+      return cleanExisting;
     }
-
-    if (!res || res.status === 403 || res.status === 404) {
-      const apiKey = getPublicDriveApiKey();
-      if (apiKey) {
-        res = await fetch(
-          `${DRIVE_FILES_API}?q=${query}&fields=${fields}&orderBy=${orderBy}&pageSize=200&key=${encodeURIComponent(apiKey)}`,
-          {
-            method: 'GET',
-            mode: 'cors',
-            redirect: 'follow',
-            cache: 'no-store',
-          }
-        );
-      } else if (!res) {
-        return [];
-      }
-    }
-
-    if (!res.ok) return [];
-    const data = (await res.json().catch(() => null)) as {
-      files?: DriveAttendanceFileItem[];
-    } | null;
-    const files = Array.isArray(data?.files) ? data.files : [];
-    const entries: GroupDeviceEntry[] = [];
-    let mediaReadsRemaining = options?.maxMediaFallbacks ?? 15;
-
-    for (const file of files) {
-      const parsedFromMeta = parseAttendanceEntryFromDriveFile(file);
-      if (parsedFromMeta && parsedFromMeta.name !== 'Integrante') {
-        entries.push(parsedFromMeta);
-        continue;
-      }
-
-      if (file.id && mediaReadsRemaining > 0) {
-        mediaReadsRemaining -= 1;
-        try {
-          let mediaRes: Response | null = null;
-          if (isUsableBearerToken(options?.accessToken)) {
-            mediaRes = await googleFetch(
-              `${DRIVE_FILES_API}/${encodeURIComponent(file.id)}?alt=media`,
-              options.accessToken
-            );
-          } else {
-            const apiKey = getPublicDriveApiKey();
-            if (apiKey) {
-              mediaRes = await fetch(
-                `${DRIVE_FILES_API}/${encodeURIComponent(file.id)}?alt=media&key=${encodeURIComponent(apiKey)}`,
-                { method: 'GET', mode: 'cors', redirect: 'follow', cache: 'no-store' }
-              );
-            }
-          }
-          if (mediaRes?.ok) {
-            const rawJson = (await mediaRes.json().catch(() => null)) as Partial<GroupDeviceEntry> | null;
-            const jsonId =
-              typeof rawJson?.deviceId === 'string' && rawJson.deviceId.trim()
-                ? rawJson.deviceId.trim().toUpperCase()
-                : parsedFromMeta?.deviceId || '';
-            if (jsonId) {
-              entries.push({
-                deviceId: jsonId,
-                name: getFriendlyDeviceLabel(rawJson?.name || parsedFromMeta?.name, ''),
-                ...(typeof rawJson?.email === 'string' && rawJson.email.trim()
-                  ? { email: rawJson.email.trim().toLowerCase() }
-                  : parsedFromMeta?.email
-                    ? { email: parsedFromMeta.email }
-                    : {}),
-                joinedAt:
-                  (typeof rawJson?.joinedAt === 'string' && rawJson.joinedAt.trim()) ||
-                  parsedFromMeta?.joinedAt ||
-                  file.createdTime ||
-                  new Date().toISOString(),
-                lastSeenAt:
-                  (typeof rawJson?.lastSeenAt === 'string' && rawJson.lastSeenAt.trim()) ||
-                  parsedFromMeta?.lastSeenAt ||
-                  file.modifiedTime ||
-                  new Date().toISOString(),
-              });
-              continue;
-            }
-          }
-        } catch {
-          // ignore transient per-entry read errors
-        }
-      }
-
-      if (parsedFromMeta) {
-        entries.push(parsedFromMeta);
-      }
-    }
-
-    return normalizeDeviceEntryList(entries).sort((a, b) =>
-      (b.lastSeenAt || '').localeCompare(a.lastSeenAt || '')
-    );
-  } catch (err) {
-    if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 429)) {
-      throw err;
-    }
-    return [];
   }
-}
-
-export async function trashAttendanceFolderDeviceEntries(
-  accessToken: string,
-  attendanceFolderId: string,
-  deviceId: string
-): Promise<void> {
-  const cleanFolderId = (attendanceFolderId || '').trim();
-  const cleanDeviceId = (deviceId || '').trim().toUpperCase();
-  if (!cleanFolderId || !cleanDeviceId || !isUsableBearerToken(accessToken)) return;
-
-  try {
-    const query = encodeURIComponent(`'${cleanFolderId}' in parents and trashed = false`);
-    const fields = encodeURIComponent('files(id,name,description,appProperties)');
-    const res = await googleFetch(
-      `${DRIVE_FILES_API}?q=${query}&fields=${fields}&pageSize=200`,
-      accessToken
-    );
-    if (!res.ok) return;
-    const data = (await res.json().catch(() => null)) as {
-      files?: DriveAttendanceFileItem[];
-    } | null;
-    for (const file of data?.files ?? []) {
-      if (!file.id) continue;
-      const parsed = parseAttendanceEntryFromDriveFile(file);
-      if (parsed?.deviceId === cleanDeviceId) {
-        await googleFetch(
-          `${DRIVE_FILES_API}/${encodeURIComponent(file.id)}`,
-          accessToken,
-          {
-            method: 'PATCH',
-            body: JSON.stringify({ trashed: true }),
-          }
-        ).catch(() => {});
-      }
-    }
-  } catch {
-    // ignore cleanup failures; blockedDevices in Grupo JSON already blocks the device
-  }
-}
-
-export async function readGroupAccessLog(
-  accessLogFileId: string,
-  options?: { accessToken?: string | null; forceRefresh?: boolean }
-): Promise<{ ok: boolean; joins: GroupDeviceEntry[]; status?: number }> {
-  const cleanId = accessLogFileId.trim();
-  if (!cleanId) return { ok: false, joins: [] };
-
-  try {
-    let res: Response | null = null;
-    if (isUsableBearerToken(options?.accessToken)) {
-      res = await googleFetch(
-        `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media`,
-        options.accessToken
-      );
-    }
-
-    if (!res || res.status === 403 || res.status === 404) {
-      const apiKey = getPublicDriveApiKey();
-      if (apiKey) {
-        res = await fetch(
-          `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&key=${encodeURIComponent(apiKey)}`,
-          {
-            method: 'GET',
-            mode: 'cors',
-            redirect: 'follow',
-            cache: 'no-store',
-          }
-        );
-      } else if (!res) {
-        return { ok: false, joins: [] };
-      }
-    }
-
-    if (!res.ok) {
-      return { ok: false, joins: [], status: res.status };
-    }
-
-    const rawText = (await res.text().catch(() => '')).trim();
-    if (!rawText) {
-      return { ok: true, joins: [] };
-    }
-    const parsedJson = JSON.parse(rawText) as unknown;
-    return {
-      ok: true,
-      joins: parseGroupAccessLogJson(parsedJson).joins,
-    };
-  } catch (err) {
-    if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 429)) {
-      throw err;
-    }
-    return { ok: false, joins: [] };
-  }
-}
-
-function getAttendanceSentRecord(folderId: string, deviceId: string): string | null {
-  const key = `${folderId}:${deviceId}`;
-  const mem = sentAttendanceMemory.get(key);
-  if (mem) return mem;
-  try {
-    if (typeof localStorage !== 'undefined') {
-      return localStorage.getItem(`${ATTENDANCE_SENT_STORAGE_PREFIX}${key}`);
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-function setAttendanceSentRecord(folderId: string, deviceId: string, label: string): void {
-  const key = `${folderId}:${deviceId}`;
-  sentAttendanceMemory.set(key, label);
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(`${ATTENDANCE_SENT_STORAGE_PREFIX}${key}`, label);
-    }
-  } catch {
-    // ignore
-  }
-}
-
-export async function registerGuestAccessLogJoin(params: {
-  groupId?: string | null;
-  attendanceFolderId?: string | null;
-  accessLogFileId?: string | null;
-  deviceId: string;
-  name?: string;
-  email?: string;
-  accessToken?: string | null;
-}): Promise<{ updated: boolean; entry: GroupDeviceEntry; joins?: GroupDeviceEntry[] }> {
-  const nowIso = new Date().toISOString();
-  const normDeviceId = (params.deviceId || '').trim().toUpperCase() || 'DEV-LOCAL';
-  const cleanName = getFriendlyDeviceLabel(params.name, '');
-  const cleanEmail = (params.email || '').trim().toLowerCase() || undefined;
-  const entry: GroupDeviceEntry = {
-    deviceId: normDeviceId,
-    name: cleanName,
-    ...(cleanEmail ? { email: cleanEmail } : {}),
-    joinedAt: nowIso,
-    lastSeenAt: nowIso,
-  };
-
-  const cleanGroupId = (params.groupId || '').trim();
-  const cleanFolderId =
-    (params.attendanceFolderId || '').trim() ||
-    (cleanGroupId
-      ? publicGroupMemoryCache.get(cleanGroupId)?.snapshot.groupAccess?.attendanceFolderId?.trim() ||
-        snapshotMemoryCache.get(cleanGroupId)?.snapshot.groupAccess?.attendanceFolderId?.trim() ||
-        ''
-      : '');
-
-  if (!cleanGroupId || !cleanFolderId) {
-    return { updated: false, entry };
-  }
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return { updated: false, entry };
-  }
-
-  const prevSentName = getAttendanceSentRecord(cleanFolderId, normDeviceId);
-  if (prevSentName && (prevSentName === cleanName || cleanName === 'Integrante')) {
-    return { updated: true, entry };
-  }
-
-  const attendancePayload = {
-    format: 'atril-attendance-v1',
-    groupId: cleanGroupId,
-    deviceId: normDeviceId,
-    name: cleanName,
-    ...(cleanEmail ? { email: cleanEmail } : {}),
-    joinedAt: nowIso,
-    lastSeenAt: nowIso,
-  };
-
-  const { boundary, body } = buildMultipartBody(
-    {
-      name: `${normDeviceId}.json`,
-      mimeType: 'application/json',
-      parents: [cleanFolderId],
-      description: `${normDeviceId}|${cleanName}`,
-      appProperties: {
-        atrilType: 'group-attendance-entry',
-        atrilGroupId: cleanGroupId,
-        atrilDeviceId: normDeviceId,
-        atrilDeviceName: cleanName,
-        atrilJoinedAt: nowIso,
-        ...(cleanEmail ? { atrilDeviceEmail: cleanEmail } : {}),
-      },
-    },
-    JSON.stringify(attendancePayload)
-  );
-
-  const apiKey = getPublicDriveApiKey();
-  const hasToken = isUsableBearerToken(params.accessToken);
-  if (!hasToken && !apiKey) {
-    return { updated: false, entry };
-  }
-
-  try {
-    let res: Response | null = null;
-    if (hasToken) {
-      res = await fetch(`${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name`, {
-        method: 'POST',
-        mode: 'cors',
-        redirect: 'follow',
-        cache: 'no-store',
-        headers: {
-          Authorization: `Bearer ${params.accessToken!.trim()}`,
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-        },
-        body,
-      });
-    }
-
-    if ((!res || res.status === 401 || res.status === 403) && apiKey) {
-      res = await fetch(
-        `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name&key=${encodeURIComponent(apiKey)}`,
-        {
-          method: 'POST',
-          mode: 'cors',
-          redirect: 'follow',
-          cache: 'no-store',
-          headers: {
-            'Content-Type': `multipart/related; boundary=${boundary}`,
-          },
-          body,
-        }
-      );
-    }
-
-    if (!res?.ok) {
-      return { updated: false, entry };
-    }
-    setAttendanceSentRecord(cleanFolderId, normDeviceId, cleanName);
-    return { updated: true, entry };
-  } catch {
-    return { updated: false, entry };
-  }
+  return createGroupAttendanceFolder(accessToken, groupTitle);
 }
 
 export async function createRepertoireSpreadsheet(
@@ -1409,33 +871,32 @@ export async function createRepertoireSpreadsheet(
   const driveFileName = normalizeDriveJsonFileName(title);
   const fileType = inferWorkspaceType(driveFileName, snapshot);
 
-  let effectiveSnapshot = snapshot;
-  let resolvedAttendanceFolderId =
-    snapshot.groupAccess?.attendanceFolderId?.trim() || undefined;
-  const resolvedAccessLogFileId = snapshot.groupAccess?.accessLogFileId?.trim() || undefined;
+  let attendanceFolderId =
+    typeof snapshot.groupAccess?.attendanceFolderId === 'string' &&
+    snapshot.groupAccess.attendanceFolderId.trim()
+      ? snapshot.groupAccess.attendanceFolderId.trim()
+      : undefined;
 
-  if (fileType === 'group') {
-    if (!resolvedAttendanceFolderId) {
-      resolvedAttendanceFolderId = await createGroupAttendanceFolder(
-        accessToken,
-        driveFileName
-      );
-    }
-    effectiveSnapshot = {
-      ...snapshot,
-      groupAccess: {
-        ...(snapshot.groupAccess ?? {
-          restrictedToMembers: false,
-          members: [],
-          blockedEmails: [],
-          joinedDevices: [],
-        }),
-        ...(resolvedAttendanceFolderId ? { attendanceFolderId: resolvedAttendanceFolderId } : {}),
-        ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
-        blockedDevices: snapshot.groupAccess?.blockedDevices ?? [],
-      },
-    };
+  if (fileType === 'group' && !attendanceFolderId) {
+    attendanceFolderId = await createGroupAttendanceFolder(accessToken, driveFileName);
   }
+
+  const effectiveSnapshot: AtrilRepertoireSnapshot =
+    fileType === 'group'
+      ? {
+          ...snapshot,
+          groupAccess: {
+            ...(snapshot.groupAccess ?? {
+              restrictedToMembers: false,
+              members: [],
+              blockedEmails: [],
+              joinedDevices: [],
+            }),
+            ...(attendanceFolderId ? { attendanceFolderId } : {}),
+            blockedDevices: snapshot.groupAccess?.blockedDevices ?? [],
+          },
+        }
+      : snapshot;
 
   const payload = buildAtrilDriveJsonPayload({
     type: fileType,
@@ -1450,10 +911,6 @@ export async function createRepertoireSpreadsheet(
       appProperties: {
         atrilFormat: 'json-v1',
         atrilType: fileType,
-        ...(resolvedAttendanceFolderId
-          ? { atrilAttendanceFolderId: resolvedAttendanceFolderId }
-          : {}),
-        ...(resolvedAccessLogFileId ? { atrilAccessLogFileId: resolvedAccessLogFileId } : {}),
       },
     },
     JSON.stringify(payload)
@@ -1524,8 +981,7 @@ export async function createRepertoireSpreadsheet(
     id: realFileId,
     name: resolvedTitle,
     webViewLink: created.webViewLink ?? buildDriveFileViewUrl(realFileId),
-    ...(resolvedAttendanceFolderId ? { attendanceFolderId: resolvedAttendanceFolderId } : {}),
-    ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
+    ...(attendanceFolderId ? { attendanceFolderId } : {}),
   };
 }
 
@@ -1695,21 +1151,13 @@ export async function createGroupSpreadsheet(
 export async function trashDriveSpreadsheet(
   accessToken: string,
   fileId: string,
-  options?: { attendanceFolderId?: string; accessLogFileId?: string }
+  options?: { attendanceFolderId?: string | null }
 ): Promise<void> {
   const cleanId = fileId.trim();
-  const cachedAttendanceFolderId =
-    options?.attendanceFolderId?.trim() ||
-    snapshotMemoryCache.get(cleanId)?.snapshot.groupAccess?.attendanceFolderId?.trim() ||
-    configAccessMemoryCache.get(cleanId)?.groupAccess?.attendanceFolderId?.trim();
-  const cachedAccessLogId =
-    options?.accessLogFileId?.trim() ||
-    snapshotMemoryCache.get(cleanId)?.snapshot.groupAccess?.accessLogFileId?.trim() ||
-    configAccessMemoryCache.get(cleanId)?.groupAccess?.accessLogFileId?.trim();
   invalidateSpreadsheetCache(cleanId);
   verifiedPublicAnyoneGroupIds.delete(cleanId);
 
-  // Single direct Drive PATCH to mark as deleted and move to Drive Trash (no slow GET/PATCH pre-steps)
+  // Single direct Drive PATCH to mark as deleted and move to Drive Trash
   const res = await googleFetch(
     `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}`,
     accessToken,
@@ -1725,34 +1173,11 @@ export async function trashDriveSpreadsheet(
       }),
     }
   );
-  if (cachedAttendanceFolderId && cachedAttendanceFolderId !== cleanId) {
-    void googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(cachedAttendanceFolderId)}`,
-      accessToken,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ trashed: true }),
-      }
-    ).catch(() => {});
-  }
-  if (cachedAccessLogId && cachedAccessLogId !== cleanId && cachedAccessLogId !== cachedAttendanceFolderId) {
-    void googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(cachedAccessLogId)}`,
-      accessToken,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ trashed: true }),
-      }
-    ).catch(() => {});
-  }
-  if (res.status === 404 || res.status === 410) {
-    return;
-  }
-  if (!res.ok) {
-    if (res.status === 401) {
+  if (res.status !== 404 && res.status !== 410 && !res.ok) {
+    if (res.status === 401 || res.status === 403) {
       throw new GoogleWorkspaceError(
         'No se pudo confirmar la conexión con Google Drive para eliminar el grupo.',
-        401
+        res.status
       );
     }
     const errText = await res.text();
@@ -1760,6 +1185,25 @@ export async function trashDriveSpreadsheet(
       `No se pudo eliminar el grupo en Google Drive: ${errText}`,
       res.status
     );
+  }
+
+  const cleanFolderId = (options?.attendanceFolderId || '').trim();
+  if (cleanFolderId && cleanFolderId !== cleanId) {
+    await googleFetch(
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanFolderId)}`,
+      accessToken,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          trashed: true,
+          appProperties: {
+            atrilDeleted: 'true',
+            atrilStatus: 'DELETED',
+          },
+          description: 'ATRIL_ATTENDANCE_DELETED',
+        }),
+      }
+    ).catch(() => {});
   }
 }
 
@@ -1881,11 +1325,9 @@ export async function regenerateGroupDriveFile(params: {
   const safeName = formatGroupDisplayName(params.groupName) || 'MI BANDA';
   const title = `Grupo: ${safeName}.json`;
   const cleanOldId = params.oldFileId.trim();
-  const oldAttendanceFolderId = params.snapshot.groupAccess?.attendanceFolderId;
-  const oldAccessLogFileId = params.snapshot.groupAccess?.accessLogFileId;
 
   const {
-    attendanceFolderId: _discardOldFolderId,
+    attendanceFolderId: oldFolderId,
     accessLogFileId: _discardOldLogId,
     ...restGroupAccess
   } = params.snapshot.groupAccess ?? {
@@ -1915,8 +1357,7 @@ export async function regenerateGroupDriveFile(params: {
 
   if (cleanOldId && cleanOldId !== created.id) {
     await trashDriveSpreadsheet(params.accessToken, cleanOldId, {
-      attendanceFolderId: oldAttendanceFolderId,
-      accessLogFileId: oldAccessLogFileId,
+      attendanceFolderId: oldFolderId,
     }).catch(() => {});
   }
 
@@ -2180,10 +1621,12 @@ export async function saveSpreadsheetSnapshot(
   );
 
   if (!patchRes.ok) {
-    if (patchRes.status === 401) {
+    if (patchRes.status === 401 || patchRes.status === 403) {
       throw new GoogleWorkspaceError(
-        'No se pudo guardar en Google Drive en este momento.',
-        401
+        patchRes.status === 403
+          ? 'Tu sesión de Google Drive expiró o perdió permisos de escritura (403). Reconecta tu cuenta para guardar los cambios.'
+          : 'No se pudo guardar en Google Drive en este momento (401).',
+        patchRes.status
       );
     }
     if (patchRes.status === 404 || patchRes.status === 410) {
@@ -2392,10 +1835,12 @@ export async function saveGroupAccessConfigToSheet(
   );
 
   if (!patchRes.ok) {
-    if (patchRes.status === 401) {
+    if (patchRes.status === 401 || patchRes.status === 403) {
       throw new GoogleWorkspaceError(
-        'No se pudo respaldar el acceso en Google Drive en este momento.',
-        401
+        patchRes.status === 403
+          ? 'Tu sesión de Google Drive expiró o perdió permisos de escritura (403). Reconecta tu cuenta para continuar.'
+          : 'No se pudo respaldar el acceso en Google Drive en este momento (401).',
+        patchRes.status
       );
     }
     if (patchRes.status === 404 || patchRes.status === 410) {
@@ -2798,6 +2243,404 @@ export async function loadPublicGroupSpreadsheet(
   } finally {
     if (inFlightPublicGroupReads.get(cleanId) === fetchTask) {
       inFlightPublicGroupReads.delete(cleanId);
+    }
+  }
+}
+
+const DRIVE_ATTENDANCE_SENT_PREFIX = 'atril_drive_att_sent_v1:';
+const DRIVE_ATTENDANCE_FILE_ID_PREFIX = 'atril_drive_att_file_v1:';
+const sentDriveAttendanceMemory = new Map<string, string>();
+const cachedDriveAttendanceFileIdMemory = new Map<string, string>();
+const firstDriveAttendanceJoinedMemory = new Map<string, string>();
+
+export function resetDriveAttendanceCacheForTests(): void {
+  sentDriveAttendanceMemory.clear();
+  cachedDriveAttendanceFileIdMemory.clear();
+  firstDriveAttendanceJoinedMemory.clear();
+}
+
+function readAttendanceMetaFromDescription(rawDesc?: string | null): {
+  name?: string;
+  browser?: string;
+  email?: string;
+  joinedAt?: string;
+  lastSeenAt?: string;
+} | null {
+  if (typeof rawDesc !== 'string' || !rawDesc.startsWith('ATRIL_ATT:')) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawDesc.slice('ATRIL_ATT:'.length)) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      name: typeof parsed.n === 'string' ? parsed.n : undefined,
+      browser: typeof parsed.b === 'string' ? parsed.b : undefined,
+      email: typeof parsed.e === 'string' ? parsed.e : undefined,
+      joinedAt: typeof parsed.j === 'string' ? parsed.j : undefined,
+      lastSeenAt: typeof parsed.l === 'string' ? parsed.l : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function registerGuestDriveAttendance(params: {
+  accessToken: string;
+  attendanceFolderId: string;
+  deviceId: string;
+  name?: string | null;
+  email?: string | null;
+  userAgent?: string;
+  forceRefresh?: boolean;
+}): Promise<GroupDeviceEntry | null> {
+  const folderId = params.attendanceFolderId.trim();
+  const cleanDevId = params.deviceId.trim().toUpperCase();
+  if (!folderId || !cleanDevId || !isUsableBearerToken(params.accessToken)) {
+    return null;
+  }
+
+  const label = resolveGuestDisplayLabel(params.name, params.userAgent);
+  const cleanEmail = (params.email || '').trim().toLowerCase() || undefined;
+  const dedupeKey = `${folderId}:${cleanDevId}`;
+  const dedupeSignature = `${label.name}|${label.browser}|${cleanEmail || ''}`;
+
+  if (!params.forceRefresh) {
+    if (sentDriveAttendanceMemory.get(dedupeKey) === dedupeSignature) {
+      return null;
+    }
+    try {
+      if (
+        typeof sessionStorage !== 'undefined' &&
+        sessionStorage.getItem(`${DRIVE_ATTENDANCE_SENT_PREFIX}${dedupeKey}`) === dedupeSignature
+      ) {
+        sentDriveAttendanceMemory.set(dedupeKey, dedupeSignature);
+        return null;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const joinedAt = firstDriveAttendanceJoinedMemory.get(dedupeKey) || nowIso;
+  firstDriveAttendanceJoinedMemory.set(dedupeKey, joinedAt);
+
+  const fileName = `${cleanDevId}.json`;
+  const fileCacheKey = `${DRIVE_ATTENDANCE_FILE_ID_PREFIX}${dedupeKey}`;
+
+  let existingFileId = cachedDriveAttendanceFileIdMemory.get(dedupeKey) || '';
+  if (!existingFileId) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        existingFileId = (localStorage.getItem(fileCacheKey) || '').trim();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!existingFileId) {
+    const query = encodeURIComponent(
+      `'${folderId}' in parents and name = '${fileName}' and trashed = false`
+    );
+    const searchRes = await googleFetch(
+      `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,createdTime,description)&orderBy=modifiedTime desc`,
+      params.accessToken
+    );
+    if (searchRes.status === 401 || searchRes.status === 403) {
+      throw new GoogleWorkspaceError(
+        'Tu sesión de Google expiró o perdió permisos para registrar asistencia en el grupo.',
+        searchRes.status
+      );
+    }
+    if (searchRes.ok) {
+      const searchData = (await searchRes.json().catch(() => null)) as {
+        files?: Array<{ id?: string; createdTime?: string; description?: string }>;
+      } | null;
+      const hit = searchData?.files?.find((f) => typeof f.id === 'string' && f.id.trim());
+      if (hit?.id) {
+        existingFileId = hit.id.trim();
+        const descMeta = readAttendanceMetaFromDescription(hit.description);
+        if (descMeta?.joinedAt) {
+          firstDriveAttendanceJoinedMemory.set(dedupeKey, descMeta.joinedAt);
+        } else if (hit.createdTime) {
+          firstDriveAttendanceJoinedMemory.set(dedupeKey, hit.createdTime);
+        }
+      }
+    }
+  }
+
+  const effectiveJoinedAt = firstDriveAttendanceJoinedMemory.get(dedupeKey) || joinedAt;
+  const entry: GroupDeviceEntry = {
+    deviceId: cleanDevId,
+    name: label.name,
+    browser: label.browser,
+    ...(cleanEmail ? { email: cleanEmail } : {}),
+    joinedAt: effectiveJoinedAt,
+    lastSeenAt: nowIso,
+  };
+
+  const compactDescription = `ATRIL_ATT:${JSON.stringify({
+    n: entry.name,
+    b: entry.browser,
+    ...(entry.email ? { e: entry.email } : {}),
+    j: entry.joinedAt,
+    l: entry.lastSeenAt,
+  })}`.slice(0, 900);
+
+  const jsonContent = JSON.stringify(entry);
+
+  const persistFileId = (fid: string) => {
+    cachedDriveAttendanceFileIdMemory.set(dedupeKey, fid);
+    sentDriveAttendanceMemory.set(dedupeKey, dedupeSignature);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(fileCacheKey, fid);
+      }
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(`${DRIVE_ATTENDANCE_SENT_PREFIX}${dedupeKey}`, dedupeSignature);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  if (existingFileId) {
+    const { boundary, body } = buildMultipartBody(
+      {
+        name: fileName,
+        mimeType: 'application/json',
+        description: compactDescription,
+      },
+      jsonContent
+    );
+    const patchRes = await googleFetch(
+      `${DRIVE_UPLOAD_API}/${encodeURIComponent(existingFileId)}?uploadType=multipart&fields=id,name`,
+      params.accessToken,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body,
+      }
+    );
+    if (patchRes.ok) {
+      persistFileId(existingFileId);
+      return entry;
+    }
+    if (patchRes.status === 401) {
+      throw new GoogleWorkspaceError(
+        'Tu sesión de Google expiró al actualizar tu registro en el grupo.',
+        401
+      );
+    }
+    // File may have been deleted/unlinked by the director -> clear stale cache and recreate if permitted
+    cachedDriveAttendanceFileIdMemory.delete(dedupeKey);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem(fileCacheKey);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const { boundary, body } = buildMultipartBody(
+    {
+      name: fileName,
+      mimeType: 'application/json',
+      parents: [folderId],
+      description: compactDescription,
+      appProperties: {
+        atrilFormat: 'attendance-v1',
+        atrilType: 'group-attendance-entry',
+      },
+    },
+    jsonContent
+  );
+
+  const createRes = await googleFetch(
+    `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name`,
+    params.accessToken,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body,
+    }
+  );
+  if (!createRes.ok) {
+    if (createRes.status === 401 || createRes.status === 403) {
+      const errText = await createRes.text().catch(() => '');
+      throw new GoogleWorkspaceError(
+        errText || 'No se pudo registrar tu acceso en la carpeta de asistencia de Drive.',
+        createRes.status
+      );
+    }
+    return null;
+  }
+  const created = (await createRes.json().catch(() => null)) as { id?: string } | null;
+  if (created?.id) {
+    persistFileId(created.id.trim());
+  }
+  return entry;
+}
+
+export async function listGroupAttendanceFolderEntries(
+  accessToken: string,
+  attendanceFolderId: string
+): Promise<GroupDeviceEntry[]> {
+  const folderId = attendanceFolderId.trim();
+  if (!folderId || !isUsableBearerToken(accessToken)) return [];
+
+  const query = encodeURIComponent(
+    `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`
+  );
+  const res = await googleFetch(
+    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,createdTime,modifiedTime,description,trashed)&orderBy=modifiedTime desc`,
+    accessToken
+  );
+
+  if (res.status === 401 || res.status === 403) {
+    throw new GoogleWorkspaceError(
+      'Tu sesión de Google Drive expiró o perdió permisos para listar la asistencia.',
+      res.status
+    );
+  }
+  if (!res.ok) {
+    return [];
+  }
+
+  const data = (await res.json().catch(() => null)) as {
+    files?: Array<{
+      id?: string;
+      name?: string;
+      createdTime?: string;
+      modifiedTime?: string;
+      description?: string;
+      trashed?: boolean;
+    }>;
+  } | null;
+
+  const files = (data?.files ?? []).filter((f) => Boolean(f.id) && !f.trashed);
+  const rawEntries: GroupDeviceEntry[] = [];
+
+  for (const file of files) {
+    const fileId = (file.id || '').trim();
+    if (!fileId) continue;
+
+    const idFromName = (file.name || '').replace(/\.json$/i, '').trim().toUpperCase();
+    const descMeta = readAttendanceMetaFromDescription(file.description);
+
+    let mediaJson: Partial<GroupDeviceEntry> | null = null;
+    try {
+      const mediaRes = await googleFetch(
+        `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media`,
+        accessToken
+      );
+      if (mediaRes.ok) {
+        const parsed = (await mediaRes.json().catch(() => null)) as Partial<GroupDeviceEntry> | null;
+        if (parsed && typeof parsed === 'object') {
+          mediaJson = parsed;
+        }
+      }
+    } catch {
+      // Fallback gracefully to Drive metadata / description when alt=media is unavailable
+    }
+
+    const deviceId = (
+      (typeof mediaJson?.deviceId === 'string' && mediaJson.deviceId.trim()) ||
+      idFromName
+    )
+      .trim()
+      .toUpperCase();
+    if (!deviceId) continue;
+
+    const joinedAt =
+      (typeof mediaJson?.joinedAt === 'string' && mediaJson.joinedAt.trim()) ||
+      descMeta?.joinedAt ||
+      file.createdTime ||
+      file.modifiedTime ||
+      new Date().toISOString();
+    const lastSeenAt =
+      (typeof mediaJson?.lastSeenAt === 'string' && mediaJson.lastSeenAt.trim()) ||
+      descMeta?.lastSeenAt ||
+      file.modifiedTime ||
+      joinedAt;
+
+    const rawName =
+      (typeof mediaJson?.name === 'string' && mediaJson.name.trim()) ||
+      descMeta?.name ||
+      '';
+    const rawBrowser =
+      (typeof mediaJson?.browser === 'string' && mediaJson.browser.trim()) ||
+      descMeta?.browser ||
+      undefined;
+    const rawEmail =
+      (typeof mediaJson?.email === 'string' && mediaJson.email.trim()) ||
+      descMeta?.email ||
+      undefined;
+
+    rawEntries.push({
+      deviceId,
+      name: rawName && !/^DEV-/i.test(rawName) ? rawName : rawBrowser || 'Integrante',
+      ...(rawBrowser ? { browser: rawBrowser } : {}),
+      ...(rawEmail ? { email: rawEmail } : {}),
+      joinedAt,
+      lastSeenAt,
+    });
+  }
+
+  return normalizeDeviceEntryList(rawEntries);
+}
+
+export async function trashAttendanceFolderDeviceEntries(
+  accessToken: string,
+  attendanceFolderId: string,
+  targetDeviceId: string
+): Promise<void> {
+  const folderId = attendanceFolderId.trim();
+  const cleanDevId = targetDeviceId.trim().toUpperCase();
+  if (!folderId || !cleanDevId || !isUsableBearerToken(accessToken)) return;
+
+  const expectedName = `${cleanDevId}.json`;
+  const query = encodeURIComponent(
+    `'${folderId}' in parents and name = '${expectedName}' and trashed = false`
+  );
+  const res = await googleFetch(
+    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name)`,
+    accessToken
+  );
+  if (!res.ok) return;
+
+  const data = (await res.json().catch(() => null)) as {
+    files?: Array<{ id?: string; name?: string }>;
+  } | null;
+
+  for (const file of data?.files ?? []) {
+    const fileId = (file.id || '').trim();
+    if (!fileId) continue;
+    const trashRes = await googleFetch(
+      `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}`,
+      accessToken,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ trashed: true }),
+      }
+    ).catch(() => null);
+
+    // If the guest owns the file, folder owner cannot trash it directly (403); remove it from the folder instead
+    if (!trashRes || (!trashRes.ok && trashRes.status !== 404)) {
+      await googleFetch(
+        `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?removeParents=${encodeURIComponent(folderId)}`,
+        accessToken,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({}),
+        }
+      ).catch(() => {});
     }
   }
 }

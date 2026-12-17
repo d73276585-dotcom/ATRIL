@@ -5,6 +5,8 @@ interface GoogleConnectScreenProps {
   isConnecting: boolean;
   errorMsg: string | null;
   lockedEmail?: string | null;
+  isGuestGroupJoin?: boolean;
+  pendingGroupName?: string | null;
   isDark: boolean;
   onToggleTheme: () => void;
   onSignIn: () => void;
@@ -15,11 +17,23 @@ export function GoogleConnectScreen({
   isConnecting,
   errorMsg,
   lockedEmail,
+  isGuestGroupJoin = false,
+  pendingGroupName,
   isDark,
   onToggleTheme,
   onSignIn,
   onOpenPrivacy,
 }: GoogleConnectScreenProps) {
+  const cleanPendingGroup = (pendingGroupName || '').trim();
+  const titleText = isGuestGroupJoin && cleanPendingGroup ? `Unirse a ${cleanPendingGroup}` : 'ATRIL';
+  const descriptionText = isGuestGroupJoin
+    ? lockedEmail
+      ? `Inicia sesión rápido con Google (${lockedEmail}) para verificar tu acceso, registrar tu asistencia en el grupo y abrir el repertorio.`
+      : 'Inicia sesión rápido con Google para registrar tu asistencia con tu nombre real y abrir el repertorio del grupo.'
+    : lockedEmail
+      ? `Este dispositivo está vinculado exclusivamente a la cuenta ${lockedEmail}. No se permite cambiar de cuenta de Google en este equipo.`
+      : 'Inicia sesión con tu cuenta de Google para generar tu código de dispositivo (ATR-...), activar este equipo y sincronizar tus repertorios en tu Google Drive.';
+
   return (
     <div className="min-h-[100dvh] bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-4 sm:p-6 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] transition-colors">
       <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-xl text-center relative">
@@ -35,17 +49,19 @@ export function GoogleConnectScreen({
         <AtrilBrandIcon alt="ATRIL" className="mx-auto h-14 w-14 rounded-2xl shadow-lg" />
 
         <h1 className="mt-4 text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-          ATRIL
+          {titleText}
         </h1>
         <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-          {lockedEmail
-            ? `Este dispositivo está vinculado exclusivamente a la cuenta ${lockedEmail}. No se permite cambiar de cuenta de Google en este equipo.`
-            : 'Inicia sesión con tu cuenta de Google para generar tu código de dispositivo (ATR-...), activar este equipo y sincronizar tus repertorios en tu Google Drive.'}
+          {descriptionText}
         </p>
 
         <div className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/60 px-3 py-1.5 text-[11px] font-bold text-blue-700 dark:text-blue-300">
           <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-          <span>1 Activación por Equipo · 1 Cuenta Fija</span>
+          <span>
+            {isGuestGroupJoin
+              ? 'Acceso de Integrante · Solo Lectura'
+              : '1 Activación por Equipo · 1 Cuenta Fija'}
+          </span>
         </div>
 
         {errorMsg && (
@@ -60,6 +76,7 @@ export function GoogleConnectScreen({
         <div className="mt-7 flex flex-col items-center gap-3">
           <button
             type="button"
+            data-testid="google-continue-btn"
             disabled={isConnecting}
             onClick={onSignIn}
             className="gsi-material-button"
@@ -93,7 +110,11 @@ export function GoogleConnectScreen({
                 </svg>
               </div>
               <span className="gsi-material-button-contents">
-                {isConnecting ? 'Conectando...' : 'Sign in with Google'}
+                {isConnecting
+                  ? 'Conectando...'
+                  : isGuestGroupJoin
+                    ? 'Continuar con Google'
+                    : 'Sign in with Google'}
               </span>
             </div>
           </button>

@@ -445,7 +445,8 @@ export function ShareGroupModal({
                       </span>
                       <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate">
                         <Smartphone className="h-3 w-3 shrink-0" />
-                        <span>
+                        <span className="truncate">
+                          {dev.browser && dev.browser !== dev.name ? `${dev.browser} • ` : ''}
                           {dev.lastSeenAt
                             ? `Ingresó • ${formatShortDate(dev.lastSeenAt)}`
                             : 'Integrante conectado'}
