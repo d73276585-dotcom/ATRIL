@@ -260,4 +260,74 @@ test('reconcileAtrilSnapshots keeps blockedDevices while reconciling concurrent 
   assert.equal(mergedSave.needsCloudPush, true);
 });
 
+test('reconcileAtrilSnapshots 3-way merges approvedDevices and removes locally blocked members', () => {
+  const approved1 = {
+    deviceId: 'DEV-M1',
+    name: 'Mario',
+    email: 'mario@banda.com',
+    status: 'approved' as const,
+    joinedAt: '2026-12-10T08:00:00Z',
+    lastSeenAt: '2026-12-10T08:05:00Z',
+  };
+  const approved2 = {
+    deviceId: 'DEV-M2',
+    name: 'Elena',
+    email: 'elena@banda.com',
+    status: 'approved' as const,
+    joinedAt: '2026-12-10T08:10:00Z',
+    lastSeenAt: '2026-12-10T08:15:00Z',
+  };
+  const base: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1')]),
+    groupAccess: {
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: [],
+      joinedDevices: [approved1],
+      approvedDevices: [approved1],
+      blockedDevices: [],
+    },
+  };
+  // Local blocks DEV-M1 while approving DEV-M2
+  const local: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1')]),
+    groupAccess: {
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: ['mario@banda.com'],
+      joinedDevices: [approved2],
+      approvedDevices: [approved2],
+      blockedDevices: [{ ...approved1 }],
+    },
+  };
+  const cloud: AtrilRepertoireSnapshot = {
+    ...makeSnapshot([makeSong('1')]),
+    groupAccess: {
+      restrictedToMembers: false,
+      members: [],
+      blockedEmails: [],
+      joinedDevices: [approved1],
+      approvedDevices: [approved1],
+      blockedDevices: [],
+    },
+  };
+
+  const res = reconcileAtrilSnapshots({
+    base,
+    local,
+    cloud,
+    hasLocalPendingChanges: true,
+  });
+
+  assert.deepEqual(
+    (res.merged.groupAccess?.approvedDevices || []).map((d) => d.deviceId),
+    ['DEV-M2']
+  );
+  assert.deepEqual(
+    (res.merged.groupAccess?.blockedDevices || []).map((d) => d.deviceId),
+    ['DEV-M1']
+  );
+});
+
+
 

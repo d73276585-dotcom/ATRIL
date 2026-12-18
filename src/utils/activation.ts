@@ -702,6 +702,56 @@ export function checkGroupMemberAccess(
   return { allowed: true };
 }
 
+export function checkGroupJoinRequestStatus(
+  groupAccess:
+    | {
+        restrictedToMembers?: boolean;
+        members?: Array<{ email: string }>;
+        blockedEmails?: string[];
+        approvedDevices?: Array<{ deviceId: string; email?: string }>;
+        blockedDevices?: Array<{ deviceId: string }>;
+      }
+    | undefined,
+  userEmail: string | null | undefined,
+  deviceId?: string | null
+): { status: 'approved' | 'pending' | 'blocked'; reason?: string } {
+  const memberCheck = checkGroupMemberAccess(groupAccess, userEmail, deviceId);
+  if (!memberCheck.allowed) {
+    return { status: 'blocked', reason: memberCheck.reason };
+  }
+
+  const normDevice = (deviceId || '').trim().toUpperCase();
+  const normEmail = (userEmail || '').trim().toLowerCase();
+
+  if (groupAccess?.restrictedToMembers && normEmail) {
+    const allowedSet = new Set(
+      (groupAccess.members || []).map((m) => m.email.trim().toLowerCase()).filter(Boolean)
+    );
+    if (allowedSet.has(normEmail)) {
+      return { status: 'approved' };
+    }
+  }
+
+  const approvedList = groupAccess?.approvedDevices || [];
+  const isApproved = approvedList.some((d) => {
+    const dId = (d.deviceId || '').trim().toUpperCase();
+    const dEmail = (d.email || '').trim().toLowerCase();
+    if (normDevice && dId && dId === normDevice) return true;
+    if (normEmail && dEmail && dEmail === normEmail) return true;
+    return false;
+  });
+
+  if (isApproved) {
+    return { status: 'approved' };
+  }
+
+  return {
+    status: 'pending',
+    reason:
+      'Tu solicitud de ingreso fue enviada al director. Espera a que acepte tu acceso para ver el repertorio.',
+  };
+}
+
 export function formatShortPersonName(fullName?: string | null): string {
   const cleaned = (fullName || '').trim().replace(/\s+/g, ' ');
   if (!cleaned) return '';
@@ -963,6 +1013,9 @@ export function mergeJoinedDeviceLists(
       const joinedAt = (raw.joinedAt || '').trim() || new Date().toISOString();
       const lastSeenAt = (raw.lastSeenAt || '').trim() || joinedAt;
 
+      const rawStatus =
+        raw.status === 'approved' || raw.status === 'pending' ? raw.status : undefined;
+
       const existing = byDeviceId.get(normId);
       if (!existing) {
         byDeviceId.set(normId, {
@@ -970,6 +1023,7 @@ export function mergeJoinedDeviceLists(
           name: cleanName,
           ...(cleanBrowser ? { browser: cleanBrowser } : {}),
           ...(normEmail ? { email: normEmail } : {}),
+          ...(rawStatus ? { status: rawStatus } : {}),
           joinedAt,
           lastSeenAt,
         });
@@ -992,11 +1046,16 @@ export function mergeJoinedDeviceLists(
           latestSeen === lastSeenAt && cleanBrowser
             ? cleanBrowser
             : existing.browser || cleanBrowser;
+        const chosenStatus =
+          existing.status === 'approved' || rawStatus === 'approved'
+            ? 'approved'
+            : rawStatus || existing.status;
         byDeviceId.set(normId, {
           deviceId: normId,
           name: chosenName,
           ...(chosenBrowser ? { browser: chosenBrowser } : {}),
           ...(normEmail || existing.email ? { email: normEmail || existing.email } : {}),
+          ...(chosenStatus ? { status: chosenStatus } : {}),
           joinedAt: earliestJoined,
           lastSeenAt: latestSeen,
         });
@@ -1007,6 +1066,64 @@ export function mergeJoinedDeviceLists(
   return Array.from(byDeviceId.values()).sort((a, b) =>
     b.lastSeenAt.localeCompare(a.lastSeenAt)
   );
+}
+
+export function partitionGroupAccessEntries(params: {
+  joinedDevices?: ReadonlyArray<GroupDeviceEntry>;
+  approvedDevices?: ReadonlyArray<GroupDeviceEntry>;
+  blockedDevices?: ReadonlyArray<GroupDeviceEntry>;
+  blockedEmails?: ReadonlyArray<string>;
+  ownerEmail?: string | null;
+  ownerDeviceId?: string | null;
+}): {
+  pending: GroupDeviceEntry[];
+  approved: GroupDeviceEntry[];
+} {
+  const cleanApprovedBase = excludeOwnerEntriesFromJoinedDevices(
+    mergeJoinedDeviceLists(
+      [params.approvedDevices],
+      params.blockedDevices,
+      params.blockedEmails
+    ),
+    {
+      ownerEmail: params.ownerEmail,
+      ownerDeviceId: params.ownerDeviceId,
+    }
+  );
+  const approvedIdSet = new Set(cleanApprovedBase.map((d) => d.deviceId.toUpperCase()));
+  const approvedEmailSet = new Set(
+    cleanApprovedBase.map((d) => (d.email || '').trim().toLowerCase()).filter(Boolean)
+  );
+
+  const cleanJoined = excludeOwnerEntriesFromJoinedDevices(
+    mergeJoinedDeviceLists(
+      [params.joinedDevices, params.approvedDevices],
+      params.blockedDevices,
+      params.blockedEmails
+    ),
+    {
+      ownerEmail: params.ownerEmail,
+      ownerDeviceId: params.ownerDeviceId,
+    }
+  );
+
+  const approved: GroupDeviceEntry[] = [];
+  const pending: GroupDeviceEntry[] = [];
+
+  for (const entry of cleanJoined) {
+    const devId = entry.deviceId.toUpperCase();
+    const email = (entry.email || '').trim().toLowerCase();
+    const isApproved =
+      approvedIdSet.has(devId) ||
+      (email ? approvedEmailSet.has(email) : false);
+    if (isApproved) {
+      approved.push({ ...entry, status: 'approved' });
+    } else {
+      pending.push({ ...entry, status: 'pending' });
+    }
+  }
+
+  return { pending, approved };
 }
 
 export function upsertJoinedDeviceEntry(

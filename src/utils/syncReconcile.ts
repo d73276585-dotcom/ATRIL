@@ -229,6 +229,46 @@ function mergeGroupAccess(
     }
   }
 
+  const baseApprovedMap = new Map<string, GroupDeviceEntry>();
+  for (const d of baseAccess?.approvedDevices || []) {
+    baseApprovedMap.set(d.deviceId.toUpperCase(), d);
+  }
+  const localApprovedMap = new Map<string, GroupDeviceEntry>();
+  for (const d of localAccess?.approvedDevices || []) {
+    localApprovedMap.set(d.deviceId.toUpperCase(), d);
+  }
+  const cloudApprovedMap = new Map<string, GroupDeviceEntry>();
+  for (const d of cloudAccess?.approvedDevices || []) {
+    cloudApprovedMap.set(d.deviceId.toUpperCase(), d);
+  }
+  const allApprovedKeys = new Set([
+    ...localApprovedMap.keys(),
+    ...cloudApprovedMap.keys(),
+  ]);
+  const approvedDevices: GroupDeviceEntry[] = [];
+  for (const key of allApprovedKeys) {
+    if (blockedDevSet.has(key)) continue;
+    const inBase = baseApprovedMap.has(key);
+    const inLocal = localApprovedMap.get(key);
+    const inCloud = cloudApprovedMap.get(key);
+    const candidate =
+      inLocal && inCloud
+        ? inLocal
+        : inLocal && !inCloud
+          ? !inBase
+            ? inLocal
+            : undefined
+          : inCloud && !inLocal
+            ? !inBase
+              ? inCloud
+              : undefined
+            : undefined;
+    if (!candidate) continue;
+    const cleanEmail = (candidate.email || '').trim().toLowerCase();
+    if (cleanEmail && blockedEmailsSet.has(cleanEmail)) continue;
+    approvedDevices.push({ ...candidate, deviceId: key, status: 'approved' });
+  }
+
   const joinedMap = new Map<string, GroupDeviceEntry>();
   for (const d of [...(cloudAccess?.joinedDevices || []), ...(localAccess?.joinedDevices || [])]) {
     if (!d?.deviceId) continue;
@@ -289,6 +329,7 @@ function mergeGroupAccess(
         ? localAccess?.members || []
         : cloudAccess?.members || [],
     blockedEmails: Array.from(blockedEmailsSet),
+    ...(approvedDevices.length > 0 ? { approvedDevices } : {}),
     joinedDevices: Array.from(joinedMap.values()),
     blockedDevices,
   };

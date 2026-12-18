@@ -10,6 +10,8 @@ import {
   encodeGroupShareToken,
   decodeGroupShareToken,
   checkGroupMemberAccess,
+  checkGroupJoinRequestStatus,
+  partitionGroupAccessEntries,
   formatShortPersonName,
   getGlobalSingerStorageKey,
   clearWorkspaceSingersLocalStorage,
@@ -653,4 +655,114 @@ test('getFriendlyDeviceLabel returns friendly member/device names and never expo
   assert.equal(getFriendlyDeviceLabel('', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)'), 'Equipo Mac');
   assert.equal(getFriendlyDeviceLabel('', ''), 'Integrante');
 });
+
+test('checkGroupJoinRequestStatus distinguishes pending, approved, and blocked devices without relying on license sheets', () => {
+  const accessConfig = {
+    restrictedToMembers: false,
+    approvedDevices: [
+      {
+        deviceId: 'DEV-APPROVED-1',
+        name: 'Carlos Mendoza',
+        email: 'carlos@banda.com',
+        status: 'approved' as const,
+        joinedAt: '2026-12-10T10:00:00Z',
+        lastSeenAt: '2026-12-10T10:05:00Z',
+      },
+    ],
+    blockedDevices: [
+      {
+        deviceId: 'DEV-BLOCKED-9',
+        name: 'Pedro Sax',
+        email: 'pedro@banda.com',
+        joinedAt: '2026-12-10T09:00:00Z',
+        lastSeenAt: '2026-12-10T09:05:00Z',
+      },
+    ],
+    blockedEmails: ['pedro@banda.com'],
+  };
+
+  assert.equal(
+    checkGroupJoinRequestStatus(accessConfig, 'nuevo@banda.com', 'DEV-NEW-1').status,
+    'pending'
+  );
+  assert.equal(
+    checkGroupJoinRequestStatus(accessConfig, 'carlos@banda.com', 'DEV-APPROVED-1').status,
+    'approved'
+  );
+  assert.equal(
+    checkGroupJoinRequestStatus(accessConfig, 'carlos@banda.com', 'DEV-OTHER-PHONE').status,
+    'approved'
+  );
+  const blocked = checkGroupJoinRequestStatus(accessConfig, 'pedro@banda.com', 'DEV-BLOCKED-9');
+  assert.equal(blocked.status, 'blocked');
+});
+
+test('partitionGroupAccessEntries separates pending requests, approved members, and excludes owner & blocked entries', () => {
+  const { pending, approved } = partitionGroupAccessEntries({
+    joinedDevices: [
+      {
+        deviceId: 'DEV-OWNER',
+        name: 'Director',
+        email: 'director@banda.com',
+        joinedAt: '2026-12-10T08:00:00Z',
+        lastSeenAt: '2026-12-10T08:05:00Z',
+      },
+      {
+        deviceId: 'DEV-PEND-1',
+        name: 'Lucia Trumpet',
+        email: 'lucia@banda.com',
+        status: 'pending',
+        joinedAt: '2026-12-10T09:00:00Z',
+        lastSeenAt: '2026-12-10T09:10:00Z',
+      },
+      {
+        deviceId: 'DEV-APP-1',
+        name: 'Carlos Trombon',
+        email: 'carlos@banda.com',
+        status: 'pending',
+        joinedAt: '2026-12-10T09:00:00Z',
+        lastSeenAt: '2026-12-10T09:20:00Z',
+      },
+      {
+        deviceId: 'DEV-BLK-1',
+        name: 'Vetado',
+        email: 'vetado@banda.com',
+        joinedAt: '2026-12-10T09:00:00Z',
+        lastSeenAt: '2026-12-10T09:30:00Z',
+      },
+    ],
+    approvedDevices: [
+      {
+        deviceId: 'DEV-APP-1',
+        name: 'Carlos Trombon',
+        email: 'carlos@banda.com',
+        status: 'approved',
+        joinedAt: '2026-12-10T09:00:00Z',
+        lastSeenAt: '2026-12-10T09:25:00Z',
+      },
+    ],
+    blockedDevices: [
+      {
+        deviceId: 'DEV-BLK-1',
+        name: 'Vetado',
+        email: 'vetado@banda.com',
+        joinedAt: '2026-12-10T09:00:00Z',
+        lastSeenAt: '2026-12-10T09:30:00Z',
+      },
+    ],
+    blockedEmails: ['vetado@banda.com'],
+    ownerEmail: 'director@banda.com',
+    ownerDeviceId: 'DEV-OWNER',
+  });
+
+  assert.deepEqual(
+    pending.map((d) => ({ id: d.deviceId, status: d.status })),
+    [{ id: 'DEV-PEND-1', status: 'pending' }]
+  );
+  assert.deepEqual(
+    approved.map((d) => ({ id: d.deviceId, status: d.status })),
+    [{ id: 'DEV-APP-1', status: 'approved' }]
+  );
+});
+
 

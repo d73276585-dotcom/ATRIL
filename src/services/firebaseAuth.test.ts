@@ -389,6 +389,11 @@ test('googleSignIn uses prompt: "" by default and retries/reports popup blocked 
       () => googleSignIn(),
       /Habilita las ventanas emergentes/i
     );
+
+    // 4) Immediate user retry right after enabling popups MUST NOT be swallowed by 3s cooldown
+    mode = 'ok';
+    const immediateRetry = await googleSignIn();
+    assert.equal(immediateRetry?.accessToken, 'ya29.guest_ok');
   } finally {
     await logoutGoogle();
     resetDriveTokenRequestGuardForTests();

@@ -569,6 +569,7 @@ export const googleSignIn = async (
   inFlightSignInPromise = (async (): Promise<GoogleSignInOutcome | null> => {
     isRequestingDriveToken = true;
     lastInteractiveSignInAt = Date.now();
+    let signInSucceeded = false;
     try {
       if (!GOOGLE_CLIENT_ID) {
         throw new Error('Falta configurar el ID de cliente OAuth de Google.');
@@ -777,6 +778,7 @@ export const googleSignIn = async (
       setDriveLinkedFlag(true, user.email || loginHint);
       setCachedAccessToken(token, user.email || loginHint, ttlMs);
       resetSilentDriveRenewalState();
+      signInSucceeded = true;
 
       return {
         status: 'success',
@@ -785,7 +787,7 @@ export const googleSignIn = async (
       };
     } finally {
       isRequestingDriveToken = false;
-      lastInteractiveSignInAt = Date.now();
+      lastInteractiveSignInAt = signInSucceeded ? Date.now() : 0;
       inFlightSignInPromise = null;
     }
   })();

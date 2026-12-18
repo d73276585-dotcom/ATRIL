@@ -2104,3 +2104,133 @@ test('registerGuestDriveAttendance logs console.error and throws GoogleWorkspace
     resetDriveAttendanceCacheForTests();
   }
 });
+
+test('registerGuestDriveAttendance defaults status to pending, preserves approved status, and listGroupAttendanceFolderEntries parses both', async () => {
+  const originalFetch = globalThis.fetch;
+  const uploadedBodies: string[] = [];
+
+  resetSheetsRateLimitState();
+  resetDriveAttendanceCacheForTests();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+
+    if (url.includes('/drive/v3/files?q=') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          files: [
+            {
+              id: 'f-pending',
+              name: 'DEV-REQ1.json',
+              createdTime: '2026-12-10T10:00:00Z',
+              modifiedTime: '2026-12-10T10:01:00Z',
+              description: 'ATRIL_ATT:{"n":"Ana","b":"Chrome","s":"pending"}',
+            },
+            {
+              id: 'f-approved',
+              name: 'DEV-OK1.json',
+              createdTime: '2026-12-10T10:00:00Z',
+              modifiedTime: '2026-12-10T10:02:00Z',
+              description: 'ATRIL_ATT:{"n":"Luis","b":"Safari","s":"approved"}',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
+      if (body) uploadedBodies.push(body);
+      return new Response(JSON.stringify({ id: 'f-pending', name: 'DEV-REQ1.json' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/upload/drive/v3/files/f-pending?uploadType=multipart') && method === 'PATCH') {
+      if (body) uploadedBodies.push(body);
+      return new Response(JSON.stringify({ id: 'f-pending', name: 'DEV-REQ1.json' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/drive/v3/files/f-pending?alt=media')) {
+      return new Response(
+        JSON.stringify({ deviceId: 'DEV-REQ1', name: 'Ana', status: 'pending' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/f-approved?alt=media')) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const pendingEntry = await registerGuestDriveAttendance({
+      accessToken: 'tok-guest',
+      attendanceFolderId: 'folder-att-req',
+      deviceId: 'dev-req1',
+      name: 'Ana',
+      email: 'ana@banda.com',
+    });
+    assert.equal(pendingEntry?.status, 'pending');
+    assert.ok(uploadedBodies[0]?.includes('"status":"pending"'));
+    assert.ok(uploadedBodies[0]?.includes('ATRIL_ATT:') && uploadedBodies[0]?.includes('\\"s\\":\\"pending\\"'));
+
+    const approvedEntry = await registerGuestDriveAttendance({
+      accessToken: 'tok-guest',
+      attendanceFolderId: 'folder-att-req',
+      deviceId: 'dev-req1',
+      name: 'Ana',
+      email: 'ana@banda.com',
+      status: 'approved',
+    });
+    assert.equal(approvedEntry?.status, 'approved');
+    assert.ok(uploadedBodies[1]?.includes('"status":"approved"'));
+
+    const listed = await listGroupAttendanceFolderEntries('tok-dir', 'folder-att-req');
+    assert.equal(listed.find((e) => e.deviceId === 'DEV-REQ1')?.status, 'pending');
+    assert.equal(listed.find((e) => e.deviceId === 'DEV-OK1')?.status, 'approved');
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    resetDriveAttendanceCacheForTests();
+  }
+});
+
+test('trashDriveSpreadsheet throws GoogleWorkspaceError when trashing attendanceFolderId returns 403', async () => {
+  const originalFetch = globalThis.fetch;
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    if (method === 'PATCH' && url.endsWith('/drive/v3/files/grp-main-1')) {
+      return new Response(JSON.stringify({ id: 'grp-main-1', trashed: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (method === 'PATCH' && url.endsWith('/drive/v3/files/folder-att-403')) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await assert.rejects(
+      () =>
+        trashDriveSpreadsheet('tok-expired', 'grp-main-1', {
+          attendanceFolderId: 'folder-att-403',
+        }),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 403
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
+

@@ -45,6 +45,7 @@ export interface GroupDeviceEntry {
   name: string;
   browser?: string;
   email?: string;
+  status?: 'pending' | 'approved';
   joinedAt: string;
   lastSeenAt: string;
 }
@@ -57,6 +58,7 @@ export interface GroupAccessConfig {
   restrictedToMembers: boolean;
   members: GroupMember[];
   blockedEmails: string[];
+  approvedDevices?: GroupDeviceEntry[];
   joinedDevices?: GroupDeviceEntry[];
   blockedDevices?: GroupDeviceEntry[];
   deleted?: boolean;

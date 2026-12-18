@@ -332,6 +332,8 @@ function normalizeDeviceEntryList(rawList: unknown): GroupDeviceEntry[] {
       typeof rec.lastSeenAt === 'string' && rec.lastSeenAt.trim()
         ? rec.lastSeenAt.trim()
         : joinedAt;
+    const rawStatus =
+      rec.status === 'approved' || rec.status === 'pending' ? rec.status : undefined;
     const prev = map.get(cleanId);
     if (!prev) {
       map.set(cleanId, {
@@ -339,6 +341,7 @@ function normalizeDeviceEntryList(rawList: unknown): GroupDeviceEntry[] {
         name: cleanName,
         ...(cleanBrowser ? { browser: cleanBrowser } : {}),
         ...(cleanEmail ? { email: cleanEmail } : {}),
+        ...(rawStatus ? { status: rawStatus } : {}),
         joinedAt,
         lastSeenAt,
       });
@@ -353,11 +356,16 @@ function normalizeDeviceEntryList(rawList: unknown): GroupDeviceEntry[] {
             : cleanName;
       const resolvedBrowser =
         latestSeen === lastSeenAt && cleanBrowser ? cleanBrowser : prev.browser || cleanBrowser;
+      const resolvedStatus =
+        prev.status === 'approved' || rawStatus === 'approved'
+          ? 'approved'
+          : rawStatus || prev.status;
       map.set(cleanId, {
         deviceId: cleanId,
         name: resolvedName,
         ...(resolvedBrowser ? { browser: resolvedBrowser } : {}),
         ...((cleanEmail || prev.email) ? { email: cleanEmail || prev.email } : {}),
+        ...(resolvedStatus ? { status: resolvedStatus } : {}),
         joinedAt: earliestJoined,
         lastSeenAt: latestSeen,
       });
@@ -374,6 +382,7 @@ function normalizeGroupAccess(
     deletedAt?: string;
     attendanceFolderId?: string;
     accessLogFileId?: string;
+    approvedDevices?: GroupDeviceEntry[];
     blockedDevices?: GroupDeviceEntry[];
   }
 ): GroupAccessConfig | undefined {
@@ -388,6 +397,7 @@ function normalizeGroupAccess(
     typeof topLevel?.accessLogFileId === 'string' && topLevel.accessLogFileId.trim()
       ? topLevel.accessLogFileId.trim()
       : undefined;
+  const topApproved = normalizeDeviceEntryList(topLevel?.approvedDevices);
   const topBlocked = normalizeDeviceEntryList(topLevel?.blockedDevices);
 
   if (!raw || typeof raw !== 'object') {
@@ -395,6 +405,7 @@ function normalizeGroupAccess(
       !hasTopDeleted &&
       !topAttendanceFolderId &&
       !topAccessLogId &&
+      topApproved.length === 0 &&
       topBlocked.length === 0
     ) {
       return undefined;
@@ -405,6 +416,7 @@ function normalizeGroupAccess(
       restrictedToMembers: false,
       members: [],
       blockedEmails: [],
+      ...(topApproved.length > 0 ? { approvedDevices: topApproved } : {}),
       joinedDevices: [],
       blockedDevices: topBlocked,
       ...(hasTopDeleted ? { deleted: true, status: 'DELETED' } : {}),
@@ -437,6 +449,12 @@ function normalizeGroupAccess(
       ? parsed.accessLogFileId.trim()
       : undefined) ?? topAccessLogId;
 
+  const parsedApproved = normalizeDeviceEntryList(parsed.approvedDevices);
+  const resolvedApproved =
+    Array.isArray(parsed.approvedDevices)
+      ? parsedApproved
+      : topApproved;
+
   const parsedBlocked = normalizeDeviceEntryList(parsed.blockedDevices);
   const resolvedBlocked =
     Array.isArray(parsed.blockedDevices)
@@ -457,6 +475,7 @@ function normalizeGroupAccess(
     blockedEmails: Array.isArray(parsed.blockedEmails)
       ? parsed.blockedEmails.map((e) => String(e).trim().toLowerCase()).filter(Boolean)
       : [],
+    ...(resolvedApproved.length > 0 ? { approvedDevices: resolvedApproved } : {}),
     joinedDevices: normalizeDeviceEntryList(parsed.joinedDevices),
     blockedDevices: resolvedBlocked,
     ...(isDeleted ? { deleted: true } : {}),
@@ -507,6 +526,9 @@ export function buildAtrilDriveJsonPayload(params: {
     params.snapshot.groupAccess.accessLogFileId.trim()
       ? params.snapshot.groupAccess.accessLogFileId.trim()
       : undefined;
+  const resolvedApprovedDevices = normalizeDeviceEntryList(
+    params.snapshot.groupAccess?.approvedDevices
+  );
   const resolvedBlockedDevices = normalizeDeviceEntryList(
     params.snapshot.groupAccess?.blockedDevices
   );
@@ -525,6 +547,9 @@ export function buildAtrilDriveJsonPayload(params: {
             : {}),
           ...(resolvedAttendanceFolderId ? { attendanceFolderId: resolvedAttendanceFolderId } : {}),
           ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
+          ...(resolvedApprovedDevices.length > 0
+            ? { approvedDevices: resolvedApprovedDevices }
+            : {}),
           joinedDevices: params.snapshot.groupAccess?.joinedDevices ?? [],
           blockedDevices: resolvedBlockedDevices,
           ...(isDeleted ? { deleted: true, status: 'DELETED' } : {}),
@@ -545,6 +570,9 @@ export function buildAtrilDriveJsonPayload(params: {
       ? {
           ...(resolvedAttendanceFolderId ? { attendanceFolderId: resolvedAttendanceFolderId } : {}),
           ...(resolvedAccessLogFileId ? { accessLogFileId: resolvedAccessLogFileId } : {}),
+          ...(resolvedApprovedDevices.length > 0
+            ? { approvedDevices: resolvedApprovedDevices }
+            : {}),
           blockedDevices: resolvedBlockedDevices,
         }
       : {}),
@@ -652,6 +680,7 @@ export function parseAtrilSnapshotFromJson(rawJson: unknown): {
     typeof obj.accessLogFileId === 'string' && obj.accessLogFileId.trim()
       ? obj.accessLogFileId.trim()
       : undefined;
+  const topApprovedDevices = normalizeDeviceEntryList(obj.approvedDevices);
   const topBlockedDevices = normalizeDeviceEntryList(obj.blockedDevices);
 
   const groupAccess = normalizeGroupAccess(obj.groupAccess, {
@@ -660,6 +689,7 @@ export function parseAtrilSnapshotFromJson(rawJson: unknown): {
     deletedAt: topDeletedAt,
     attendanceFolderId: topAttendanceFolderId,
     accessLogFileId: topAccessLogFileId,
+    approvedDevices: topApprovedDevices,
     blockedDevices: topBlockedDevices,
   });
 
@@ -797,6 +827,7 @@ export async function grantAnyoneWriterPermission(
 }
 
 const inFlightAttendanceFolders = new Map<string, Promise<string>>();
+const resolvedAttendanceFolderMemory = new Map<string, string>();
 
 function escapeDriveQueryLiteral(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
@@ -849,6 +880,20 @@ export async function createGroupAttendanceFolder(
   }
 
   const task = (async (): Promise<string> => {
+    const memorizedId = resolvedAttendanceFolderMemory.get(folderName);
+    if (memorizedId) {
+      const memStatus = await checkOwnerDriveFileStatus(accessToken, memorizedId).catch(
+        () => 'unknown' as const
+      );
+      if (memStatus === 'active' || memStatus === 'unknown') {
+        await grantAnyoneWriterPermission(accessToken, memorizedId, { throwOnError: false }).catch(
+          () => {}
+        );
+        return memorizedId;
+      }
+      resolvedAttendanceFolderMemory.delete(folderName);
+    }
+
     const existingIds = await findExistingGroupAttendanceFolders(
       accessToken,
       groupTitle
@@ -861,6 +906,7 @@ export async function createGroupAttendanceFolder(
 
     if (existingIds.length > 0) {
       const reusedId = existingIds[0];
+      resolvedAttendanceFolderMemory.set(folderName, reusedId);
       await grantAnyoneWriterPermission(accessToken, reusedId, { throwOnError: false }).catch(
         () => {}
       );
@@ -897,6 +943,7 @@ export async function createGroupAttendanceFolder(
         500
       );
     }
+    resolvedAttendanceFolderMemory.set(folderName, folderId);
     await grantAnyoneWriterPermission(accessToken, folderId, { throwOnError: false }).catch(
       (err) => {
         console.error('[ATRIL Drive] No se pudo asignar permiso público anyone/writer a Asistencia:', {
@@ -1270,6 +1317,7 @@ export async function trashDriveSpreadsheet(
   }
   const cleanGroupName = (options?.groupName || '').trim();
   if (cleanGroupName) {
+    resolvedAttendanceFolderMemory.delete(buildGroupAttendanceFolderName(cleanGroupName));
     const matchingFolderIds = await findExistingGroupAttendanceFolders(
       accessToken,
       cleanGroupName
@@ -1281,8 +1329,14 @@ export async function trashDriveSpreadsheet(
     }
   }
 
+  for (const [k, v] of resolvedAttendanceFolderMemory.entries()) {
+    if (folderIdsToTrash.has(v)) {
+      resolvedAttendanceFolderMemory.delete(k);
+    }
+  }
+
   for (const folderId of folderIdsToTrash) {
-    await googleFetch(
+    const folderTrashRes = await googleFetch(
       `${DRIVE_FILES_API}/${encodeURIComponent(folderId)}`,
       accessToken,
       {
@@ -1296,7 +1350,18 @@ export async function trashDriveSpreadsheet(
           description: 'ATRIL_ATTENDANCE_DELETED',
         }),
       }
-    ).catch(() => {});
+    );
+    if (
+      folderTrashRes.status !== 404 &&
+      folderTrashRes.status !== 410 &&
+      !folderTrashRes.ok &&
+      (folderTrashRes.status === 401 || folderTrashRes.status === 403)
+    ) {
+      throw new GoogleWorkspaceError(
+        'No se pudo eliminar la carpeta de asistencia en Google Drive.',
+        folderTrashRes.status
+      );
+    }
   }
 }
 
@@ -2303,12 +2368,56 @@ export function resetDriveAttendanceCacheForTests(): void {
   cachedDriveAttendanceFileIdMemory.clear();
   firstDriveAttendanceJoinedMemory.clear();
   inFlightAttendanceFolders.clear();
+  resolvedAttendanceFolderMemory.clear();
+}
+
+export function clearLocalDriveAttendanceStateForFolder(attendanceFolderId?: string | null): void {
+  const folderId = (attendanceFolderId || '').trim();
+  if (!folderId) return;
+  const matchToken = `${folderId}:`;
+  for (const key of Array.from(sentDriveAttendanceMemory.keys())) {
+    if (key.startsWith(matchToken)) sentDriveAttendanceMemory.delete(key);
+  }
+  for (const key of Array.from(cachedDriveAttendanceFileIdMemory.keys())) {
+    if (key.startsWith(matchToken)) cachedDriveAttendanceFileIdMemory.delete(key);
+  }
+  for (const key of Array.from(firstDriveAttendanceJoinedMemory.keys())) {
+    if (key.startsWith(matchToken)) firstDriveAttendanceJoinedMemory.delete(key);
+  }
+  for (const [k, v] of resolvedAttendanceFolderMemory.entries()) {
+    if (v === folderId) resolvedAttendanceFolderMemory.delete(k);
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const toRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(`${DRIVE_ATTENDANCE_FILE_ID_PREFIX}${matchToken}`)) {
+          toRemove.push(k);
+        }
+      }
+      for (const k of toRemove) localStorage.removeItem(k);
+    }
+    if (typeof sessionStorage !== 'undefined') {
+      const toRemove: string[] = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith(`${DRIVE_ATTENDANCE_SENT_PREFIX}${matchToken}`)) {
+          toRemove.push(k);
+        }
+      }
+      for (const k of toRemove) sessionStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage access errors
+  }
 }
 
 function readAttendanceMetaFromDescription(rawDesc?: string | null): {
   name?: string;
   browser?: string;
   email?: string;
+  status?: 'pending' | 'approved';
   joinedAt?: string;
   lastSeenAt?: string;
 } | null {
@@ -2318,10 +2427,13 @@ function readAttendanceMetaFromDescription(rawDesc?: string | null): {
   try {
     const parsed = JSON.parse(rawDesc.slice('ATRIL_ATT:'.length)) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object') return null;
+    const rawStatus =
+      parsed.s === 'approved' || parsed.s === 'pending' ? parsed.s : undefined;
     return {
       name: typeof parsed.n === 'string' ? parsed.n : undefined,
       browser: typeof parsed.b === 'string' ? parsed.b : undefined,
       email: typeof parsed.e === 'string' ? parsed.e : undefined,
+      ...(rawStatus ? { status: rawStatus } : {}),
       joinedAt: typeof parsed.j === 'string' ? parsed.j : undefined,
       lastSeenAt: typeof parsed.l === 'string' ? parsed.l : undefined,
     };
@@ -2336,6 +2448,7 @@ export async function registerGuestDriveAttendance(params: {
   deviceId: string;
   name?: string | null;
   email?: string | null;
+  status?: 'pending' | 'approved';
   userAgent?: string;
   forceRefresh?: boolean;
 }): Promise<GroupDeviceEntry | null> {
@@ -2347,8 +2460,9 @@ export async function registerGuestDriveAttendance(params: {
 
   const label = resolveGuestDisplayLabel(params.name, params.userAgent);
   const cleanEmail = (params.email || '').trim().toLowerCase() || undefined;
+  const resolvedStatus = params.status === 'approved' ? 'approved' : 'pending';
   const dedupeKey = `${folderId}:${cleanDevId}`;
-  const dedupeSignature = `${label.name}|${label.browser}|${cleanEmail || ''}`;
+  const dedupeSignature = `${label.name}|${label.browser}|${cleanEmail || ''}|${resolvedStatus}`;
 
   if (!params.forceRefresh) {
     if (sentDriveAttendanceMemory.get(dedupeKey) === dedupeSignature) {
@@ -2437,6 +2551,7 @@ export async function registerGuestDriveAttendance(params: {
     name: label.name,
     browser: label.browser,
     ...(cleanEmail ? { email: cleanEmail } : {}),
+    status: resolvedStatus,
     joinedAt: effectiveJoinedAt,
     lastSeenAt: nowIso,
   };
@@ -2445,6 +2560,7 @@ export async function registerGuestDriveAttendance(params: {
     n: entry.name,
     b: entry.browser,
     ...(entry.email ? { e: entry.email } : {}),
+    s: resolvedStatus,
     j: entry.joinedAt,
     l: entry.lastSeenAt,
   })}`.slice(0, 900);
@@ -2682,6 +2798,10 @@ export async function listGroupAttendanceFolderEntries(
       (typeof mediaJson?.email === 'string' && mediaJson.email.trim()) ||
       descMeta?.email ||
       undefined;
+    const rawStatus =
+      mediaJson?.status === 'approved' || mediaJson?.status === 'pending'
+        ? mediaJson.status
+        : descMeta?.status;
 
     rawEntries.push({
       deviceId,
@@ -2691,6 +2811,7 @@ export async function listGroupAttendanceFolderEntries(
           : rawBrowser || (rawEmail ? rawEmail.split('@')[0] : '') || 'Integrante',
       ...(rawBrowser ? { browser: rawBrowser } : {}),
       ...(rawEmail ? { email: rawEmail } : {}),
+      ...(rawStatus ? { status: rawStatus } : {}),
       joinedAt,
       lastSeenAt,
     });
