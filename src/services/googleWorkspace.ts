@@ -796,51 +796,127 @@ export async function grantAnyoneWriterPermission(
   }
 }
 
+const inFlightAttendanceFolders = new Map<string, Promise<string>>();
+
+function escapeDriveQueryLiteral(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+export async function findExistingGroupAttendanceFolders(
+  accessToken: string,
+  groupTitle: string
+): Promise<string[]> {
+  const folderName = buildGroupAttendanceFolderName(groupTitle);
+  const query = encodeURIComponent(
+    `name = '${escapeDriveQueryLiteral(folderName)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+  );
+  const res = await googleFetch(
+    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,trashed,appProperties)&orderBy=modifiedTime desc`,
+    accessToken
+  );
+  if (res.status === 401 || res.status === 403 || res.status === 429) {
+    const errText = await res.text().catch(() => '');
+    throw new GoogleWorkspaceError(
+      errText || `No se pudo verificar la carpeta de asistencia en Google Drive (${res.status}).`,
+      res.status
+    );
+  }
+  if (!res.ok) {
+    return [];
+  }
+  const data = (await res.json().catch(() => null)) as {
+    files?: Array<{
+      id?: string;
+      name?: string;
+      trashed?: boolean;
+      appProperties?: Record<string, string>;
+    }>;
+  } | null;
+
+  return (data?.files ?? [])
+    .filter((f) => typeof f.id === 'string' && f.id.trim() && !f.trashed && f.appProperties?.atrilDeleted !== 'true')
+    .map((f) => f.id!.trim());
+}
+
 export async function createGroupAttendanceFolder(
   accessToken: string,
   groupTitle: string
 ): Promise<string> {
   const folderName = buildGroupAttendanceFolderName(groupTitle);
-  const createRes = await googleFetch(
-    `${DRIVE_FILES_API}?fields=id,name`,
-    accessToken,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        name: folderName,
-        mimeType: 'application/vnd.google-apps.folder',
-        appProperties: {
-          atrilFormat: 'json-v1',
-          atrilType: 'group-attendance',
-        },
-      }),
-    }
-  );
-  if (!createRes.ok) {
-    const errText = await createRes.text().catch(() => '');
-    throw new GoogleWorkspaceError(
-      errText || 'No se pudo crear la carpeta de asistencia en Google Drive.',
-      createRes.status
-    );
+  const inFlight = inFlightAttendanceFolders.get(folderName);
+  if (inFlight) {
+    return inFlight;
   }
-  const created = (await createRes.json()) as { id?: string };
-  const folderId = typeof created?.id === 'string' ? created.id.trim() : '';
-  if (!folderId) {
-    throw new GoogleWorkspaceError(
-      'Google Drive no devolvió un ID válido para la carpeta de asistencia.',
-      500
-    );
-  }
-  await grantAnyoneWriterPermission(accessToken, folderId, { throwOnError: false }).catch(
-    (err) => {
-      console.error('[ATRIL Drive] No se pudo asignar permiso público anyone/writer a Asistencia:', {
-        folderId,
-        folderName,
-        error: err,
-      });
+
+  const task = (async (): Promise<string> => {
+    const existingIds = await findExistingGroupAttendanceFolders(
+      accessToken,
+      groupTitle
+    ).catch((err) => {
+      if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 403 || err.status === 429)) {
+        throw err;
+      }
+      return [] as string[];
+    });
+
+    if (existingIds.length > 0) {
+      const reusedId = existingIds[0];
+      await grantAnyoneWriterPermission(accessToken, reusedId, { throwOnError: false }).catch(
+        () => {}
+      );
+      return reusedId;
     }
-  );
-  return folderId;
+
+    const createRes = await googleFetch(
+      `${DRIVE_FILES_API}?fields=id,name`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: folderName,
+          mimeType: 'application/vnd.google-apps.folder',
+          appProperties: {
+            atrilFormat: 'json-v1',
+            atrilType: 'group-attendance',
+          },
+        }),
+      }
+    );
+    if (!createRes.ok) {
+      const errText = await createRes.text().catch(() => '');
+      throw new GoogleWorkspaceError(
+        errText || 'No se pudo crear la carpeta de asistencia en Google Drive.',
+        createRes.status
+      );
+    }
+    const created = (await createRes.json()) as { id?: string };
+    const folderId = typeof created?.id === 'string' ? created.id.trim() : '';
+    if (!folderId) {
+      throw new GoogleWorkspaceError(
+        'Google Drive no devolvió un ID válido para la carpeta de asistencia.',
+        500
+      );
+    }
+    await grantAnyoneWriterPermission(accessToken, folderId, { throwOnError: false }).catch(
+      (err) => {
+        console.error('[ATRIL Drive] No se pudo asignar permiso público anyone/writer a Asistencia:', {
+          folderId,
+          folderName,
+          error: err,
+        });
+      }
+    );
+    return folderId;
+  })();
+
+  inFlightAttendanceFolders.set(folderName, task);
+  try {
+    return await task;
+  } finally {
+    if (inFlightAttendanceFolders.get(folderName) === task) {
+      inFlightAttendanceFolders.delete(folderName);
+    }
+  }
 }
 
 export async function ensureGroupAttendanceFolder(
@@ -1151,7 +1227,7 @@ export async function createGroupSpreadsheet(
 export async function trashDriveSpreadsheet(
   accessToken: string,
   fileId: string,
-  options?: { attendanceFolderId?: string | null }
+  options?: { attendanceFolderId?: string | null; groupName?: string | null }
 ): Promise<void> {
   const cleanId = fileId.trim();
   invalidateSpreadsheetCache(cleanId);
@@ -1187,10 +1263,27 @@ export async function trashDriveSpreadsheet(
     );
   }
 
+  const folderIdsToTrash = new Set<string>();
   const cleanFolderId = (options?.attendanceFolderId || '').trim();
   if (cleanFolderId && cleanFolderId !== cleanId) {
+    folderIdsToTrash.add(cleanFolderId);
+  }
+  const cleanGroupName = (options?.groupName || '').trim();
+  if (cleanGroupName) {
+    const matchingFolderIds = await findExistingGroupAttendanceFolders(
+      accessToken,
+      cleanGroupName
+    ).catch(() => [] as string[]);
+    for (const fid of matchingFolderIds) {
+      if (fid && fid !== cleanId) {
+        folderIdsToTrash.add(fid);
+      }
+    }
+  }
+
+  for (const folderId of folderIdsToTrash) {
     await googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(cleanFolderId)}`,
+      `${DRIVE_FILES_API}/${encodeURIComponent(folderId)}`,
       accessToken,
       {
         method: 'PATCH',
@@ -1314,54 +1407,6 @@ export async function enableGroupLinkSharing(
     skipExistingCheck: false,
     throwOnError: true,
   });
-}
-
-export async function regenerateGroupDriveFile(params: {
-  accessToken: string;
-  oldFileId: string;
-  groupName: string;
-  snapshot: AtrilRepertoireSnapshot;
-}): Promise<DriveSheetSummary> {
-  const safeName = formatGroupDisplayName(params.groupName) || 'MI BANDA';
-  const title = `Grupo: ${safeName}.json`;
-  const cleanOldId = params.oldFileId.trim();
-
-  const {
-    attendanceFolderId: oldFolderId,
-    accessLogFileId: _discardOldLogId,
-    ...restGroupAccess
-  } = params.snapshot.groupAccess ?? {
-    restrictedToMembers: false,
-    members: [],
-    blockedEmails: [],
-    joinedDevices: [],
-    blockedDevices: [],
-  };
-
-  const nextSnapshot: AtrilRepertoireSnapshot = {
-    ...params.snapshot,
-    groupAccess: {
-      ...restGroupAccess,
-      restrictedToMembers: false,
-      deleted: false,
-      status: 'ACTIVE',
-      deletedAt: undefined,
-    },
-  };
-
-  const created = await createRepertoireSpreadsheet(
-    params.accessToken,
-    title,
-    nextSnapshot
-  );
-
-  if (cleanOldId && cleanOldId !== created.id) {
-    await trashDriveSpreadsheet(params.accessToken, cleanOldId, {
-      attendanceFolderId: oldFolderId,
-    }).catch(() => {});
-  }
-
-  return created;
 }
 
 export async function disableAnyonePublicSharing(
@@ -2257,6 +2302,7 @@ export function resetDriveAttendanceCacheForTests(): void {
   sentDriveAttendanceMemory.clear();
   cachedDriveAttendanceFileIdMemory.clear();
   firstDriveAttendanceJoinedMemory.clear();
+  inFlightAttendanceFolders.clear();
 }
 
 function readAttendanceMetaFromDescription(rawDesc?: string | null): {
@@ -2585,7 +2631,10 @@ export async function listGroupAttendanceFolderEntries(
 
     rawEntries.push({
       deviceId,
-      name: rawName && !/^DEV-/i.test(rawName) ? rawName : rawBrowser || 'Integrante',
+      name:
+        rawName && !/^DEV-/i.test(rawName)
+          ? rawName
+          : rawBrowser || (rawEmail ? rawEmail.split('@')[0] : '') || 'Integrante',
       ...(rawBrowser ? { browser: rawBrowser } : {}),
       ...(rawEmail ? { email: rawEmail } : {}),
       joinedAt,

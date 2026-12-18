@@ -20,7 +20,6 @@ import {
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
   parseAtrilSnapshotFromJson,
-  regenerateGroupDriveFile,
   registerGuestDriveAttendance,
   resetDriveAttendanceCacheForTests,
   resetSheetsRateLimitState,
@@ -1286,12 +1285,13 @@ test('loadPublicGroupSpreadsheet ignores guest OAuth tokens, never calls Apps Sc
   }
 });
 
-test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Asistencia folder + Grupo JSON with public permissions without files.list or GET permissions', async () => {
+test('findOrCreateGroupSpreadsheet with skipExistingSearch creates or reuses Asistencia folder + Grupo JSON with public permissions without group files.list or GET permissions', async () => {
   const originalFetch = globalThis.fetch;
   const requests: Array<{ method: string; url: string; body?: string }> = [];
 
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
+  resetDriveAttendanceCacheForTests();
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -1299,6 +1299,12 @@ test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Asistencia fo
     const body = typeof init?.body === 'string' ? init.body : undefined;
     requests.push({ method, url, body });
 
+    if (url.includes('drive/v3/files?q=') && decodeURIComponent(url).includes('Asistencia: FLASH') && method === 'GET') {
+      return new Response(JSON.stringify({ files: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     if (url.includes('/drive/v3/files?fields=id,name') && method === 'POST') {
       return new Response(
         JSON.stringify({ id: 'drv-folder-flash', name: 'Asistencia: FLASH' }),
@@ -1342,19 +1348,25 @@ test('findOrCreateGroupSpreadsheet with skipExistingSearch creates Asistencia fo
     assert.equal(sheet.attendanceFolderId, 'drv-folder-flash');
     await enableGroupLinkSharing('tok-admin', sheet.id);
 
-    assert.equal(requests.length, 4);
-    assert.ok(requests[0].url.includes('/drive/v3/files?fields=id,name'));
-    assert.ok(requests[1].url.includes('/drv-folder-flash/permissions'));
-    assert.ok(requests[2].url.includes('uploadType=multipart'));
-    assert.ok(requests[3].url.includes('/drv-fast-999/permissions'));
+    const postReqs = requests.filter((r) => r.method === 'POST');
+    assert.equal(postReqs.length, 4);
+    assert.ok(postReqs[0].url.includes('/drive/v3/files?fields=id,name'));
+    assert.ok(postReqs[1].url.includes('/drv-folder-flash/permissions'));
+    assert.ok(postReqs[2].url.includes('uploadType=multipart'));
+    assert.ok(postReqs[3].url.includes('/drv-fast-999/permissions'));
     assert.equal(
-      requests.some((r) => r.method === 'GET'),
+      requests.some((r) => r.method === 'GET' && decodeURIComponent(r.url).includes('Grupo:')),
+      false
+    );
+    assert.equal(
+      requests.some((r) => r.method === 'GET' && r.url.includes('/permissions')),
       false
     );
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();
+    resetDriveAttendanceCacheForTests();
   }
 });
 
@@ -1528,7 +1540,88 @@ test('parseAtrilSnapshotFromJson extracts blockedDevices safely without exposing
   assert.equal(parsed.snapshot.groupAccess?.blockedDevices?.[1].name, 'Safari · iPhone');
 });
 
-test('regenerateGroupDriveFile creates new public file + new Asistencia folder with blockedDevices intact and trashes old file + old folder', async () => {
+test('createRepertoireSpreadsheet reuses existing active Asistencia folder instead of creating duplicates', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ method: string; url: string; body?: string }> = [];
+
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+  resetDriveAttendanceCacheForTests();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    calls.push({ method, url, body });
+
+    if (url.includes('/drive/v3/files?q=') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          files: [
+            {
+              id: 'drv-existing-att-folder',
+              name: 'Asistencia: BANDA SUR',
+              trashed: false,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/drv-existing-att-folder/permissions') && method === 'POST') {
+      return new Response(JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'writer' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'grp-reused-folder-1', name: 'Grupo: BANDA SUR.json' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/grp-reused-folder-1/permissions') && method === 'POST') {
+      return new Response(JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'reader' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(`Unexpected call: ${method} ${url}`, { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const created = await createRepertoireSpreadsheet('tok-dir-1', 'Grupo: BANDA SUR.json', {
+      songs: [],
+      repertorios: {},
+      ritmosOrder: ['CUMBIA'],
+      groupAccess: {
+        restrictedToMembers: false,
+        members: [],
+        blockedEmails: [],
+        joinedDevices: [],
+        blockedDevices: [],
+      },
+    });
+    assert.equal(created.id, 'grp-reused-folder-1');
+    assert.equal(created.attendanceFolderId, 'drv-existing-att-folder');
+    // Must NEVER create a second folder when an active Asistencia folder already exists
+    assert.equal(
+      calls.some((c) => c.method === 'POST' && c.url.includes('/drive/v3/files?fields=id,name')),
+      false
+    );
+    const multipartCall = calls.find(
+      (c) => c.method === 'POST' && c.url.includes('/upload/drive/v3/files?uploadType=multipart')
+    );
+    assert.ok(multipartCall?.body?.includes('"attendanceFolderId":"drv-existing-att-folder"'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+    resetDriveAttendanceCacheForTests();
+  }
+});
+
+test('trashDriveSpreadsheet also trashes attendanceFolderId and matching Asistencia folders when groupName is given', async () => {
   const originalFetch = globalThis.fetch;
   const calls: Array<{ method: string; url: string; body?: string }> = [];
 
@@ -1541,89 +1634,37 @@ test('regenerateGroupDriveFile creates new public file + new Asistencia folder w
     const body = typeof init?.body === 'string' ? init.body : undefined;
     calls.push({ method, url, body });
 
-    if (url.includes('/drive/v3/files?fields=id,name') && method === 'POST') {
+    if (url.includes('/drive/v3/files?q=') && method === 'GET') {
       return new Response(
-        JSON.stringify({ id: 'drv-folder-new', name: 'Asistencia: BANDA NUEVA' }),
+        JSON.stringify({
+          files: [
+            { id: 'folder-att-1', name: 'Asistencia: BANDA SUR', trashed: false },
+            { id: 'folder-att-dup', name: 'Asistencia: BANDA SUR', trashed: false },
+          ],
+        }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('/drive/v3/files/drv-folder-new/permissions') && method === 'POST') {
-      return new Response(JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'writer' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
-      return new Response(
-        JSON.stringify({ id: 'grp-regenerated-new', name: 'Grupo: BANDA NUEVA.json' }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-    if (url.includes('/drive/v3/files/grp-regenerated-new/permissions') && method === 'POST') {
-      return new Response(JSON.stringify({ id: 'anyoneWithLink', type: 'anyone', role: 'reader' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    if (url.includes('/drive/v3/files/grp-old-123') && method === 'PATCH') {
+    if (method === 'PATCH' && url.includes('/drive/v3/files/')) {
       return new Response(JSON.stringify({ trashed: true }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.includes('/drive/v3/files/drv-folder-old') && method === 'PATCH') {
-      return new Response(JSON.stringify({ trashed: true }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-
     return new Response('', { status: 404 });
   }) as typeof fetch;
 
   try {
-    const created = await regenerateGroupDriveFile({
-      accessToken: 'tok-dir-1',
-      oldFileId: 'grp-old-123',
-      groupName: 'BANDA NUEVA',
-      snapshot: {
-        songs: [],
-        repertorios: {},
-        ritmosOrder: ['CUMBIA'],
-        groupAccess: {
-          restrictedToMembers: true,
-          attendanceFolderId: 'drv-folder-old',
-          members: [],
-          blockedEmails: [],
-          joinedDevices: [],
-          blockedDevices: [
-            {
-              deviceId: 'DEV-BAD',
-              name: 'Vetado',
-              joinedAt: '2026-12-08T00:00:00Z',
-              lastSeenAt: '2026-12-08T00:00:00Z',
-            },
-          ],
-        },
-      },
+    await trashDriveSpreadsheet('tok-dir-1', 'grp-file-1', {
+      attendanceFolderId: 'folder-att-1',
+      groupName: 'BANDA SUR',
     });
-    assert.equal(created.id, 'grp-regenerated-new');
-    assert.equal(created.attendanceFolderId, 'drv-folder-new');
-    const oldTrashCall = calls.find(
-      (c) => c.method === 'PATCH' && c.url.endsWith('/drive/v3/files/grp-old-123')
-    );
-    const oldFolderTrashCall = calls.find(
-      (c) => c.method === 'PATCH' && c.url.endsWith('/drive/v3/files/drv-folder-old')
-    );
-    assert.ok(oldTrashCall?.body?.includes('"trashed":true'));
-    assert.ok(oldFolderTrashCall?.body?.includes('"trashed":true'));
 
-    const multipartCall = calls.find(
-      (c) => c.method === 'POST' && c.url.includes('/upload/drive/v3/files?uploadType=multipart')
-    );
-    assert.ok(multipartCall?.body?.includes('"deviceId":"DEV-BAD"'));
-    assert.ok(multipartCall?.body?.includes('"attendanceFolderId":"drv-folder-new"'));
-    assert.equal(multipartCall?.body?.includes('attendanceFormUrl'), false);
+    const patchedUrls = calls.filter((c) => c.method === 'PATCH').map((c) => c.url);
+    assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/grp-file-1')));
+    assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/folder-att-1')));
+    assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/folder-att-dup')));
+    assert.equal(patchedUrls.filter((u) => u.includes('folder-att-1')).length, 1);
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();

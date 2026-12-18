@@ -43,7 +43,6 @@ import {
   loadGroupAccessFromSheet,
   loadPublicGroupSpreadsheet,
   loadSpreadsheetSnapshot,
-  regenerateGroupDriveFile,
   registerGuestDriveAttendance,
   saveSpreadsheetSnapshot,
   trashAttendanceFolderDeviceEntries,
@@ -67,6 +66,7 @@ import {
   loadMemberDisplayName,
   loadOwnedGroupsCache,
   loadPendingTrashGroupIds,
+  loadPendingTrashGroupMeta,
   loadPersonalCache,
   loadSavedActivation,
   loadSavedActivationAsync,
@@ -1453,6 +1453,7 @@ export default function App() {
         isDemo?: boolean;
         snapshot?: AtrilRepertoireSnapshot;
         skipRemote?: boolean;
+        forceRemoteWrite?: boolean;
         accessToken?: string | null;
         attendanceFolderId?: string | null;
         authUser?: User | null;
@@ -1558,20 +1559,41 @@ export default function App() {
             name: preferredInput || cleanName,
             email: cleanEmail,
             userAgent: ua,
+            forceRefresh: Boolean(options?.forceRemoteWrite),
           });
           return { allowed: true, entry: driveEntry ?? entry };
         } catch (err) {
-          if (err instanceof GoogleWorkspaceError && err.status === 401) {
+          if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 403)) {
             invalidateAccessToken();
             accessTokenRef.current = null;
             setAccessToken(null);
+            const refreshedTok = await getFreshDriveAccessToken({
+              force: true,
+              emailHint: cleanEmail,
+              userInitiated: true,
+              verifyLive: true,
+            }).catch(() => null);
+            if (refreshedTok) {
+              const retryEntry = await registerGuestDriveAttendance({
+                accessToken: refreshedTok,
+                attendanceFolderId: folderId,
+                deviceId: cleanDevId,
+                name: preferredInput || cleanName,
+                email: cleanEmail,
+                userAgent: ua,
+                forceRefresh: true,
+              }).catch(() => null);
+              if (retryEntry) {
+                return { allowed: true, entry: retryEntry };
+              }
+            }
           }
         }
       }
 
       return { allowed: true, entry };
     },
-    []
+    [getFreshDriveAccessToken]
   );
 
   // Initialize device identity, activation check, permanent bound Google account, URL params (?grupo= / ?autostart=1)
@@ -1842,13 +1864,21 @@ export default function App() {
       }
 
       // 3) Online guest opening (?g=<fileId>): require live Google OAuth token first so we can write <deviceId>.json in Asistencia:
-      let liveGuestToken =
-        tok ||
-        accessTokenRef.current ||
-        (await getFreshDriveAccessToken({
-          emailHint: emailForCheck,
-          userInitiated: false,
-        }));
+      let liveGuestToken = openOptions?.authUserOverride
+        ? tok ||
+          accessTokenRef.current ||
+          (await getFreshDriveAccessToken({
+            emailHint: emailForCheck,
+            userInitiated: false,
+          }))
+        : await getFreshDriveAccessToken({
+            emailHint: emailForCheck,
+            userInitiated: false,
+            verifyLive: openOptions?.requireOAuthToken !== false,
+          });
+      if (!liveGuestToken && openOptions?.requireOAuthToken === false) {
+        liveGuestToken = tok || accessTokenRef.current || null;
+      }
 
       if (!liveGuestToken && openOptions?.requireOAuthToken !== false) {
         setPendingSharedGroupLink(sharedGroupParam);
@@ -1977,6 +2007,7 @@ export default function App() {
             accessToken: liveGuestToken,
             attendanceFolderId: freshCheck.snapshot.groupAccess?.attendanceFolderId,
             authUser: activeAuthUser,
+            forceRemoteWrite: true,
           }
         );
 
@@ -2814,9 +2845,13 @@ export default function App() {
           deletedGroupIdsRef.current.has(sheet.id) ||
           pendingTrashNow.includes(sheet.id)
         ) {
+          const trashMeta = {
+            attendanceFolderId: resolvedSnapshot.groupAccess?.attendanceFolderId,
+            groupName: cleanName,
+          };
           deletedGroupIdsRef.current.add(sheet.id);
-          addPendingTrashGroupId(sheet.id);
-          void trashDriveSpreadsheet(params.token, sheet.id)
+          addPendingTrashGroupId(sheet.id, trashMeta);
+          void trashDriveSpreadsheet(params.token, sheet.id, trashMeta)
             .then(() => removePendingTrashGroupId(sheet.id))
             .catch(() => {});
           return sheet;
@@ -2920,7 +2955,8 @@ export default function App() {
           continue;
         }
         try {
-          await trashDriveSpreadsheet(token, trashId);
+          const trashMeta = loadPendingTrashGroupMeta(trashId);
+          await trashDriveSpreadsheet(token, trashId, trashMeta ?? undefined);
           removePendingTrashGroupId(trashId);
           remainingTrashIds.add(trashId);
         } catch (err) {
@@ -3477,7 +3513,7 @@ export default function App() {
       setPendingSharedGroupLink(null);
       void handleJoinGroup(pendingParam, undefined, {
         accessTokenOverride: accessTokenRef.current,
-        authUserOverride: getCurrentAuthUser(),
+        authUserOverride: getCurrentAuthUser() ?? googleUser,
       });
       return;
     }
@@ -4456,6 +4492,9 @@ export default function App() {
                 {
                   groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
                   snapshot: loaded.snapshot,
+                  accessToken: accessTokenRef.current,
+                  attendanceFolderId: loaded.snapshot.groupAccess?.attendanceFolderId,
+                  forceRemoteWrite: true,
                 }
               )
             : { allowed: false, reason: accessCheck.reason };
@@ -4671,14 +4710,15 @@ export default function App() {
     if (!isOffline) {
       let liveGuestToken =
         joinOptions?.accessTokenOverride ||
-        accessTokenRef.current ||
         (await getFreshDriveAccessToken({
           emailHint: effectiveGuestEmail,
           userInitiated: false,
+          verifyLive: true,
         }));
 
       if (!liveGuestToken) {
         setPendingSharedGroupLink(linkOrId);
+        stageRef.current = 'google-connect';
         setStage('google-connect');
         return;
       }
@@ -4720,6 +4760,7 @@ export default function App() {
                 accessToken: liveGuestToken,
                 attendanceFolderId: loaded.snapshot.groupAccess?.attendanceFolderId,
                 authUser: activeAuthUser,
+                forceRemoteWrite: true,
               }
             )
           : { allowed: false, reason: accessCheck.reason };
@@ -6444,14 +6485,14 @@ export default function App() {
   };
 
   const handleRefreshAccessLists = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false, manualTrigger = false) => {
       if (!session?.spreadsheetId) return;
       const targetId = session.spreadsheetId;
 
       const existingInFlight = inFlightAccessRefreshRef.current.get(targetId);
       if (existingInFlight) {
         await existingInFlight;
-        return;
+        if (!forceRefresh) return;
       }
 
       const refreshTask = (async () => {
@@ -6495,8 +6536,9 @@ export default function App() {
           const cached = loadGroupCache(targetId);
           let tok = await getFreshDriveAccessToken({
             emailHint: activeUserEmail,
-            userInitiated: Boolean(forceRefresh),
-            verifyLive: Boolean(forceRefresh),
+            userInitiated: Boolean(forceRefresh || manualTrigger),
+            verifyLive: Boolean(forceRefresh || manualTrigger),
+            allowInteractiveFallback: Boolean(manualTrigger),
           });
           const authUid = getCurrentAuthUser()?.uid;
           const cleanActiveEmail = (activeUserEmail || getCurrentAuthUser()?.email || '')
@@ -6519,7 +6561,7 @@ export default function App() {
           ).trim();
 
           if (!isLocalPendingGroupId(resolvedGroupDriveId) && isOnline && tok) {
-            if (!cached?.pendingSync && !getSheetsRateLimitState().isCoolingDown && forceRefresh) {
+            if (!getSheetsRateLimitState().isCoolingDown && forceRefresh) {
               try {
                 const loadedCloud = await loadSpreadsheetSnapshot(tok, resolvedGroupDriveId, {
                   forceRefresh: true,
@@ -6533,7 +6575,8 @@ export default function App() {
                   const refreshed = await getFreshDriveAccessToken({
                     force: true,
                     emailHint: activeUserEmail,
-                    userInitiated: Boolean(forceRefresh),
+                    userInitiated: Boolean(forceRefresh || manualTrigger),
+                    allowInteractiveFallback: Boolean(manualTrigger),
                   });
                   if (refreshed) {
                     tok = refreshed;
@@ -6584,7 +6627,8 @@ export default function App() {
                   const refreshed = await getFreshDriveAccessToken({
                     force: true,
                     emailHint: activeUserEmail,
-                    userInitiated: Boolean(forceRefresh),
+                    userInitiated: Boolean(forceRefresh || manualTrigger),
+                    allowInteractiveFallback: Boolean(manualTrigger),
                   });
                   if (refreshed) {
                     tok = refreshed;
@@ -6804,6 +6848,8 @@ export default function App() {
       const dirTok = await getFreshDriveAccessToken({
         emailHint: activeUserEmail,
         userInitiated: true,
+        verifyLive: true,
+        allowInteractiveFallback: true,
       });
       if (dirTok) {
         await trashAttendanceFolderDeviceEntries(dirTok, attendanceFolderId, cleanId).catch(
@@ -6845,168 +6891,6 @@ export default function App() {
       userInitiated: true,
       verifyTokenBeforeWrite: true,
       allowInteractiveFallback: true,
-    });
-  };
-
-  const handleRegenerateGroupLink = async () => {
-    const activeSession = sessionRef.current || session;
-    if (
-      !activeSession?.spreadsheetId ||
-      activeSession.mode !== 'create-group' ||
-      !activeSession.isAdmin ||
-      activeSession.isDemo
-    ) {
-      return;
-    }
-    accessMutationVersionRef.current += 1;
-    const rawTargetId = activeSession.spreadsheetId;
-    const mappedId = promotedGroupIdMapRef.current[rawTargetId];
-    const oldDriveId =
-      mappedId && !isLocalPendingGroupId(mappedId) ? mappedId : rawTargetId;
-    if (isLocalPendingGroupId(oldDriveId)) {
-      throw new Error('Este grupo aún no se ha sincronizado con Google Drive.');
-    }
-
-    let tok = await getFreshDriveAccessToken({
-      emailHint: activeUserEmail,
-      userInitiated: true,
-      verifyLive: true,
-      allowInteractiveFallback: true,
-    });
-    if (!tok) {
-      setNeedsGoogleReconnect(true);
-      throw new Error('Conecta tu sesión de Google Drive para regenerar el enlace del grupo.');
-    }
-
-    const cachedFolderId =
-      loadGroupCache(oldDriveId)?.snapshot.groupAccess?.attendanceFolderId ||
-      groupAccess.attendanceFolderId;
-    const currentSnap: AtrilRepertoireSnapshot = {
-      songs,
-      repertorios,
-      ritmosOrder,
-      groupAccess: cachedFolderId
-        ? { ...groupAccess, attendanceFolderId: cachedFolderId }
-        : groupAccess,
-      trash,
-    };
-
-    let created: DriveSheetSummary;
-    try {
-      created = await regenerateGroupDriveFile({
-        accessToken: tok,
-        oldFileId: oldDriveId,
-        groupName: activeSession.workspaceName,
-        snapshot: currentSnap,
-      });
-    } catch (err) {
-      if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 403)) {
-        invalidateAccessToken();
-        accessTokenRef.current = null;
-        setAccessToken(null);
-        tok = await getFreshDriveAccessToken({
-          force: true,
-          emailHint: activeUserEmail,
-          userInitiated: true,
-          allowInteractiveFallback: true,
-        });
-        if (!tok) {
-          setNeedsGoogleReconnect(true);
-          throw new Error(
-            'Tu sesión de Google Drive expiró o perdió permisos (403). Reconecta tu cuenta e intenta de nuevo.'
-          );
-        }
-        created = await regenerateGroupDriveFile({
-          accessToken: tok,
-          oldFileId: oldDriveId,
-          groupName: activeSession.workspaceName,
-          snapshot: currentSnap,
-        });
-      } else {
-        throw err;
-      }
-    }
-
-    deletedGroupIdsRef.current.add(rawTargetId);
-    deletedGroupIdsRef.current.add(oldDriveId);
-    removeGroupCache(rawTargetId);
-    removeGroupCache(oldDriveId);
-    invalidateSpreadsheetCache(rawTargetId);
-    invalidateSpreadsheetCache(oldDriveId);
-    clearWorkspaceSingersLocalStorage({
-      mode: 'create-group',
-      spreadsheetId: oldDriveId,
-    });
-
-    const {
-      attendanceFolderId: _discardOldFolderId,
-      accessLogFileId: _discardOldLogId,
-      ...restRegenAccess
-    } = groupAccess;
-    const updatedGroupAccess: GroupAccessConfig = {
-      ...restRegenAccess,
-      ...(created.attendanceFolderId ? { attendanceFolderId: created.attendanceFolderId } : {}),
-    };
-    setGroupAccess(updatedGroupAccess);
-    const updatedSnap: AtrilRepertoireSnapshot = {
-      ...currentSnap,
-      groupAccess: updatedGroupAccess,
-    };
-
-    const cleanName = cleanGroupTitle(created.name) || cleanGroupTitle(activeSession.workspaceName) || 'GRUPO';
-    const newUrl = created.webViewLink || buildDriveFileViewUrl(created.id);
-    const newSummary: DriveSheetSummary = {
-      id: created.id,
-      name: created.name,
-      webViewLink: newUrl,
-    };
-
-    const nextOwned = dedupeGroupSummaries([
-      newSummary,
-      ...loadOwnedGroupsCache().filter((g) => g.id !== rawTargetId && g.id !== oldDriveId),
-    ]);
-    saveOwnedGroupsCache(nextOwned);
-    setExistingGroups(nextOwned);
-
-    const nowIso = new Date().toISOString();
-    saveGroupCache(created.id, {
-      title: cleanName,
-      spreadsheetId: created.id,
-      spreadsheetUrl: newUrl,
-      isPublicReadOnly: true,
-      snapshot: updatedSnap,
-      syncedSnapshot: updatedSnap,
-      updatedAt: nowIso,
-      lastSyncedAt: nowIso,
-      pendingSync: false,
-    });
-
-    activeWorkspaceKeyRef.current = `create-group:${created.id}`;
-    const updatedSession: WorkspaceSession = {
-      ...activeSession,
-      workspaceName: cleanName,
-      spreadsheetId: created.id,
-      spreadsheetUrl: newUrl,
-      shareInviteUrl: buildGroupInviteUrl(created.id, cleanName),
-      isPublicReadOnly: true,
-      clientKey: created.id,
-    };
-    sessionRef.current = updatedSession;
-    setSession(updatedSession);
-    setLastDriveSyncAt(nowIso);
-    saveLastNavigation({
-      stage: 'workspace',
-      mode: 'create-group',
-      spreadsheetId: created.id,
-      workspaceName: cleanName,
-      view: workspaceNavRef.current.view,
-      activeContextMode: workspaceNavRef.current.activeContextMode,
-      activeGenero: workspaceNavRef.current.activeGenero,
-      activeRitmo: workspaceNavRef.current.activeRitmo,
-      activeRepertorio: workspaceNavRef.current.activeRepertorio,
-      activeSongId: workspaceNavRef.current.activeSongId,
-      currentPlayingIndex: workspaceNavRef.current.currentPlayingIndex,
-      updatedAt: nowIso,
     });
   };
 
@@ -7069,7 +6953,10 @@ export default function App() {
           saveOwnedGroupsCache(nextOwnedDemo);
         } else {
           if (isDriveGroup) {
-            addPendingTrashGroupId(targetId);
+            addPendingTrashGroupId(targetId, {
+              attendanceFolderId: folderIdToTrash,
+              groupName: cleanName,
+            });
           }
           const nextOwned = dedupeGroupSummaries([
             ...loadOwnedGroupsCache(),
@@ -7115,6 +7002,7 @@ export default function App() {
             try {
               await trashDriveSpreadsheet(silentToken, targetId, {
                 attendanceFolderId: folderIdToTrash,
+                groupName: cleanName,
               });
               removePendingTrashGroupId(targetId);
             } catch (err) {
@@ -7122,7 +7010,10 @@ export default function App() {
                 invalidateAccessToken();
                 setAccessToken(null);
               }
-              addPendingTrashGroupId(targetId);
+              addPendingTrashGroupId(targetId, {
+                attendanceFolderId: folderIdToTrash,
+                groupName: cleanName,
+              });
             }
           })();
         }
@@ -7721,7 +7612,6 @@ export default function App() {
         blockedDevices={blockedDevices}
         onRefreshAccessLists={handleRefreshAccessLists}
         onEnablePublicSharing={handleEnablePublicSharing}
-        onRegenerateInviteLink={handleRegenerateGroupLink}
         onSyncNow={async () => {
           if (accessTokenRef.current) {
             await handleReloadFromCloud();

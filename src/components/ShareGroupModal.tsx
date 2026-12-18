@@ -5,7 +5,6 @@ import {
   Link2,
   MessageCircle,
   RefreshCw,
-  RotateCcw,
   Share2,
   ShieldBan,
   ShieldCheck,
@@ -31,9 +30,8 @@ interface ShareGroupModalProps {
   hasLiveToken?: boolean;
   joinedDevices: GroupDeviceEntry[];
   blockedDevices: GroupDeviceEntry[];
-  onRefreshAccessLists: (forceRefresh?: boolean) => Promise<void>;
+  onRefreshAccessLists: (forceRefresh?: boolean, manualTrigger?: boolean) => Promise<void>;
   onEnablePublicSharing: () => Promise<void>;
-  onRegenerateInviteLink?: () => Promise<void>;
   onSyncNow?: () => Promise<void>;
   onBlockDevice: (device: GroupDeviceEntry) => Promise<void> | void;
   onUnblockDevice: (device: GroupDeviceEntry) => Promise<void>;
@@ -67,7 +65,6 @@ export function ShareGroupModal({
   blockedDevices,
   onRefreshAccessLists,
   onEnablePublicSharing,
-  onRegenerateInviteLink,
   onSyncNow,
   onBlockDevice,
   onUnblockDevice,
@@ -75,9 +72,6 @@ export function ShareGroupModal({
 }: ShareGroupModalProps) {
   const [copied, setCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [isRegenerating, setIsRegenerating] = useState(false);
-  const [regeneratedBanner, setRegeneratedBanner] = useState(false);
-  const [linkActionError, setLinkActionError] = useState<string | null>(null);
 
   const [blockingDeviceId, setBlockingDeviceId] = useState<string | null>(null);
   const [unblockingDeviceId, setUnblockingDeviceId] = useState<string | null>(null);
@@ -94,11 +88,8 @@ export function ShareGroupModal({
   useEffect(() => {
     if (!isOpen) {
       setBlockError(null);
-      setLinkActionError(null);
-      setRegeneratedBanner(false);
       setBlockingDeviceId(null);
       setUnblockingDeviceId(null);
-      setIsRegenerating(false);
       return;
     }
   }, [isOpen]);
@@ -183,29 +174,11 @@ export function ShareGroupModal({
 
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
+    setBlockError(null);
     try {
-      await onRefreshAccessLists(true);
+      await onRefreshAccessLists(true, true);
     } finally {
       setIsRefreshing(false);
-    }
-  };
-
-  const handleRegenerateClick = async () => {
-    if (!onRegenerateInviteLink || isRegenerating) return;
-    setLinkActionError(null);
-    setRegeneratedBanner(false);
-    setIsRegenerating(true);
-    try {
-      await onRegenerateInviteLink();
-      setRegeneratedBanner(true);
-    } catch (err) {
-      setLinkActionError(
-        err instanceof Error && err.message
-          ? err.message
-          : 'No se pudo regenerar el enlace del grupo en Google Drive.'
-      );
-    } finally {
-      setIsRegenerating(false);
     }
   };
 
@@ -272,7 +245,7 @@ export function ShareGroupModal({
           </button>
         </div>
 
-        {/* 1. Simple Link Sharing + Regenerate Link */}
+        {/* 1. Simple Link Sharing */}
         <div className="min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 sm:p-4 space-y-3">
           {isPendingDrive ? (
             <div className="space-y-2.5">
@@ -376,30 +349,7 @@ export function ShareGroupModal({
                   <MessageCircle className="h-4 w-4" />
                   Enviar enlace por WhatsApp
                 </a>
-                {onRegenerateInviteLink && !isDemoGroup && (
-                  <button
-                    type="button"
-                    disabled={isRegenerating || !isOnline}
-                    onClick={() => void handleRegenerateClick()}
-                    title="Crea un enlace nuevo e invalida inmediatamente el archivo anterior"
-                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 px-3.5 py-1.5 text-xs font-bold text-amber-800 dark:text-amber-200 transition-colors disabled:opacity-50 cursor-pointer"
-                  >
-                    <RotateCcw className={`h-3.5 w-3.5 ${isRegenerating ? 'animate-spin' : ''}`} />
-                    <span>{isRegenerating ? 'Regenerando...' : 'Regenerar enlace'}</span>
-                  </button>
-                )}
               </div>
-
-              {regeneratedBanner && (
-                <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                  Nuevo enlace generado. El enlace anterior fue invalidado y los accesos previos quedaron bloqueados.
-                </p>
-              )}
-              {linkActionError && (
-                <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
-                  {linkActionError}
-                </p>
-              )}
             </>
           )}
         </div>
@@ -446,10 +396,12 @@ export function ShareGroupModal({
                       <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate">
                         <Smartphone className="h-3 w-3 shrink-0" />
                         <span className="truncate">
-                          {dev.browser && dev.browser !== dev.name ? `${dev.browser} • ` : ''}
-                          {dev.lastSeenAt
-                            ? `Ingresó • ${formatShortDate(dev.lastSeenAt)}`
-                            : 'Integrante conectado'}
+                          <span className="chord-font font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">{dev.deviceId}</span>
+                          {dev.email ? ` • ${dev.email}` : ''}
+                          {dev.browser && dev.browser !== dev.name ? ` • ${dev.browser}` : ''}
+                          {(dev.joinedAt || dev.lastSeenAt)
+                            ? ` • ${formatShortDate(dev.joinedAt || dev.lastSeenAt)}`
+                            : ''}
                         </span>
                       </span>
                     </div>
@@ -507,7 +459,8 @@ export function ShareGroupModal({
                         {dev.name || 'Equipo vetado'}
                       </span>
                       <span className="text-[11px] text-rose-600 dark:text-rose-400 block truncate">
-                        Acceso bloqueado
+                        <span className="chord-font font-semibold">{dev.deviceId}</span>
+                        {' • Acceso bloqueado'}
                         {dev.lastSeenAt ? ` • ${formatShortDate(dev.lastSeenAt)}` : ''}
                       </span>
                     </div>

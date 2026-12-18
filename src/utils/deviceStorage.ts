@@ -617,24 +617,60 @@ export function saveMemberDisplayName(name: string): void {
   }
 }
 
+const PENDING_TRASH_META_KEY = 'atril_pending_trash_meta_v1';
+
+export interface PendingTrashGroupMeta {
+  attendanceFolderId?: string;
+  groupName?: string;
+}
+
 export function loadPendingTrashGroupIds(): string[] {
   const parsed = readCachedJson<unknown>(PENDING_TRASH_GROUPS_KEY);
   if (!Array.isArray(parsed)) return [];
   return parsed.map((id) => String(id).trim()).filter(Boolean);
 }
 
-export function addPendingTrashGroupId(spreadsheetId: string): void {
+export function loadPendingTrashGroupMeta(spreadsheetId: string): PendingTrashGroupMeta | null {
+  const cleanId = spreadsheetId.trim();
+  if (!cleanId) return null;
+  const parsed = readCachedJson<Record<string, PendingTrashGroupMeta>>(PENDING_TRASH_META_KEY);
+  if (!parsed || typeof parsed !== 'object') return null;
+  const entry = parsed[cleanId];
+  return entry && typeof entry === 'object' ? entry : null;
+}
+
+export function addPendingTrashGroupId(
+  spreadsheetId: string,
+  meta?: PendingTrashGroupMeta
+): void {
   const cleanId = spreadsheetId.trim();
   if (!cleanId) return;
   const current = loadPendingTrashGroupIds();
-  if (current.includes(cleanId)) return;
-  writeWorkspaceCacheImmediate(PENDING_TRASH_GROUPS_KEY, JSON.stringify([...current, cleanId]));
+  if (!current.includes(cleanId)) {
+    writeWorkspaceCacheImmediate(PENDING_TRASH_GROUPS_KEY, JSON.stringify([...current, cleanId]));
+  }
+  if (meta && (meta.attendanceFolderId?.trim() || meta.groupName?.trim())) {
+    const existingMeta =
+      readCachedJson<Record<string, PendingTrashGroupMeta>>(PENDING_TRASH_META_KEY) ?? {};
+    existingMeta[cleanId] = {
+      ...(meta.attendanceFolderId?.trim()
+        ? { attendanceFolderId: meta.attendanceFolderId.trim() }
+        : {}),
+      ...(meta.groupName?.trim() ? { groupName: meta.groupName.trim() } : {}),
+    };
+    writeWorkspaceCacheImmediate(PENDING_TRASH_META_KEY, JSON.stringify(existingMeta));
+  }
 }
 
 export function removePendingTrashGroupId(spreadsheetId: string): void {
   const cleanId = spreadsheetId.trim();
   const next = loadPendingTrashGroupIds().filter((id) => id !== cleanId);
   writeWorkspaceCacheImmediate(PENDING_TRASH_GROUPS_KEY, JSON.stringify(next));
+  const existingMeta = readCachedJson<Record<string, PendingTrashGroupMeta>>(PENDING_TRASH_META_KEY);
+  if (existingMeta && cleanId in existingMeta) {
+    delete existingMeta[cleanId];
+    writeWorkspaceCacheImmediate(PENDING_TRASH_META_KEY, JSON.stringify(existingMeta));
+  }
 }
 
 export interface PendingGroupJoinRecord {
