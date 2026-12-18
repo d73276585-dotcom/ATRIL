@@ -246,6 +246,8 @@ export function isPopupFallbackError(err: unknown): boolean {
     msg.includes('window.closed') ||
     msg.includes('popup-closed-by-user') ||
     msg.includes('popup-blocked') ||
+    msg.includes('popup_blocked') ||
+    msg.includes('failed to open popup window') ||
     msg.includes('popup_failed_to_open') ||
     msg.includes('popup_closed')
   );
@@ -275,11 +277,20 @@ export function isEmbeddedIframe(): boolean {
   }
 }
 
+export const preloadGoogleGis = (): void => {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const win = window as unknown as GoogleAccountsWindow;
+  if (win.google?.accounts?.oauth2?.initTokenClient) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  void ensureGisLoaded().catch(() => {});
+};
+
 export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: () => void
 ) => {
   let active = true;
+  preloadGoogleGis();
 
   const hydrate = async () => {
     try {
@@ -527,7 +538,7 @@ export const googleSignIn = async (
     const emailMatches = !normHint || !normCurrent || normHint === normCurrent;
     const existingToken =
       cachedAccessToken ||
-      (await loadCachedDriveTokenAsync(currentUser?.email || loginHint || null));
+      loadCachedDriveToken(currentUser?.email || loginHint || null);
     if (currentUser && existingToken && emailMatches) {
       cachedAccessToken = existingToken;
       return {
@@ -563,7 +574,13 @@ export const googleSignIn = async (
         throw new Error('Falta configurar el ID de cliente OAuth de Google.');
       }
 
-      const g = await ensureGisLoaded();
+      const syncGis =
+        typeof window !== 'undefined'
+          ? (window as unknown as GoogleAccountsWindow).google
+          : undefined;
+      const g = syncGis?.accounts?.oauth2?.initTokenClient
+        ? syncGis
+        : await ensureGisLoaded();
       const oauth2 = g.accounts?.oauth2;
       if (!oauth2?.initTokenClient) {
         throw new Error('El cliente OAuth de Google no está disponible.');
@@ -593,6 +610,10 @@ export const googleSignIn = async (
           reject(err);
         };
 
+        let retriedEmptyPrompt = false;
+        let activePrompt =
+          forcePrompt || silentRenewalState.requiresInteraction ? 'select_account' : '';
+
         try {
           const client = oauth2.initTokenClient({
             client_id: GOOGLE_CLIENT_ID,
@@ -618,6 +639,23 @@ export const googleSignIn = async (
               try {
                 const type = String(err?.type || '').toLowerCase();
                 const rawMsg = String(err?.message || '').toLowerCase();
+                const isPopupBlocked =
+                  type === 'popup_failed_to_open' ||
+                  rawMsg.includes('failed to open popup window') ||
+                  rawMsg.includes('popup_failed_to_open') ||
+                  rawMsg.includes('popup_blocked') ||
+                  rawMsg.includes('popup-blocked');
+
+                if (isPopupBlocked && activePrompt !== '' && !retriedEmptyPrompt) {
+                  retriedEmptyPrompt = true;
+                  activePrompt = '';
+                  client.requestAccessToken({
+                    prompt: '',
+                    ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
+                  });
+                  return;
+                }
+
                 if (type === 'popup_closed') {
                   finishError(
                     new Error(
@@ -627,13 +665,13 @@ export const googleSignIn = async (
                   return;
                 }
                 if (
-                  type === 'popup_failed_to_open' ||
+                  isPopupBlocked ||
                   rawMsg.includes('window.closed') ||
                   rawMsg.includes('cross-origin-opener-policy')
                 ) {
                   finishError(
                     new Error(
-                      'No se pudo abrir o mantener la ventana de Google. Permite las ventanas emergentes e intenta de nuevo.'
+                      'El navegador bloqueó la ventana emergente de Google. Habilita las ventanas emergentes en tu navegador e intenta de nuevo.'
                     )
                   );
                   return;
@@ -647,18 +685,70 @@ export const googleSignIn = async (
             },
           });
 
-          const needsExplicitConsent =
-            forcePrompt || silentRenewalState.requiresInteraction || !loginHint?.trim();
           client.requestAccessToken({
-            prompt: needsExplicitConsent ? 'select_account' : '',
+            prompt: activePrompt,
             ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message.toLowerCase() : '';
-          if (msg.includes('window.closed') || msg.includes('cross-origin-opener-policy')) {
+          const isPopupBlocked =
+            msg.includes('failed to open popup window') ||
+            msg.includes('popup_failed_to_open') ||
+            msg.includes('popup_blocked') ||
+            msg.includes('popup-blocked');
+
+          if (isPopupBlocked) {
+            if (activePrompt !== '' && !retriedEmptyPrompt) {
+              try {
+                retriedEmptyPrompt = true;
+                activePrompt = '';
+                const retryClient = oauth2.initTokenClient({
+                  client_id: GOOGLE_CLIENT_ID,
+                  scope: [...WORKSPACE_SCOPES, 'openid', 'email', 'profile'].join(' '),
+                  ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
+                  callback: (resp) => {
+                    if (resp?.error || !resp?.access_token) {
+                      finishError(
+                        new Error(
+                          resp?.error_description ||
+                            'No se pudo obtener el token de acceso de Google Drive.'
+                        )
+                      );
+                      return;
+                    }
+                    finishSuccess(resp);
+                  },
+                  error_callback: () => {
+                    finishError(
+                      new Error(
+                        'El navegador bloqueó la ventana emergente de Google. Habilita las ventanas emergentes en tu navegador e intenta de nuevo.'
+                      )
+                    );
+                  },
+                });
+                retryClient.requestAccessToken({
+                  prompt: '',
+                  ...(loginHint?.trim() ? { hint: loginHint.trim() } : {}),
+                });
+                return;
+              } catch {
+                finishError(
+                  new Error(
+                    'El navegador bloqueó la ventana emergente de Google. Habilita las ventanas emergentes en tu navegador e intenta de nuevo.'
+                  )
+                );
+                return;
+              }
+            }
             finishError(
               new Error(
-                'El navegador restringió la ventana emergente de Google. Intenta de nuevo.'
+                'El navegador bloqueó la ventana emergente de Google. Habilita las ventanas emergentes en tu navegador e intenta de nuevo.'
+              )
+            );
+          } else if (msg.includes('window.closed') || msg.includes('cross-origin-opener-policy')) {
+            finishError(
+              new Error(
+                'El navegador restringió la ventana emergente de Google. Habilita las ventanas emergentes e intenta de nuevo.'
               )
             );
           } else {

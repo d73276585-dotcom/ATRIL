@@ -11,6 +11,7 @@ const DEVICE_ID_KEY = 'acordecloud_device_id_v1';
 const REQUEST_CODE_KEY = 'acordecloud_request_code_v1';
 const ACTIVATION_RECORD_KEY = 'acordecloud_activation_v1';
 const JOINED_GROUPS_KEY = 'atril_joined_groups_v1';
+const JOINED_GROUP_FLAGS_KEY = 'atril_joined_group_flags_v1';
 const BOUND_ACCOUNT_KEY = 'atril_bound_account_v1';
 const PERSONAL_CACHE_KEY = 'atril_personal_cache_v1';
 const OWNED_GROUPS_CACHE_KEY = 'atril_owned_groups_cache_v1';
@@ -31,6 +32,7 @@ export const WORKSPACE_STORAGE_KEYS = {
   PERSONAL_CACHE_KEY,
   OWNED_GROUPS_CACHE_KEY,
   JOINED_GROUPS_KEY,
+  JOINED_GROUP_FLAGS_KEY,
   GROUP_CACHE_PREFIX,
   PENDING_TRASH_GROUPS_KEY,
   PENDING_GROUP_JOINS_KEY,
@@ -179,6 +181,7 @@ export async function hydrateStorageFromIdb(): Promise<void> {
       (k === PERSONAL_CACHE_KEY ||
         k === OWNED_GROUPS_CACHE_KEY ||
         k === JOINED_GROUPS_KEY ||
+        k === JOINED_GROUP_FLAGS_KEY ||
         k === PENDING_TRASH_GROUPS_KEY ||
         k.startsWith(GROUP_CACHE_PREFIX))
     ) {
@@ -259,6 +262,7 @@ function isWorkspaceCacheKey(key: string): boolean {
     key === PERSONAL_CACHE_KEY ||
     key === OWNED_GROUPS_CACHE_KEY ||
     key === JOINED_GROUPS_KEY ||
+    key === JOINED_GROUP_FLAGS_KEY ||
     key === PENDING_TRASH_GROUPS_KEY ||
     key === PENDING_GROUP_JOINS_KEY ||
     key.startsWith(GROUP_CACHE_PREFIX)
@@ -311,6 +315,7 @@ export function refreshWorkspaceCacheFromLocalStorage(): void {
       PERSONAL_CACHE_KEY,
       OWNED_GROUPS_CACHE_KEY,
       JOINED_GROUPS_KEY,
+      JOINED_GROUP_FLAGS_KEY,
       PENDING_TRASH_GROUPS_KEY,
     ]);
     for (const existingKey of memoryWorkspaceCache.keys()) {
@@ -574,6 +579,47 @@ export function removeGroupCache(spreadsheetId: string): void {
   void deleteIdbStore(WORKSPACE_STORE_NAME, key);
 }
 
+function readJoinedGroupFlagsMap(): Record<string, boolean> {
+  const parsed = readCachedJson<Record<string, unknown>>(JOINED_GROUP_FLAGS_KEY);
+  if (!parsed || typeof parsed !== 'object') return {};
+  const result: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    const cleanId = k.trim();
+    if (cleanId && v === true) {
+      result[cleanId] = true;
+    }
+  }
+  return result;
+}
+
+export function isGroupJoinedOnDevice(spreadsheetId: string): boolean {
+  const cleanId = (spreadsheetId || '').trim();
+  if (!cleanId) return false;
+  const flags = readJoinedGroupFlagsMap();
+  if (flags[cleanId] === true) return true;
+  return loadJoinedGroups().some(
+    (g) => g.spreadsheetId === cleanId && g.joined !== false
+  );
+}
+
+export function markGroupJoinedOnDevice(spreadsheetId: string): void {
+  const cleanId = (spreadsheetId || '').trim();
+  if (!cleanId) return;
+  const flags = readJoinedGroupFlagsMap();
+  if (flags[cleanId] === true) return;
+  flags[cleanId] = true;
+  writeWorkspaceCacheImmediate(JOINED_GROUP_FLAGS_KEY, JSON.stringify(flags));
+}
+
+export function clearGroupJoinedOnDevice(spreadsheetId: string): void {
+  const cleanId = (spreadsheetId || '').trim();
+  if (!cleanId) return;
+  const flags = readJoinedGroupFlagsMap();
+  if (!(cleanId in flags)) return;
+  delete flags[cleanId];
+  writeWorkspaceCacheImmediate(JOINED_GROUP_FLAGS_KEY, JSON.stringify(flags));
+}
+
 export function loadJoinedGroups(): SavedJoinedGroup[] {
   const parsed = readCachedJson<unknown>(JOINED_GROUPS_KEY);
   if (!Array.isArray(parsed)) return [];
@@ -584,15 +630,26 @@ export function loadJoinedGroups(): SavedJoinedGroup[] {
 }
 
 export function saveJoinedGroup(group: SavedJoinedGroup): SavedJoinedGroup[] {
-  const current = loadJoinedGroups().filter(
-    (g) => g.spreadsheetId !== group.spreadsheetId
-  );
-  const next = [group, ...current].slice(0, 20);
+  const all = loadJoinedGroups();
+  const existing = all.find((g) => g.spreadsheetId === group.spreadsheetId);
+  const current = all.filter((g) => g.spreadsheetId !== group.spreadsheetId);
+  const normalizedGroup: SavedJoinedGroup = {
+    ...group,
+    joined: group.joined ?? true,
+    joinedAt:
+      group.joinedAt ||
+      existing?.joinedAt ||
+      group.lastOpenedAt ||
+      new Date().toISOString(),
+  };
+  markGroupJoinedOnDevice(group.spreadsheetId);
+  const next = [normalizedGroup, ...current].slice(0, 20);
   writeWorkspaceCacheImmediate(JOINED_GROUPS_KEY, JSON.stringify(next));
   return next;
 }
 
 export function removeJoinedGroup(spreadsheetId: string): SavedJoinedGroup[] {
+  clearGroupJoinedOnDevice(spreadsheetId);
   const next = loadJoinedGroups().filter((g) => g.spreadsheetId !== spreadsheetId);
   writeWorkspaceCacheImmediate(JOINED_GROUPS_KEY, JSON.stringify(next));
   return next;

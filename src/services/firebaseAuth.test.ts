@@ -309,3 +309,92 @@ test('validateAndRefreshDriveToken detects 403 on live check, invalidates stale 
     (globalThis as { window?: unknown }).window = origWindow;
   }
 });
+
+test('googleSignIn uses prompt: "" by default and retries/reports popup blocked notice on Failed to open popup window', async () => {
+  const origLocal = (globalThis as { localStorage?: Storage }).localStorage;
+  const origSession = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origFetch = globalThis.fetch;
+
+  const localStore = createMemoryStorage();
+  const sessionStore = createMemoryStorage();
+  const promptsUsed: Array<string | undefined> = [];
+  let mode: 'ok' | 'retry_then_ok' | 'always_blocked' = 'ok';
+
+  (globalThis as { localStorage?: Storage }).localStorage = localStore;
+  (globalThis as { sessionStorage?: Storage }).sessionStorage = sessionStore;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({ sub: 'sub-1', email: 'invitado@gmail.com', name: 'Carlos Invitado' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )) as typeof fetch;
+
+  (globalThis as { window?: unknown }).window = {
+    google: {
+      accounts: {
+        oauth2: {
+          initTokenClient: (config: {
+            callback: (resp: { access_token?: string; expires_in?: number }) => void;
+            error_callback?: (err: { type?: string; message?: string }) => void;
+          }) => ({
+            requestAccessToken: (override?: { prompt?: string }) => {
+              promptsUsed.push(override?.prompt);
+              if (mode === 'always_blocked') {
+                config.error_callback?.({
+                  type: 'popup_failed_to_open',
+                  message: 'Failed to open popup window',
+                });
+                return;
+              }
+              if (mode === 'retry_then_ok' && override?.prompt === 'select_account') {
+                config.error_callback?.({
+                  type: 'popup_failed_to_open',
+                  message: 'Failed to open popup window',
+                });
+                return;
+              }
+              config.callback({ access_token: 'ya29.guest_ok', expires_in: 3600 });
+            },
+          }),
+        },
+      },
+    },
+  };
+
+  try {
+    await logoutGoogle();
+    resetSilentDriveRenewalState();
+    resetDriveTokenRequestGuardForTests();
+
+    // 1) Normal guest click uses prompt: '' even without loginHint
+    const res1 = await googleSignIn();
+    assert.equal(res1?.accessToken, 'ya29.guest_ok');
+    assert.deepEqual(promptsUsed, ['']);
+
+    // 2) If select_account fails with popup_failed_to_open, falls back automatically to prompt: ''
+    await logoutGoogle();
+    resetDriveTokenRequestGuardForTests();
+    promptsUsed.length = 0;
+    mode = 'retry_then_ok';
+    const res2 = await googleSignIn({ forcePrompt: true });
+    assert.equal(res2?.accessToken, 'ya29.guest_ok');
+    assert.deepEqual(promptsUsed, ['select_account', '']);
+
+    // 3) If popup remains blocked, reports concise Spanish notice asking to enable popups
+    await logoutGoogle();
+    resetDriveTokenRequestGuardForTests();
+    promptsUsed.length = 0;
+    mode = 'always_blocked';
+    await assert.rejects(
+      () => googleSignIn(),
+      /Habilita las ventanas emergentes/i
+    );
+  } finally {
+    await logoutGoogle();
+    resetDriveTokenRequestGuardForTests();
+    globalThis.fetch = origFetch;
+    (globalThis as { localStorage?: Storage }).localStorage = origLocal;
+    (globalThis as { sessionStorage?: Storage }).sessionStorage = origSession;
+    (globalThis as { window?: unknown }).window = origWindow;
+  }
+});

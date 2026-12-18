@@ -1,5 +1,7 @@
+import { useEffect } from 'react';
 import { Moon, ShieldCheck, Sun } from 'lucide-react';
 import { AtrilBrandIcon } from './AtrilBrandIcon';
+import { preloadGoogleGis } from '../services/firebaseAuth';
 
 interface GoogleConnectScreenProps {
   isConnecting: boolean;
@@ -24,6 +26,10 @@ export function GoogleConnectScreen({
   onSignIn,
   onOpenPrivacy,
 }: GoogleConnectScreenProps) {
+  useEffect(() => {
+    preloadGoogleGis();
+  }, []);
+
   const cleanPendingGroup = (pendingGroupName || '').trim();
   const titleText = isGuestGroupJoin && cleanPendingGroup ? `Unirse a ${cleanPendingGroup}` : 'ATRIL';
   const descriptionText = isGuestGroupJoin

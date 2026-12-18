@@ -2053,3 +2053,54 @@ test('trashAttendanceFolderDeviceEntries trashes attendance file and falls back 
     resetSheetsRateLimitState();
   }
 });
+
+test('registerGuestDriveAttendance logs console.error and throws GoogleWorkspaceError when Drive API fails to create file', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalConsoleError = console.error;
+  const loggedErrors: unknown[][] = [];
+
+  resetSheetsRateLimitState();
+  resetDriveAttendanceCacheForTests();
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args);
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    if (url.includes('/drive/v3/files?q=') && method === 'GET') {
+      return new Response(JSON.stringify({ files: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
+      return new Response('Internal Drive Write Error', { status: 500 });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await assert.rejects(
+      () =>
+        registerGuestDriveAttendance({
+          accessToken: 'tok-guest-fail',
+          attendanceFolderId: 'folder-att-fail',
+          deviceId: 'dev-fail1',
+          name: 'Ana Pérez',
+          email: 'ana@banda.com',
+        }),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 500
+    );
+    assert.ok(
+      loggedErrors.some((args) =>
+        String(args[0] || '').includes('[ATRIL Asistencia Drive]')
+      )
+    );
+  } finally {
+    console.error = originalConsoleError;
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    resetDriveAttendanceCacheForTests();
+  }
+});

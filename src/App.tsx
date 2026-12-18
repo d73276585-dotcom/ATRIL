@@ -59,6 +59,7 @@ import {
   hasPendingCloudSync,
   hydrateStorageFromIdb,
   isDriveLinkedFlag,
+  isGroupJoinedOnDevice,
   loadBoundGoogleAccount,
   loadCachedDriveTokenAsync,
   loadGroupCache,
@@ -70,6 +71,7 @@ import {
   loadPersonalCache,
   loadSavedActivation,
   loadSavedActivationAsync,
+  markGroupJoinedOnDevice,
   refreshWorkspaceCacheFromLocalStorage,
   removeGroupCache,
   removeJoinedGroup,
@@ -1544,47 +1546,74 @@ export default function App() {
       ).trim();
       const driveToken = (options?.accessToken ?? accessTokenRef.current ?? '').trim();
 
-      if (
-        !options?.skipRemote &&
-        folderId &&
-        driveToken &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
-      ) {
-        registeredSessionJoinsRef.current.add(`${sheetId}:${cleanDevId}`);
-        try {
-          const driveEntry = await registerGuestDriveAttendance({
-            accessToken: driveToken,
-            attendanceFolderId: folderId,
+      if (!isDemoOrLocal && !options?.skipRemote && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        if (!folderId) {
+          console.error('[ATRIL Asistencia Drive] El grupo no tiene attendanceFolderId configurado; no se pudo crear <deviceId>.json:', {
+            sheetId,
             deviceId: cleanDevId,
-            name: preferredInput || cleanName,
             email: cleanEmail,
-            userAgent: ua,
-            forceRefresh: Boolean(options?.forceRemoteWrite),
           });
-          return { allowed: true, entry: driveEntry ?? entry };
-        } catch (err) {
-          if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 403)) {
-            invalidateAccessToken();
-            accessTokenRef.current = null;
-            setAccessToken(null);
-            const refreshedTok = await getFreshDriveAccessToken({
-              force: true,
-              emailHint: cleanEmail,
-              userInitiated: true,
-              verifyLive: true,
-            }).catch(() => null);
-            if (refreshedTok) {
-              const retryEntry = await registerGuestDriveAttendance({
-                accessToken: refreshedTok,
-                attendanceFolderId: folderId,
-                deviceId: cleanDevId,
-                name: preferredInput || cleanName,
-                email: cleanEmail,
-                userAgent: ua,
-                forceRefresh: true,
+        } else if (!driveToken) {
+          if (options?.forceRemoteWrite) {
+            console.error('[ATRIL Asistencia Drive] Falta token OAuth del invitado para crear <deviceId>.json en attendanceFolderId:', {
+              sheetId,
+              attendanceFolderId: folderId,
+              deviceId: cleanDevId,
+              email: cleanEmail,
+            });
+          }
+        } else {
+          registeredSessionJoinsRef.current.add(`${sheetId}:${cleanDevId}`);
+          try {
+            const driveEntry = await registerGuestDriveAttendance({
+              accessToken: driveToken,
+              attendanceFolderId: folderId,
+              deviceId: cleanDevId,
+              name: preferredInput || cleanName,
+              email: cleanEmail,
+              userAgent: ua,
+              forceRefresh: Boolean(options?.forceRemoteWrite),
+            });
+            return { allowed: true, entry: driveEntry ?? entry };
+          } catch (err) {
+            console.error('[ATRIL Asistencia Drive] Error al crear/actualizar archivo de asistencia en Drive:', {
+              sheetId,
+              attendanceFolderId: folderId,
+              deviceId: cleanDevId,
+              email: cleanEmail,
+              status: err instanceof GoogleWorkspaceError ? err.status : undefined,
+              error: err instanceof Error ? err.message : err,
+            });
+            if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 403)) {
+              invalidateAccessToken();
+              accessTokenRef.current = null;
+              setAccessToken(null);
+              const refreshedTok = await getFreshDriveAccessToken({
+                force: true,
+                emailHint: cleanEmail,
+                userInitiated: true,
               }).catch(() => null);
-              if (retryEntry) {
-                return { allowed: true, entry: retryEntry };
+              if (refreshedTok) {
+                const retryEntry = await registerGuestDriveAttendance({
+                  accessToken: refreshedTok,
+                  attendanceFolderId: folderId,
+                  deviceId: cleanDevId,
+                  name: preferredInput || cleanName,
+                  email: cleanEmail,
+                  userAgent: ua,
+                  forceRefresh: true,
+                }).catch((retryErr) => {
+                  console.error('[ATRIL Asistencia Drive] Falló el reintento de registro de asistencia en Drive:', {
+                    sheetId,
+                    attendanceFolderId: folderId,
+                    deviceId: cleanDevId,
+                    error: retryErr instanceof Error ? retryErr.message : retryErr,
+                  });
+                  return null;
+                });
+                if (retryEntry) {
+                  return { allowed: true, entry: retryEntry };
+                }
               }
             }
           }
@@ -1863,24 +1892,19 @@ export default function App() {
         return true;
       }
 
-      // 3) Online guest opening (?g=<fileId>): require live Google OAuth token first so we can write <deviceId>.json in Asistencia:
-      let liveGuestToken = openOptions?.authUserOverride
-        ? tok ||
-          accessTokenRef.current ||
-          (await getFreshDriveAccessToken({
-            emailHint: emailForCheck,
-            userInitiated: false,
-          }))
-        : await getFreshDriveAccessToken({
-            emailHint: emailForCheck,
-            userInitiated: false,
-            verifyLive: openOptions?.requireOAuthToken !== false,
-          });
-      if (!liveGuestToken && openOptions?.requireOAuthToken === false) {
-        liveGuestToken = tok || accessTokenRef.current || null;
-      }
+      // 3) Online guest opening (?g=<fileId>): require Google OAuth token only on first join;
+      //    once joined + token cached or marked joined locally, do NOT re-prompt Continuar con Google on reload
+      const alreadyJoined = isGroupJoinedOnDevice(groupSheetId);
+      let liveGuestToken =
+        tok ||
+        accessTokenRef.current ||
+        (await getFreshDriveAccessToken({
+          emailHint: emailForCheck,
+          userInitiated: false,
+          verifyLive: false,
+        }));
 
-      if (!liveGuestToken && openOptions?.requireOAuthToken !== false) {
+      if (!liveGuestToken && !alreadyJoined && openOptions?.requireOAuthToken !== false) {
         setPendingSharedGroupLink(sharedGroupParam);
         if (mounted) {
           stageRef.current = 'google-connect';
@@ -2007,7 +2031,7 @@ export default function App() {
             accessToken: liveGuestToken,
             attendanceFolderId: freshCheck.snapshot.groupAccess?.attendanceFolderId,
             authUser: activeAuthUser,
-            forceRemoteWrite: true,
+            forceRemoteWrite: Boolean(liveGuestToken),
           }
         );
 
@@ -2037,12 +2061,15 @@ export default function App() {
           lastSyncedAt: freshSyncIso,
           lastAccessBlocked: false,
         });
+        markGroupJoinedOnDevice(groupSheetId);
         setJoinedGroups(
           saveJoinedGroup({
             spreadsheetId: groupSheetId,
             name: cleanFreshName,
             inviteLink: cleanInviteUrl,
             lastOpenedAt: freshSyncIso,
+            joined: true,
+            joinedAt: cached?.updatedAt || freshSyncIso,
           })
         );
         const workspaceKey = `join-group:${groupSheetId}`;
@@ -2418,9 +2445,13 @@ export default function App() {
           const def = defaultWorkspaceNavState();
           workspaceNavRef.current = def;
           setWorkspaceNavState(def);
+          const pendingPayload = extractShareGroupPayload(sharedGroupParam);
+          const alreadyJoinedPending = pendingPayload?.spreadsheetId
+            ? isGroupJoinedOnDevice(pendingPayload.spreadsheetId)
+            : false;
           if (
             await tryOpenPendingSharedGroup(sharedGroupParam, devId, effectiveBound, cachedTok, {
-              requireOAuthToken: true,
+              requireOAuthToken: !alreadyJoinedPending,
               authUserOverride: currentAuthUser,
             })
           ) {
@@ -3350,9 +3381,8 @@ export default function App() {
     deviceConflictRef.current = false;
     setIsAuthBusy(true);
     try {
-      const existingBound = boundAccount ?? (await loadBoundGoogleAccount());
-      const activeDeviceId = deviceId || (await getOrCreateDeviceIdentity()).deviceId;
-      if (!deviceId) setDeviceId(activeDeviceId);
+      const existingBound =
+        boundAccount ?? boundAccountRef.current ?? getBoundGoogleAccount();
 
       const outcome = await googleSignIn({
         loginHint: existingBound?.email || pendingEmail || undefined,
@@ -3361,6 +3391,12 @@ export default function App() {
       if (!outcome || outcome.status === 'redirecting') {
         return null;
       }
+
+      const activeDeviceId =
+        (deviceId || deviceIdRef.current || '').trim() ||
+        (await getOrCreateDeviceIdentity()).deviceId;
+      if (!deviceId) setDeviceId(activeDeviceId);
+      deviceIdRef.current = activeDeviceId;
 
       const signedUser = outcome.user;
       const token = outcome.accessToken;
@@ -3511,8 +3547,10 @@ export default function App() {
     if (pendingSharedGroupRef.current) {
       const pendingParam = pendingSharedGroupRef.current;
       setPendingSharedGroupLink(null);
+      const tokenForJoin =
+        accessTokenRef.current || (await getAccessToken(activeEmail)) || null;
       void handleJoinGroup(pendingParam, undefined, {
-        accessTokenOverride: accessTokenRef.current,
+        accessTokenOverride: tokenForJoin,
         authUserOverride: getCurrentAuthUser() ?? googleUser,
       });
       return;
@@ -4708,15 +4746,16 @@ export default function App() {
     }
 
     if (!isOffline) {
+      const alreadyJoined = isGroupJoinedOnDevice(sheetId);
       let liveGuestToken =
         joinOptions?.accessTokenOverride ||
         (await getFreshDriveAccessToken({
           emailHint: effectiveGuestEmail,
           userInitiated: false,
-          verifyLive: true,
+          verifyLive: false,
         }));
 
-      if (!liveGuestToken) {
+      if (!liveGuestToken && !alreadyJoined) {
         setPendingSharedGroupLink(linkOrId);
         stageRef.current = 'google-connect';
         setStage('google-connect');
@@ -4760,7 +4799,7 @@ export default function App() {
                 accessToken: liveGuestToken,
                 attendanceFolderId: loaded.snapshot.groupAccess?.attendanceFolderId,
                 authUser: activeAuthUser,
-                forceRemoteWrite: true,
+                forceRemoteWrite: Boolean(liveGuestToken),
               }
             )
           : { allowed: false, reason: accessCheck.reason };
@@ -4809,12 +4848,15 @@ export default function App() {
           lastSyncedAt: joinSyncIso,
           lastAccessBlocked: false,
         });
+        markGroupJoinedOnDevice(sheetId);
         setJoinedGroups(
           saveJoinedGroup({
             spreadsheetId: sheetId,
             name: cleanTitle,
             inviteLink: cleanInviteUrl,
             lastOpenedAt: joinSyncIso,
+            joined: true,
+            joinedAt: cached?.updatedAt || joinSyncIso,
           })
         );
         applySnapshot(snapshotWithJoin, { lastSyncedAt: joinSyncIso });
@@ -6536,8 +6578,8 @@ export default function App() {
           const cached = loadGroupCache(targetId);
           let tok = await getFreshDriveAccessToken({
             emailHint: activeUserEmail,
-            userInitiated: Boolean(forceRefresh || manualTrigger),
-            verifyLive: Boolean(forceRefresh || manualTrigger),
+            userInitiated: Boolean(manualTrigger),
+            verifyLive: Boolean(manualTrigger),
             allowInteractiveFallback: Boolean(manualTrigger),
           });
           const authUid = getCurrentAuthUser()?.uid;

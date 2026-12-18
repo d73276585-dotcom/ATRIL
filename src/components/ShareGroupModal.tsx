@@ -393,11 +393,15 @@ export function ShareGroupModal({
                       <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 block truncate">
                         {dev.name || 'Integrante'}
                       </span>
+                      {dev.email && (
+                        <span className="text-xs font-medium text-indigo-700 dark:text-indigo-300 block truncate">
+                          {dev.email}
+                        </span>
+                      )}
                       <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate">
                         <Smartphone className="h-3 w-3 shrink-0" />
                         <span className="truncate">
                           <span className="chord-font font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">{dev.deviceId}</span>
-                          {dev.email ? ` • ${dev.email}` : ''}
                           {dev.browser && dev.browser !== dev.name ? ` • ${dev.browser}` : ''}
                           {(dev.joinedAt || dev.lastSeenAt)
                             ? ` • ${formatShortDate(dev.joinedAt || dev.lastSeenAt)}`

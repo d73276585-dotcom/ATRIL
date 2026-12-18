@@ -6,15 +6,20 @@ import {
   clearCachedDriveToken,
   getPendingSyncGroupIds,
   hasPendingCloudSync,
+  isGroupJoinedOnDevice,
   loadCachedDriveToken,
+  loadJoinedGroups,
   loadOwnedGroupsCache,
   loadPendingTrashGroupIds,
   loadSavedActivation,
+  markGroupJoinedOnDevice,
   removeGroupCache,
+  removeJoinedGroup,
   removePendingTrashGroupId,
   saveActivationRecord,
   saveCachedDriveToken,
   saveGroupCache,
+  saveJoinedGroup,
   saveOwnedGroupsCache,
   savePersonalCache,
   syncWorkspaceCacheFromStorageKey,
@@ -230,5 +235,31 @@ test('saveActivationRecord normalizes codigo in localStorage alongside activated
       (globalThis as { localStorage?: Storage }).localStorage = originalStorage;
     }
   }
+});
+
+test('isGroupJoinedOnDevice and saveJoinedGroup persist joined state and clear on removeJoinedGroup', () => {
+  const sheetId = '1JoinedGroupTestId1234567890';
+  removeJoinedGroup(sheetId);
+  assert.equal(isGroupJoinedOnDevice(sheetId), false);
+
+  saveJoinedGroup({
+    spreadsheetId: sheetId,
+    name: 'ORQUESTA UNIDA',
+    inviteLink: `https://atril.local/?g=${sheetId}`,
+    lastOpenedAt: '2026-12-18T10:00:00.000Z',
+  });
+
+  assert.equal(isGroupJoinedOnDevice(sheetId), true);
+  const saved = loadJoinedGroups().find((g) => g.spreadsheetId === sheetId);
+  assert.equal(saved?.joined, true);
+  assert.equal(saved?.joinedAt, '2026-12-18T10:00:00.000Z');
+
+  removeJoinedGroup(sheetId);
+  assert.equal(isGroupJoinedOnDevice(sheetId), false);
+
+  markGroupJoinedOnDevice(sheetId);
+  assert.equal(isGroupJoinedOnDevice(sheetId), true);
+  removeJoinedGroup(sheetId);
+  assert.equal(isGroupJoinedOnDevice(sheetId), false);
 });
 

@@ -73,6 +73,8 @@ export interface SavedJoinedGroup {
   name: string;
   inviteLink: string;
   lastOpenedAt: string;
+  joined?: boolean;
+  joinedAt?: string;
 }
 
 export interface AtrilDeletedSongBackup extends Song {

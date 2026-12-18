@@ -32,7 +32,9 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
         ],
         workbox: {
-          cacheId: 'atril-lyre-v2',
+          cacheId: 'atril-lyre-v3',
+          skipWaiting: true,
+          clientsClaim: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,json,woff,woff2}'],
           ignoreURLParametersMatching: [/^v$/],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,

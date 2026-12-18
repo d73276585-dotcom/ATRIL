@@ -2394,6 +2394,13 @@ export async function registerGuestDriveAttendance(params: {
       params.accessToken
     );
     if (searchRes.status === 401 || searchRes.status === 403) {
+      const errText = await searchRes.text().catch(() => '');
+      console.error('[ATRIL Asistencia Drive] Permiso denegado o sesión expirada al buscar archivo de asistencia:', {
+        status: searchRes.status,
+        attendanceFolderId: folderId,
+        fileName,
+        error: errText,
+      });
       throw new GoogleWorkspaceError(
         'Tu sesión de Google expiró o perdió permisos para registrar asistencia en el grupo.',
         searchRes.status
@@ -2413,6 +2420,14 @@ export async function registerGuestDriveAttendance(params: {
           firstDriveAttendanceJoinedMemory.set(dedupeKey, hit.createdTime);
         }
       }
+    } else {
+      const errText = await searchRes.text().catch(() => '');
+      console.error('[ATRIL Asistencia Drive] Error al buscar archivo de asistencia en la carpeta:', {
+        status: searchRes.status,
+        attendanceFolderId: folderId,
+        fileName,
+        error: errText || searchRes.statusText,
+      });
     }
   }
 
@@ -2476,10 +2491,28 @@ export async function registerGuestDriveAttendance(params: {
       return entry;
     }
     if (patchRes.status === 401) {
+      const errText = await patchRes.text().catch(() => '');
+      console.error('[ATRIL Asistencia Drive] Sesión expirada al actualizar archivo de asistencia:', {
+        status: patchRes.status,
+        attendanceFolderId: folderId,
+        fileId: existingFileId,
+        fileName,
+        error: errText,
+      });
       throw new GoogleWorkspaceError(
         'Tu sesión de Google expiró al actualizar tu registro en el grupo.',
         401
       );
+    }
+    if (patchRes.status !== 404) {
+      const errText = await patchRes.text().catch(() => '');
+      console.error('[ATRIL Asistencia Drive] Error al actualizar archivo de asistencia; se intentará recrear:', {
+        status: patchRes.status,
+        attendanceFolderId: folderId,
+        fileId: existingFileId,
+        fileName,
+        error: errText || patchRes.statusText,
+      });
     }
     // File may have been deleted/unlinked by the director -> clear stale cache and recreate if permitted
     cachedDriveAttendanceFileIdMemory.delete(dedupeKey);
@@ -2518,18 +2551,27 @@ export async function registerGuestDriveAttendance(params: {
     }
   );
   if (!createRes.ok) {
-    if (createRes.status === 401 || createRes.status === 403) {
-      const errText = await createRes.text().catch(() => '');
-      throw new GoogleWorkspaceError(
-        errText || 'No se pudo registrar tu acceso en la carpeta de asistencia de Drive.',
-        createRes.status
-      );
-    }
-    return null;
+    const errText = await createRes.text().catch(() => '');
+    console.error('[ATRIL Asistencia Drive] Error de Drive API al crear archivo de asistencia:', {
+      status: createRes.status,
+      attendanceFolderId: folderId,
+      fileName,
+      error: errText || createRes.statusText,
+    });
+    throw new GoogleWorkspaceError(
+      errText || `Error ${createRes.status} al crear ${fileName} en la carpeta de asistencia de Drive.`,
+      createRes.status
+    );
   }
   const created = (await createRes.json().catch(() => null)) as { id?: string } | null;
   if (created?.id) {
     persistFileId(created.id.trim());
+  } else {
+    console.error('[ATRIL Asistencia Drive] Drive API devolvió éxito sin ID al crear archivo de asistencia:', {
+      attendanceFolderId: folderId,
+      fileName,
+      created,
+    });
   }
   return entry;
 }
@@ -2550,12 +2592,24 @@ export async function listGroupAttendanceFolderEntries(
   );
 
   if (res.status === 401 || res.status === 403) {
+    const errText = await res.text().catch(() => '');
+    console.error('[ATRIL Asistencia Drive] Permiso denegado o sesión expirada al listar carpeta de asistencia:', {
+      status: res.status,
+      attendanceFolderId: folderId,
+      error: errText,
+    });
     throw new GoogleWorkspaceError(
       'Tu sesión de Google Drive expiró o perdió permisos para listar la asistencia.',
       res.status
     );
   }
   if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    console.error('[ATRIL Asistencia Drive] Error al listar carpeta de asistencia:', {
+      status: res.status,
+      attendanceFolderId: folderId,
+      error: errText || res.statusText,
+    });
     return [];
   }
 
