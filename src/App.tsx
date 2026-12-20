@@ -36,6 +36,7 @@ import {
   findOrCreatePersonalSpreadsheet,
   getSheetsRateLimitState,
   GoogleWorkspaceError,
+  grantAnyoneWriterPermission,
   invalidateSpreadsheetCache,
   isGroupDeletedError,
   listGroupAttendanceFolderEntries,
@@ -374,6 +375,7 @@ export default function App() {
   // Modals & Navigation History / Last-View Restore
   const [hubModal, setHubModal] = useState<'none' | 'create' | 'join'>('none');
   const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [shareAccessError, setShareAccessError] = useState<string | null>(null);
   const [isEnablingShare, setIsEnablingShare] = useState(false);
   const [importPersonalModalOpen, setImportPersonalModalOpen] = useState(false);
   const [licenseModalOpen, setLicenseModalOpen] = useState(false);
@@ -1496,7 +1498,13 @@ export default function App() {
         authUser?: User | null;
         status?: 'pending' | 'approved';
       }
-    ): Promise<{ allowed: boolean; reason?: string; entry?: GroupDeviceEntry }> => {
+    ): Promise<{
+      allowed: boolean;
+      reason?: string;
+      entry?: GroupDeviceEntry;
+      attendanceError?: string;
+      attendanceStatus?: number;
+    }> => {
       const cleanDevId = (devId || deviceIdRef.current || 'DEV-LOCAL').trim().toUpperCase();
       const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
       const resolvedAuthUser = options?.authUser ?? getCurrentAuthUser();
@@ -1589,22 +1597,31 @@ export default function App() {
 
       if (!isDemoOrLocal && !options?.skipRemote && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
         if (!folderId) {
+          const missingFolderMsg =
+            'No se pudo enviar tu solicitud: este grupo no tiene carpeta de asistencia (attendanceFolderId) configurada en Google Drive.';
           console.error('[ATRIL Asistencia Drive] El grupo no tiene attendanceFolderId configurado; no se pudo crear <deviceId>.json:', {
             sheetId,
+            attendanceFolderId: '',
             deviceId: cleanDevId,
             email: cleanEmail,
           });
-        } else if (!driveToken) {
+          return { allowed: true, entry, attendanceError: missingFolderMsg };
+        }
+        if (!driveToken) {
           if (options?.forceRemoteWrite) {
+            const missingTokMsg =
+              'No se pudo enviar tu solicitud: falta tu sesión de Google Drive. Inicia sesión con Google nuevamente.';
             console.error('[ATRIL Asistencia Drive] Falta token OAuth del invitado para crear <deviceId>.json en attendanceFolderId:', {
               sheetId,
               attendanceFolderId: folderId,
               deviceId: cleanDevId,
               email: cleanEmail,
             });
+            return { allowed: true, entry, attendanceError: missingTokMsg };
           }
         } else {
           registeredSessionJoinsRef.current.add(`${sheetId}:${cleanDevId}`);
+          const fileName = `${cleanDevId}.json`;
           try {
             const driveEntry = await registerGuestDriveAttendance({
               accessToken: driveToken,
@@ -1618,47 +1635,77 @@ export default function App() {
             });
             return { allowed: true, entry: driveEntry ?? entry };
           } catch (err) {
+            const errStatus = err instanceof GoogleWorkspaceError ? err.status : undefined;
+            const errMsg = err instanceof Error ? err.message : String(err);
             console.error('[ATRIL Asistencia Drive] Error al crear/actualizar archivo de asistencia en Drive:', {
-              sheetId,
+              status: errStatus,
               attendanceFolderId: folderId,
+              fileName,
+              sheetId,
               deviceId: cleanDevId,
               email: cleanEmail,
-              status: err instanceof GoogleWorkspaceError ? err.status : undefined,
-              error: err instanceof Error ? err.message : err,
+              error: errMsg,
             });
-            if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 403)) {
+            let finalErr: unknown = err;
+            if (err instanceof GoogleWorkspaceError && err.status === 401) {
               invalidateAccessToken();
               accessTokenRef.current = null;
               setAccessToken(null);
               const refreshedTok = await getFreshDriveAccessToken({
                 force: true,
                 emailHint: cleanEmail,
-                userInitiated: true,
+                userInitiated: Boolean(options?.forceRemoteWrite),
+                allowInteractiveFallback: false,
               }).catch(() => null);
               if (refreshedTok) {
-                const retryEntry = await registerGuestDriveAttendance({
-                  accessToken: refreshedTok,
-                  attendanceFolderId: folderId,
-                  deviceId: cleanDevId,
-                  name: preferredInput || cleanName,
-                  email: cleanEmail,
-                  status: resolvedJoinStatus,
-                  userAgent: ua,
-                  forceRefresh: true,
-                }).catch((retryErr) => {
-                  console.error('[ATRIL Asistencia Drive] Falló el reintento de registro de asistencia en Drive:', {
-                    sheetId,
+                try {
+                  const retryEntry = await registerGuestDriveAttendance({
+                    accessToken: refreshedTok,
                     attendanceFolderId: folderId,
                     deviceId: cleanDevId,
-                    error: retryErr instanceof Error ? retryErr.message : retryErr,
+                    name: preferredInput || cleanName,
+                    email: cleanEmail,
+                    status: resolvedJoinStatus,
+                    userAgent: ua,
+                    forceRefresh: true,
                   });
-                  return null;
-                });
-                if (retryEntry) {
-                  return { allowed: true, entry: retryEntry };
+                  if (retryEntry) {
+                    return { allowed: true, entry: retryEntry };
+                  }
+                } catch (retryErr) {
+                  finalErr = retryErr;
+                  console.error('[ATRIL Asistencia Drive] Falló el reintento de registro de asistencia en Drive:', {
+                    status: retryErr instanceof GoogleWorkspaceError ? retryErr.status : undefined,
+                    attendanceFolderId: folderId,
+                    fileName,
+                    sheetId,
+                    deviceId: cleanDevId,
+                    error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+                  });
                 }
               }
             }
+            registeredSessionJoinsRef.current.delete(`${sheetId}:${cleanDevId}`);
+            const finalStatus =
+              finalErr instanceof GoogleWorkspaceError ? finalErr.status : errStatus;
+            const finalDetail =
+              finalErr instanceof Error && finalErr.message
+                ? finalErr.message
+                : errMsg || 'Error desconocido al escribir en Google Drive.';
+            const statusSuffix = finalStatus ? ` (HTTP ${finalStatus})` : '';
+            const hint =
+              finalStatus === 403
+                ? ' Verifica que la carpeta de asistencia tenga permiso público de edición.'
+                : finalStatus === 404
+                  ? ' La carpeta de asistencia no existe o fue eliminada.'
+                  : '';
+            const visibleMsg = `No se pudo registrar tu solicitud en Google Drive${statusSuffix}: ${finalDetail}${hint}`;
+            return {
+              allowed: true,
+              entry,
+              attendanceError: visibleMsg,
+              attendanceStatus: finalStatus,
+            };
           }
         }
       }
@@ -2145,7 +2192,7 @@ export default function App() {
             groupName: cleanFreshName,
             inviteLink: cleanInviteUrl,
           });
-          setPendingApprovalError(null);
+          setPendingApprovalError(serverJoin.attendanceError ?? null);
           setPendingSharedGroupLink(null);
           cleanSharedGroupUrlInSameTab();
           setStage('pending-approval');
@@ -2172,6 +2219,9 @@ export default function App() {
           shareInviteUrl: cleanInviteUrl,
           isPublicReadOnly: true,
         });
+        setWorkspaceSyncNotice(
+          serverJoin.attendanceError ? { message: serverJoin.attendanceError } : null
+        );
         setPendingApprovalGroup(null);
         setPendingApprovalError(null);
         setPendingSharedGroupLink(null);
@@ -3028,15 +3078,73 @@ export default function App() {
           }
         }
 
+        let resolvedAttendanceFolderId = (
+          resolvedSnapshot.groupAccess?.attendanceFolderId ??
+          sheet.attendanceFolderId ??
+          ''
+        ).trim();
+        let attendancePermConfirmed = false;
         try {
-          await enableGroupLinkSharing(params.token, sheet.id);
-          isPublicReadOnly = true;
-        } catch {
-          const perms = await listSpreadsheetPermissions(params.token, sheet.id).catch(() => ({
-            isPublicAnyone: false,
-            users: [],
-          }));
-          isPublicReadOnly = perms.isPublicAnyone;
+          if (!resolvedAttendanceFolderId) {
+            resolvedAttendanceFolderId = await ensureGroupAttendanceFolder(
+              params.token,
+              cleanName,
+              null,
+              { requirePublicPermission: true }
+            );
+            if (resolvedAttendanceFolderId) {
+              resolvedSnapshot = {
+                ...resolvedSnapshot,
+                groupAccess: {
+                  ...(resolvedSnapshot.groupAccess ?? DEFAULT_GROUP_ACCESS),
+                  attendanceFolderId: resolvedAttendanceFolderId,
+                },
+              };
+              await saveSpreadsheetSnapshot(
+                params.token,
+                sheet.id,
+                resolvedSnapshot
+              );
+              attendancePermConfirmed = true;
+            }
+          } else {
+            attendancePermConfirmed = await grantAnyoneWriterPermission(
+              params.token,
+              resolvedAttendanceFolderId,
+              { throwOnError: true }
+            );
+          }
+        } catch (permErr) {
+          attendancePermConfirmed = false;
+          console.error(
+            '[ATRIL Asistencia Drive] No se confirmó permiso anyone/writer (HTTP 200) en la carpeta de asistencia antes de habilitar enlace público:',
+            {
+              groupSheetId: sheet.id,
+              attendanceFolderId: resolvedAttendanceFolderId,
+              status: permErr instanceof GoogleWorkspaceError ? permErr.status : undefined,
+              error: permErr instanceof Error ? permErr.message : String(permErr),
+            }
+          );
+          setShareAccessError(
+            permErr instanceof Error && permErr.message
+              ? `No se habilitó el enlace público porque falló el permiso de la carpeta de asistencia: ${permErr.message}`
+              : 'No se habilitó el enlace público porque no se confirmó permiso de escritura en la carpeta de asistencia.'
+          );
+        }
+
+        if (attendancePermConfirmed) {
+          try {
+            await enableGroupLinkSharing(params.token, sheet.id);
+            isPublicReadOnly = true;
+          } catch {
+            const perms = await listSpreadsheetPermissions(params.token, sheet.id).catch(() => ({
+              isPublicAnyone: false,
+              users: [],
+            }));
+            isPublicReadOnly = perms.isPublicAnyone;
+          }
+        } else {
+          isPublicReadOnly = false;
         }
 
         if (localId) {
@@ -3535,8 +3643,14 @@ export default function App() {
           let isPublic = Boolean(gCache.isPublicReadOnly);
           if (!isPublic && !mergedG.groupAccess?.restrictedToMembers) {
             try {
-              await enableGroupLinkSharing(token, g.id);
-              isPublic = true;
+              const gAttId = (mergedG.groupAccess?.attendanceFolderId || '').trim();
+              const gPermOk = gAttId
+                ? await grantAnyoneWriterPermission(token, gAttId, { throwOnError: true })
+                : false;
+              if (gPermOk) {
+                await enableGroupLinkSharing(token, g.id);
+                isPublic = true;
+              }
             } catch {
               // keep existing state if permissions API temporarily fails
             }
@@ -4840,7 +4954,7 @@ export default function App() {
                 groupName: cleanTitle,
                 inviteLink: cleanInviteUrl,
               });
-              setPendingApprovalError(null);
+              setPendingApprovalError(serverJoin.attendanceError ?? null);
               cleanSharedGroupUrlInSameTab();
               setStage('pending-approval');
             }
@@ -4860,7 +4974,9 @@ export default function App() {
               shareInviteUrl: cleanInviteUrl,
               isPublicReadOnly: true,
             });
-            setWorkspaceSyncNotice(null);
+            setWorkspaceSyncNotice(
+              serverJoin.attendanceError ? { message: serverJoin.attendanceError } : null
+            );
             setPendingApprovalGroup(null);
             setPendingApprovalError(null);
             cleanSharedGroupUrlInSameTab();
@@ -5141,7 +5257,7 @@ export default function App() {
             groupName: cleanTitle,
             inviteLink: cleanInviteUrl,
           });
-          setPendingApprovalError(null);
+          setPendingApprovalError(localJoin.attendanceError ?? null);
           cleanSharedGroupUrlInSameTab();
           setStage('pending-approval');
           return;
@@ -5160,7 +5276,9 @@ export default function App() {
           shareInviteUrl: cleanInviteUrl,
           isPublicReadOnly: true,
         });
-        setWorkspaceSyncNotice(null);
+        setWorkspaceSyncNotice(
+          localJoin.attendanceError ? { message: localJoin.attendanceError } : null
+        );
         setPendingApprovalGroup(null);
         setPendingApprovalError(null);
         cleanSharedGroupUrlInSameTab();
@@ -5398,14 +5516,20 @@ export default function App() {
           let isPublicReadOnly = Boolean(targetSession.isPublicReadOnly);
           if (!isPublicReadOnly && !nextSnapshot.groupAccess?.restrictedToMembers) {
             try {
-              await enableGroupLinkSharing(tok, effectiveId);
-              isPublicReadOnly = true;
-              if (activeWorkspaceKeyRef.current === `create-group:${effectiveId}`) {
-                setSession((prev) =>
-                  prev && prev.mode === 'create-group' && prev.spreadsheetId === effectiveId
-                    ? { ...prev, isPublicReadOnly: true }
-                    : prev
-                );
+              const effAttId = (nextSnapshot.groupAccess?.attendanceFolderId || '').trim();
+              const effPermOk = effAttId
+                ? await grantAnyoneWriterPermission(tok, effAttId, { throwOnError: true })
+                : false;
+              if (effPermOk) {
+                await enableGroupLinkSharing(tok, effectiveId);
+                isPublicReadOnly = true;
+                if (activeWorkspaceKeyRef.current === `create-group:${effectiveId}`) {
+                  setSession((prev) =>
+                    prev && prev.mode === 'create-group' && prev.spreadsheetId === effectiveId
+                      ? { ...prev, isPublicReadOnly: true }
+                      : prev
+                  );
+                }
               }
             } catch {
               // keep existing sharing flag if Drive permissions request fails
@@ -6284,7 +6408,9 @@ export default function App() {
           });
           setPendingApprovalGroup(null);
           setPendingApprovalError(null);
-          setWorkspaceSyncNotice(null);
+          setWorkspaceSyncNotice(
+            serverJoin.attendanceError ? { message: serverJoin.attendanceError } : null
+          );
           setStage('workspace');
           return;
         }
@@ -6475,6 +6601,9 @@ export default function App() {
           loaded.snapshot,
           joinSyncIso
         );
+        if (serverJoin.attendanceError) {
+          setWorkspaceSyncNotice({ message: serverJoin.attendanceError });
+        }
         return;
       }
 
@@ -6569,8 +6698,14 @@ export default function App() {
             let isPublic = Boolean(latestGroupCache?.isPublicReadOnly);
             if (!isPublic && !merged.groupAccess?.restrictedToMembers) {
               try {
-                await enableGroupLinkSharing(activeToken, activeId);
-                isPublic = true;
+                const activeAttId = (merged.groupAccess?.attendanceFolderId || '').trim();
+                const activePermOk = activeAttId
+                  ? await grantAnyoneWriterPermission(activeToken, activeAttId, { throwOnError: true })
+                  : false;
+                if (activePermOk) {
+                  await enableGroupLinkSharing(activeToken, activeId);
+                  isPublic = true;
+                }
               } catch {
                 // ignore if permissions unchanged
               }
@@ -7165,6 +7300,8 @@ export default function App() {
             ''
           ).trim();
 
+          let refreshAccessError: string | null = null;
+
           if (!isLocalPendingGroupId(resolvedGroupDriveId) && isOnline && tok) {
             if (!getSheetsRateLimitState().isCoolingDown && forceRefresh) {
               try {
@@ -7200,21 +7337,35 @@ export default function App() {
             ).trim();
 
             if (!resolvedAttendanceFolderId && tok) {
-              const ensuredFolderId = await ensureGroupAttendanceFolder(
-                tok,
-                session.workspaceName || cached?.title || 'GRUPO',
-                null
-              ).catch(() => '');
-              if (ensuredFolderId) {
-                resolvedAttendanceFolderId = ensuredFolderId;
-                const snapWithFolder: AtrilRepertoireSnapshot = {
-                  ...currentSnapshotRef.current,
-                  groupAccess: {
-                    ...(cloudAccess ?? cached?.snapshot.groupAccess ?? currentAccess),
-                    attendanceFolderId: ensuredFolderId,
-                  },
-                };
-                await saveSpreadsheetSnapshot(tok, resolvedGroupDriveId, snapWithFolder).catch(() => {});
+              try {
+                const ensuredFolderId = await ensureGroupAttendanceFolder(
+                  tok,
+                  session.workspaceName || cached?.title || 'GRUPO',
+                  null,
+                  { requirePublicPermission: true }
+                );
+                if (ensuredFolderId) {
+                  resolvedAttendanceFolderId = ensuredFolderId;
+                  const snapWithFolder: AtrilRepertoireSnapshot = {
+                    ...currentSnapshotRef.current,
+                    groupAccess: {
+                      ...(cloudAccess ?? cached?.snapshot.groupAccess ?? currentAccess),
+                      attendanceFolderId: ensuredFolderId,
+                    },
+                  };
+                  await saveSpreadsheetSnapshot(tok, resolvedGroupDriveId, snapWithFolder).catch(() => {});
+                }
+              } catch (folderErr) {
+                const fStatus =
+                  folderErr instanceof GoogleWorkspaceError ? folderErr.status : undefined;
+                const fMsg =
+                  folderErr instanceof Error ? folderErr.message : String(folderErr);
+                console.error('[ATRIL Asistencia Drive] Error asegurando carpeta de asistencia:', {
+                  groupSheetId: resolvedGroupDriveId,
+                  status: fStatus,
+                  error: fMsg,
+                });
+                refreshAccessError = `No se pudo preparar la carpeta de asistencia${fStatus ? ` (HTTP ${fStatus})` : ''}: ${fMsg}`;
               }
             }
 
@@ -7225,6 +7376,8 @@ export default function App() {
                   resolvedAttendanceFolderId
                 );
               } catch (err) {
+                const errStatus = err instanceof GoogleWorkspaceError ? err.status : undefined;
+                const errMsg = err instanceof Error ? err.message : String(err);
                 if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 403)) {
                   invalidateAccessToken();
                   accessTokenRef.current = null;
@@ -7237,14 +7390,40 @@ export default function App() {
                   });
                   if (refreshed) {
                     tok = refreshed;
-                    driveFolderJoins = await listGroupAttendanceFolderEntries(
-                      tok,
-                      resolvedAttendanceFolderId
-                    ).catch(() => []);
+                    try {
+                      driveFolderJoins = await listGroupAttendanceFolderEntries(
+                        tok,
+                        resolvedAttendanceFolderId
+                      );
+                    } catch (retryErr) {
+                      const rStatus =
+                        retryErr instanceof GoogleWorkspaceError ? retryErr.status : undefined;
+                      const rMsg =
+                        retryErr instanceof Error ? retryErr.message : String(retryErr);
+                      console.error('[ATRIL Asistencia Drive] Error listando carpeta de asistencia tras reintento:', {
+                        attendanceFolderId: resolvedAttendanceFolderId,
+                        status: rStatus,
+                        error: rMsg,
+                      });
+                      refreshAccessError = `No se pudo leer la carpeta de asistencia${rStatus ? ` (HTTP ${rStatus})` : ''}: ${rMsg}`;
+                    }
+                  } else {
+                    refreshAccessError = `No se pudo leer la carpeta de asistencia${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`;
                   }
+                } else {
+                  console.error('[ATRIL Asistencia Drive] Error listando carpeta de asistencia:', {
+                    attendanceFolderId: resolvedAttendanceFolderId,
+                    status: errStatus,
+                    error: errMsg,
+                  });
+                  refreshAccessError = `No se pudo leer la carpeta de asistencia${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`;
                 }
               }
             }
+          }
+
+          if (!isTabSupersededRef.current) {
+            setShareAccessError(refreshAccessError);
           }
 
           const baseBlocked = [
@@ -7336,8 +7515,14 @@ export default function App() {
               updatedAt: new Date().toISOString(),
             });
           }
-        } catch {
-          // ignore network glitches or 429 cooldown
+        } catch (err) {
+          if (!isTabSupersededRef.current && manualTrigger) {
+            setShareAccessError(
+              err instanceof Error && err.message
+                ? err.message
+                : 'No se pudo actualizar la lista de integrantes desde Google Drive.'
+            );
+          }
         }
       })();
 
@@ -7356,9 +7541,10 @@ export default function App() {
   const handleEnablePublicSharing = async () => {
     if (!session?.spreadsheetId) return;
     setIsEnablingShare(true);
+    setShareAccessError(null);
     try {
       const authUid = getCurrentAuthUser()?.uid;
-      const nextAccess: GroupAccessConfig = {
+      let nextAccess: GroupAccessConfig = {
         ...groupAccess,
         ...(authUid ? { ownerUid: groupAccess.ownerUid || authUid } : {}),
         restrictedToMembers: false,
@@ -7370,6 +7556,21 @@ export default function App() {
         allowInteractiveFallback: true,
       });
       if (tok && !session.isDemo && !isLocalPendingGroupId(session.spreadsheetId)) {
+        const ensuredFolderId = await ensureGroupAttendanceFolder(
+          tok,
+          session.workspaceName,
+          groupAccess.attendanceFolderId,
+          { requirePublicPermission: true }
+        );
+        if (!ensuredFolderId) {
+          throw new Error(
+            'No se pudo crear ni confirmar el permiso público de escritura en la carpeta de asistencia.'
+          );
+        }
+        nextAccess = {
+          ...nextAccess,
+          attendanceFolderId: ensuredFolderId,
+        };
         await enableGroupLinkSharing(tok, session.spreadsheetId);
         const nextSnap: AtrilRepertoireSnapshot = {
           songs,
@@ -7385,6 +7586,18 @@ export default function App() {
         setSession((prev) => (prev ? { ...prev, isPublicReadOnly: true } : prev));
       }
       setGroupAccess(nextAccess);
+    } catch (err) {
+      const errStatus = err instanceof GoogleWorkspaceError ? err.status : undefined;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error('[ATRIL Asistencia Drive] Error habilitando enlace público del grupo:', {
+        spreadsheetId: session.spreadsheetId,
+        attendanceFolderId: groupAccess.attendanceFolderId,
+        status: errStatus,
+        error: errMsg,
+      });
+      setShareAccessError(
+        `No se habilitó el enlace público${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`
+      );
     } finally {
       setIsEnablingShare(false);
     }
@@ -8341,7 +8554,11 @@ export default function App() {
         onApproveDevice={handleApproveGroupDevice}
         onBlockDevice={handleBlockGroupDevice}
         onUnblockDevice={handleUnblockGroupDevice}
-        onClose={() => setShareModalOpen(false)}
+        accessError={shareAccessError}
+        onClose={() => {
+          setShareAccessError(null);
+          setShareModalOpen(false);
+        }}
       />
 
       <ImportFromPersonalModal

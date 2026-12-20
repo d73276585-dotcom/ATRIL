@@ -1008,8 +1008,11 @@ export function mergeJoinedDeviceLists(
           ? raw.browser.trim()
           : undefined;
       const rawName = (raw.name || '').trim();
+      const emailPrefix = normEmail ? normEmail.split('@')[0] : '';
       const cleanName =
-        rawName && !/^DEV-/i.test(rawName) ? rawName : cleanBrowser || 'Integrante';
+        rawName && !/^DEV-/i.test(rawName)
+          ? rawName
+          : emailPrefix || cleanBrowser || 'Integrante';
       const joinedAt = (raw.joinedAt || '').trim() || new Date().toISOString();
       const lastSeenAt = (raw.lastSeenAt || '').trim() || joinedAt;
 

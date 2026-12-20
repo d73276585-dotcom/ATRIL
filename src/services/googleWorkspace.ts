@@ -780,14 +780,23 @@ export async function grantAnyoneWriterPermission(
   accessToken: string,
   fileId: string,
   options?: { throwOnError?: boolean }
-): Promise<void> {
+): Promise<boolean> {
   const trimmedId = fileId.trim();
-  if (!trimmedId) return;
+  if (!trimmedId) {
+    if (options?.throwOnError) {
+      throw new GoogleWorkspaceError(
+        'Falta attendanceFolderId para asignar permiso público de escritura.',
+        400
+      );
+    }
+    return false;
+  }
   let lastErrText = '';
+  let lastStatus = 0;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await googleFetch(
-        `${DRIVE_FILES_API}/${encodeURIComponent(trimmedId)}/permissions`,
+        `${DRIVE_FILES_API}/${encodeURIComponent(trimmedId)}/permissions?supportsAllDrives=true`,
         accessToken,
         {
           method: 'POST',
@@ -797,33 +806,47 @@ export async function grantAnyoneWriterPermission(
           }),
         }
       );
-      if (res.ok) {
-        return;
+      if (res.status === 200) {
+        return true;
       }
+      lastStatus = res.status;
       lastErrText = await res.text().catch(() => '');
-      if (res.status === 401 || res.status === 403 || res.status === 429) {
-        if (options?.throwOnError && (res.status === 401 || res.status === 403)) {
-          throw new GoogleWorkspaceError(
-            lastErrText || 'No se pudo asignar permiso público de escritura a la carpeta de asistencia.',
-            res.status
-          );
-        }
+      console.error('[ATRIL Drive] Permiso público anyone/writer no confirmó HTTP 200:', {
+        attendanceFolderId: trimmedId,
+        status: res.status,
+        error: lastErrText || res.statusText,
+      });
+      if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 429) {
         break;
       }
     } catch (err) {
-      if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 403 || err.status === 429)) {
-        if (options?.throwOnError) throw err;
-        return;
+      if (err instanceof GoogleWorkspaceError) {
+        lastStatus = err.status;
+        lastErrText = err.message;
+        console.error('[ATRIL Drive] Error al asignar permiso anyone/writer a Asistencia:', {
+          attendanceFolderId: trimmedId,
+          status: err.status,
+          error: err.message,
+        });
+        if (err.status === 401 || err.status === 403 || err.status === 404 || err.status === 429) {
+          if (options?.throwOnError) throw err;
+          return false;
+        }
+      } else {
+        lastErrText = err instanceof Error ? err.message : String(err ?? '');
       }
-      lastErrText = err instanceof Error ? err.message : String(err ?? '');
     }
     if (attempt === 0) {
       await sleepMs(200);
     }
   }
-  if (options?.throwOnError && lastErrText) {
-    throw new Error(`No se pudo asignar permiso público a Asistencia: ${lastErrText}`);
+  if (options?.throwOnError) {
+    throw new GoogleWorkspaceError(
+      `No se pudo confirmar el permiso público de escritura (anyone/writer) en la carpeta de asistencia (${lastStatus || 'sin respuesta'})${lastErrText ? `: ${lastErrText}` : '.'}`,
+      lastStatus || 500
+    );
   }
+  return false;
 }
 
 const inFlightAttendanceFolders = new Map<string, Promise<string>>();
@@ -871,8 +894,10 @@ export async function findExistingGroupAttendanceFolders(
 
 export async function createGroupAttendanceFolder(
   accessToken: string,
-  groupTitle: string
+  groupTitle: string,
+  options?: { requirePublicPermission?: boolean }
 ): Promise<string> {
+  const requirePublicPermission = options?.requirePublicPermission ?? true;
   const folderName = buildGroupAttendanceFolderName(groupTitle);
   const inFlight = inFlightAttendanceFolders.get(folderName);
   if (inFlight) {
@@ -886,9 +911,9 @@ export async function createGroupAttendanceFolder(
         () => 'unknown' as const
       );
       if (memStatus === 'active' || memStatus === 'unknown') {
-        await grantAnyoneWriterPermission(accessToken, memorizedId, { throwOnError: false }).catch(
-          () => {}
-        );
+        await grantAnyoneWriterPermission(accessToken, memorizedId, {
+          throwOnError: requirePublicPermission,
+        });
         return memorizedId;
       }
       resolvedAttendanceFolderMemory.delete(folderName);
@@ -907,9 +932,9 @@ export async function createGroupAttendanceFolder(
     if (existingIds.length > 0) {
       const reusedId = existingIds[0];
       resolvedAttendanceFolderMemory.set(folderName, reusedId);
-      await grantAnyoneWriterPermission(accessToken, reusedId, { throwOnError: false }).catch(
-        () => {}
-      );
+      await grantAnyoneWriterPermission(accessToken, reusedId, {
+        throwOnError: requirePublicPermission,
+      });
       return reusedId;
     }
 
@@ -944,15 +969,9 @@ export async function createGroupAttendanceFolder(
       );
     }
     resolvedAttendanceFolderMemory.set(folderName, folderId);
-    await grantAnyoneWriterPermission(accessToken, folderId, { throwOnError: false }).catch(
-      (err) => {
-        console.error('[ATRIL Drive] No se pudo asignar permiso público anyone/writer a Asistencia:', {
-          folderId,
-          folderName,
-          error: err,
-        });
-      }
-    );
+    await grantAnyoneWriterPermission(accessToken, folderId, {
+      throwOnError: requirePublicPermission,
+    });
     return folderId;
   })();
 
@@ -969,21 +988,23 @@ export async function createGroupAttendanceFolder(
 export async function ensureGroupAttendanceFolder(
   accessToken: string,
   groupTitle: string,
-  existingFolderId?: string | null
+  existingFolderId?: string | null,
+  options?: { requirePublicPermission?: boolean }
 ): Promise<string> {
+  const requirePublicPermission = options?.requirePublicPermission ?? true;
   const cleanExisting = (existingFolderId || '').trim();
   if (cleanExisting) {
     const status = await checkOwnerDriveFileStatus(accessToken, cleanExisting).catch(
       () => 'unknown' as const
     );
     if (status === 'active' || status === 'unknown') {
-      await grantAnyoneWriterPermission(accessToken, cleanExisting, { throwOnError: false }).catch(
-        () => {}
-      );
+      await grantAnyoneWriterPermission(accessToken, cleanExisting, {
+        throwOnError: requirePublicPermission,
+      });
       return cleanExisting;
     }
   }
-  return createGroupAttendanceFolder(accessToken, groupTitle);
+  return createGroupAttendanceFolder(accessToken, groupTitle, { requirePublicPermission });
 }
 
 export async function createRepertoireSpreadsheet(
@@ -1000,8 +1021,18 @@ export async function createRepertoireSpreadsheet(
       ? snapshot.groupAccess.attendanceFolderId.trim()
       : undefined;
 
+  let attendancePermissionConfirmed = false;
   if (fileType === 'group' && !attendanceFolderId) {
-    attendanceFolderId = await createGroupAttendanceFolder(accessToken, driveFileName);
+    attendanceFolderId = await createGroupAttendanceFolder(accessToken, driveFileName, {
+      requirePublicPermission: true,
+    });
+    attendancePermissionConfirmed = true;
+  } else if (fileType === 'group' && attendanceFolderId && !snapshot.groupAccess?.restrictedToMembers) {
+    attendancePermissionConfirmed = await grantAnyoneWriterPermission(
+      accessToken,
+      attendanceFolderId,
+      { throwOnError: true }
+    );
   }
 
   const effectiveSnapshot: AtrilRepertoireSnapshot =
@@ -1072,7 +1103,12 @@ export async function createRepertoireSpreadsheet(
     );
   }
 
-  if (fileType === 'group' && !effectiveSnapshot.groupAccess?.restrictedToMembers) {
+  if (
+    fileType === 'group' &&
+    !effectiveSnapshot.groupAccess?.restrictedToMembers &&
+    attendanceFolderId &&
+    attendancePermissionConfirmed
+  ) {
     await grantAnyoneReaderPermission(accessToken, realFileId, {
       skipExistingCheck: true,
     }).catch((err) => {
@@ -2504,23 +2540,33 @@ export async function registerGuestDriveAttendance(params: {
       `'${folderId}' in parents and name = '${fileName}' and trashed = false`
     );
     const searchRes = await googleFetch(
-      `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,createdTime,description)&orderBy=modifiedTime desc`,
+      `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,createdTime,description)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
       params.accessToken
     );
-    if (searchRes.status === 401 || searchRes.status === 403) {
+    if (searchRes.status === 401) {
       const errText = await searchRes.text().catch(() => '');
-      console.error('[ATRIL Asistencia Drive] Permiso denegado o sesión expirada al buscar archivo de asistencia:', {
+      console.error('[ATRIL Asistencia Drive] Sesión expirada al buscar archivo de asistencia:', {
         status: searchRes.status,
         attendanceFolderId: folderId,
         fileName,
         error: errText,
       });
       throw new GoogleWorkspaceError(
-        'Tu sesión de Google expiró o perdió permisos para registrar asistencia en el grupo.',
-        searchRes.status
+        `Tu sesión de Google expiró (401) al registrar asistencia en la carpeta ${folderId}.`,
+        401
       );
     }
-    if (searchRes.ok) {
+    if (searchRes.status === 403) {
+      // With drive.file scope, guests often cannot list files inside another user's public folder;
+      // proceed directly to POST multipart create inside parents: [folderId].
+      const errText = await searchRes.text().catch(() => '');
+      console.warn('[ATRIL Asistencia Drive] No se pudo listar la carpeta antes de crear; se intentará crear directamente:', {
+        status: searchRes.status,
+        attendanceFolderId: folderId,
+        fileName,
+        error: errText || searchRes.statusText,
+      });
+    } else if (searchRes.ok) {
       const searchData = (await searchRes.json().catch(() => null)) as {
         files?: Array<{ id?: string; createdTime?: string; description?: string }>;
       } | null;
@@ -2656,7 +2702,7 @@ export async function registerGuestDriveAttendance(params: {
   );
 
   const createRes = await googleFetch(
-    `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name`,
+    `${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,name&supportsAllDrives=true`,
     params.accessToken,
     {
       method: 'POST',
@@ -2668,14 +2714,15 @@ export async function registerGuestDriveAttendance(params: {
   );
   if (!createRes.ok) {
     const errText = await createRes.text().catch(() => '');
+    const apiErrMsg = extractDriveApiErrorMessage(errText);
     console.error('[ATRIL Asistencia Drive] Error de Drive API al crear archivo de asistencia:', {
       status: createRes.status,
       attendanceFolderId: folderId,
       fileName,
-      error: errText || createRes.statusText,
+      error: apiErrMsg || errText || createRes.statusText,
     });
     throw new GoogleWorkspaceError(
-      errText || `Error ${createRes.status} al crear ${fileName} en la carpeta de asistencia de Drive.`,
+      `No se pudo crear tu solicitud en la carpeta de asistencia (${createRes.status}${apiErrMsg ? `: ${apiErrMsg}` : ''}).`,
       createRes.status
     );
   }
@@ -2699,11 +2746,9 @@ export async function listGroupAttendanceFolderEntries(
   const folderId = attendanceFolderId.trim();
   if (!folderId || !isUsableBearerToken(accessToken)) return [];
 
-  const query = encodeURIComponent(
-    `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`
-  );
+  const query = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
   const res = await googleFetch(
-    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,createdTime,modifiedTime,description,trashed)&orderBy=modifiedTime desc`,
+    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,mimeType,createdTime,modifiedTime,description,trashed)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
     accessToken
   );
 
@@ -2715,24 +2760,29 @@ export async function listGroupAttendanceFolderEntries(
       error: errText,
     });
     throw new GoogleWorkspaceError(
-      'Tu sesión de Google Drive expiró o perdió permisos para listar la asistencia.',
+      `Tu sesión de Google Drive expiró o perdió permisos para listar la asistencia (${res.status}).`,
       res.status
     );
   }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    const apiErrMsg = extractDriveApiErrorMessage(errText);
     console.error('[ATRIL Asistencia Drive] Error al listar carpeta de asistencia:', {
       status: res.status,
       attendanceFolderId: folderId,
-      error: errText || res.statusText,
+      error: apiErrMsg || errText || res.statusText,
     });
-    return [];
+    throw new GoogleWorkspaceError(
+      `Error ${res.status} al leer la carpeta de asistencia (${folderId})${apiErrMsg ? `: ${apiErrMsg}` : '.'}`,
+      res.status
+    );
   }
 
   const data = (await res.json().catch(() => null)) as {
     files?: Array<{
       id?: string;
       name?: string;
+      mimeType?: string;
       createdTime?: string;
       modifiedTime?: string;
       description?: string;
@@ -2740,26 +2790,35 @@ export async function listGroupAttendanceFolderEntries(
     }>;
   } | null;
 
-  const files = (data?.files ?? []).filter((f) => Boolean(f.id) && !f.trashed);
+  const files = (data?.files ?? []).filter(
+    (f) =>
+      Boolean(f.id) &&
+      !f.trashed &&
+      f.mimeType !== 'application/vnd.google-apps.folder'
+  );
   const rawEntries: GroupDeviceEntry[] = [];
 
   for (const file of files) {
     const fileId = (file.id || '').trim();
     if (!fileId) continue;
 
-    const idFromName = (file.name || '').replace(/\.json$/i, '').trim().toUpperCase();
+    const cleanFileName = (file.name || '').trim();
+    const idFromName = cleanFileName.replace(/\.(json|txt)$/i, '').trim().toUpperCase();
     const descMeta = readAttendanceMetaFromDescription(file.description);
 
     let mediaJson: Partial<GroupDeviceEntry> | null = null;
     try {
       const mediaRes = await googleFetch(
-        `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media`,
+        `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
         accessToken
       );
       if (mediaRes.ok) {
-        const parsed = (await mediaRes.json().catch(() => null)) as Partial<GroupDeviceEntry> | null;
-        if (parsed && typeof parsed === 'object') {
-          mediaJson = parsed;
+        const rawText = (await mediaRes.text().catch(() => '')).trim();
+        if (rawText.startsWith('{')) {
+          const parsed = JSON.parse(rawText) as Partial<GroupDeviceEntry> | null;
+          if (parsed && typeof parsed === 'object') {
+            mediaJson = parsed;
+          }
         }
       }
     } catch {
@@ -2768,7 +2827,8 @@ export async function listGroupAttendanceFolderEntries(
 
     const deviceId = (
       (typeof mediaJson?.deviceId === 'string' && mediaJson.deviceId.trim()) ||
-      idFromName
+      idFromName ||
+      fileId
     )
       .trim()
       .toUpperCase();
@@ -2784,12 +2844,15 @@ export async function listGroupAttendanceFolderEntries(
       (typeof mediaJson?.lastSeenAt === 'string' && mediaJson.lastSeenAt.trim()) ||
       descMeta?.lastSeenAt ||
       file.modifiedTime ||
+      file.createdTime ||
       joinedAt;
 
     const rawName =
       (typeof mediaJson?.name === 'string' && mediaJson.name.trim()) ||
       descMeta?.name ||
-      '';
+      (cleanFileName && !/^DEV-/i.test(cleanFileName)
+        ? cleanFileName.replace(/\.(json|txt)$/i, '').trim()
+        : '');
     const rawBrowser =
       (typeof mediaJson?.browser === 'string' && mediaJson.browser.trim()) ||
       descMeta?.browser ||
@@ -2831,23 +2894,29 @@ export async function trashAttendanceFolderDeviceEntries(
 
   const expectedName = `${cleanDevId}.json`;
   const query = encodeURIComponent(
-    `'${folderId}' in parents and name = '${expectedName}' and trashed = false`
+    `'${folderId}' in parents and trashed = false`
   );
   const res = await googleFetch(
-    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name)`,
+    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,description)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
     accessToken
   );
   if (!res.ok) return;
 
   const data = (await res.json().catch(() => null)) as {
-    files?: Array<{ id?: string; name?: string }>;
+    files?: Array<{ id?: string; name?: string; description?: string }>;
   } | null;
 
   for (const file of data?.files ?? []) {
     const fileId = (file.id || '').trim();
-    if (!fileId) continue;
+    const fileName = (file.name || '').trim();
+    const normStem = fileName.replace(/\.(json|txt)$/i, '').trim().toUpperCase();
+    const matchesTarget =
+      fileName.toUpperCase() === expectedName ||
+      normStem === cleanDevId ||
+      fileId.toUpperCase() === cleanDevId;
+    if (!fileId || !matchesTarget) continue;
     const trashRes = await googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}`,
+      `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?supportsAllDrives=true`,
       accessToken,
       {
         method: 'PATCH',
@@ -2858,7 +2927,7 @@ export async function trashAttendanceFolderDeviceEntries(
     // If the guest owns the file, folder owner cannot trash it directly (403); remove it from the folder instead
     if (!trashRes || (!trashRes.ok && trashRes.status !== 404)) {
       await googleFetch(
-        `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?removeParents=${encodeURIComponent(folderId)}`,
+        `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?removeParents=${encodeURIComponent(folderId)}&supportsAllDrives=true`,
         accessToken,
         {
           method: 'PATCH',

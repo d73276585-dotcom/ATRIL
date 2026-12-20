@@ -2019,7 +2019,7 @@ test('trashAttendanceFolderDeviceEntries trashes attendance file and falls back 
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.endsWith('/drive/v3/files/att-guest-9') && method === 'PATCH') {
+    if (url.includes('/drive/v3/files/att-guest-9?supportsAllDrives=true') && method === 'PATCH') {
       return new Response('Forbidden for non-owner', { status: 403 });
     }
     if (url.includes('/drive/v3/files/att-guest-9?removeParents=folder-att-9') && method === 'PATCH') {
@@ -2037,7 +2037,7 @@ test('trashAttendanceFolderDeviceEntries trashes attendance file and falls back 
       calls.some(
         (c) =>
           c.method === 'PATCH' &&
-          c.url.endsWith('/drive/v3/files/att-guest-9') &&
+          c.url.includes('/drive/v3/files/att-guest-9?supportsAllDrives=true') &&
           c.body?.includes('"trashed":true')
       )
     );
@@ -2045,7 +2045,8 @@ test('trashAttendanceFolderDeviceEntries trashes attendance file and falls back 
       calls.some(
         (c) =>
           c.method === 'PATCH' &&
-          c.url.includes('/drive/v3/files/att-guest-9?removeParents=folder-att-9')
+          c.url.includes('/drive/v3/files/att-guest-9?removeParents=folder-att-9') &&
+          c.url.includes('supportsAllDrives=true')
       )
     );
   } finally {
@@ -2234,3 +2235,222 @@ test('trashDriveSpreadsheet throws GoogleWorkspaceError when trashing attendance
   }
 });
 
+test('registerGuestDriveAttendance proceeds to multipart POST create when pre-create folder GET returns 403', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWarn = console.warn;
+  const requests: Array<{ url: string; method: string; body?: string }> = [];
+
+  console.warn = () => {};
+  resetSheetsRateLimitState();
+  resetDriveAttendanceCacheForTests();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    requests.push({ url, method, body });
+
+    if (url.includes('/drive/v3/files?q=') && method === 'GET') {
+      return new Response(
+        JSON.stringify({ error: { message: 'Insufficient permissions for listing folder' } }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'att-created-403-search', name: 'DEV-G403.json' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const entry = await registerGuestDriveAttendance({
+      accessToken: 'tok-guest-drive-file',
+      attendanceFolderId: 'folder-public-writer',
+      deviceId: 'dev-g403',
+      name: 'Marta Soto',
+      email: 'marta@banda.com',
+      status: 'pending',
+    });
+
+    assert.equal(entry?.deviceId, 'DEV-G403');
+    assert.equal(entry?.name, 'Marta Soto');
+    assert.equal(entry?.status, 'pending');
+    const getReq = requests.find((r) => r.method === 'GET' && r.url.includes('/drive/v3/files?q='));
+    assert.ok(getReq?.url.includes('supportsAllDrives=true'));
+    assert.ok(getReq?.url.includes('includeItemsFromAllDrives=true'));
+    const postReq = requests.find(
+      (r) => r.method === 'POST' && r.url.includes('/upload/drive/v3/files?uploadType=multipart')
+    );
+    assert.ok(postReq, 'Should POST multipart create even when pre-create GET returns 403');
+    assert.ok(postReq.url.includes('supportsAllDrives=true'));
+    assert.ok(postReq.body?.includes('"parents":["folder-public-writer"]'));
+  } finally {
+    console.warn = originalWarn;
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    resetDriveAttendanceCacheForTests();
+  }
+});
+
+test('listGroupAttendanceFolderEntries queries all drives, keeps non-DEV/non-json files, skips folders, and throws on 404/500', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalError = console.error;
+  const loggedErrors: unknown[][] = [];
+  let requestedUrl = '';
+  let nextStatus = 200;
+
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args);
+  };
+  resetSheetsRateLimitState();
+  resetDriveAttendanceCacheForTests();
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/drive/v3/files?q=')) {
+      requestedUrl = url;
+      if (nextStatus !== 200) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Folder unavailable' } }),
+          { status: nextStatus, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          files: [
+            {
+              id: 'sub-folder-1',
+              name: 'Subcarpeta',
+              mimeType: 'application/vnd.google-apps.folder',
+              createdTime: '2026-12-10T09:00:00Z',
+            },
+            {
+              id: 'file-note-1',
+              name: 'Carlos Ramirez.txt',
+              mimeType: 'text/plain',
+              createdTime: '2026-12-10T10:00:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/file-note-1?alt=media')) {
+      return new Response('not json content', {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain' },
+      });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const entries = await listGroupAttendanceFolderEntries('tok-dir', 'folder-all-drives');
+    assert.ok(requestedUrl.includes('supportsAllDrives=true'));
+    assert.ok(requestedUrl.includes('includeItemsFromAllDrives=true'));
+    assert.ok(requestedUrl.includes('mimeType') && requestedUrl.includes('createdTime'));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0]?.name, 'Carlos Ramirez');
+    assert.equal(entries[0]?.deviceId, 'CARLOS RAMIREZ');
+
+    nextStatus = 404;
+    await assert.rejects(
+      () => listGroupAttendanceFolderEntries('tok-dir', 'folder-missing'),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 404
+    );
+
+    nextStatus = 500;
+    await assert.rejects(
+      () => listGroupAttendanceFolderEntries('tok-dir', 'folder-err500'),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 500
+    );
+    assert.ok(loggedErrors.length >= 2);
+  } finally {
+    console.error = originalError;
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    resetDriveAttendanceCacheForTests();
+  }
+});
+
+test('createRepertoireSpreadsheet aborts group public reader permission when attendance folder writer permission does not return HTTP 200', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalError = console.error;
+  const requests: Array<{ url: string; method: string }> = [];
+
+  console.error = () => {};
+  resetSheetsRateLimitState();
+  resetDriveAttendanceCacheForTests();
+  invalidateSpreadsheetCache();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    requests.push({ url, method });
+
+    if (url.includes('/drive/v3/files?q=') && method === 'GET') {
+      return new Response(JSON.stringify({ files: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/drive/v3/files?fields=id,name') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'folder-perm-fail', name: 'Asistencia: BANDA TEST' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/folder-perm-fail/permissions') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ error: { message: 'Sharing restricted by domain' } }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/upload/drive/v3/files?uploadType=multipart') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'grp-should-not-share', name: 'Grupo: BANDA TEST.json' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/grp-should-not-share/permissions') && method === 'POST') {
+      return new Response(JSON.stringify({ id: 'anyone' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await assert.rejects(
+      () =>
+        createRepertoireSpreadsheet('tok-dir-1', 'Grupo: BANDA TEST.json', {
+          songs: [],
+          repertorios: {},
+          ritmosOrder: [],
+          groupAccess: {
+            restrictedToMembers: false,
+            members: [],
+            blockedEmails: [],
+            joinedDevices: [],
+            blockedDevices: [],
+          },
+        }),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 403
+    );
+    assert.equal(
+      requests.some((r) => r.url.includes('/grp-should-not-share/permissions')),
+      false,
+      'Must not grant anyone/reader on group JSON if attendance folder anyone/writer did not return 200'
+    );
+  } finally {
+    console.error = originalError;
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    resetDriveAttendanceCacheForTests();
+    invalidateSpreadsheetCache();
+  }
+});

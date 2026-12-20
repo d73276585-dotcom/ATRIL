@@ -40,6 +40,7 @@ interface ShareGroupModalProps {
   onApproveDevice: (device: GroupDeviceEntry) => Promise<void> | void;
   onBlockDevice: (device: GroupDeviceEntry) => Promise<void> | void;
   onUnblockDevice: (device: GroupDeviceEntry) => Promise<void>;
+  accessError?: string | null;
   onClose: () => void;
 }
 
@@ -76,6 +77,7 @@ export function ShareGroupModal({
   onApproveDevice,
   onBlockDevice,
   onUnblockDevice,
+  accessError,
   onClose,
 }: ShareGroupModalProps) {
   const [copied, setCopied] = useState(false);
@@ -408,9 +410,12 @@ export function ShareGroupModal({
             </button>
           </div>
 
-          {blockError && (
-            <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
-              {blockError}
+          {(blockError || accessError) && (
+            <p
+              role="alert"
+              className="rounded-lg border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/50 px-3 py-2 text-[11px] font-semibold text-rose-700 dark:text-rose-200"
+            >
+              {blockError || accessError}
             </p>
           )}
 

@@ -27,6 +27,7 @@ export function PendingGroupApprovalScreen({
   const cleanGroup = (groupName || '').trim() || 'GRUPO COMPARTIDO';
   const cleanUser = (userName || '').trim();
   const cleanEmail = (userEmail || '').trim().toLowerCase();
+  const hasWriteError = Boolean(errorMsg && !/^Aún pendiente:/i.test(errorMsg.trim()));
 
   return (
     <div
@@ -49,9 +50,19 @@ export function PendingGroupApprovalScreen({
           {cleanGroup}
         </h1>
 
-        <div className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800/60 px-3 py-1.5 text-xs font-bold text-amber-800 dark:text-amber-300">
+        <div
+          className={`mt-3 inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold ${
+            hasWriteError
+              ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-300'
+              : 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300'
+          }`}
+        >
           <Clock3 className="h-3.5 w-3.5 shrink-0" />
-          <span>Solicitud enviada al director</span>
+          <span>
+            {hasWriteError
+              ? 'No se pudo enviar la solicitud'
+              : 'Solicitud enviada al director'}
+          </span>
         </div>
 
         {(cleanUser || cleanEmail) && (
