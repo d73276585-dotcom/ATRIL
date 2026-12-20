@@ -2845,7 +2845,6 @@ export async function listGroupAttendanceFolderEntries(
     try {
       res = await fetchListWithApiKey();
     } catch {
-      console.info(`[ATRIL Compartir] attendanceFolderId=${folderId} files=0 (error de red/CORS)`);
       return [];
     }
   } else if (hasToken) {
@@ -2862,12 +2861,6 @@ export async function listGroupAttendanceFolderEntries(
   if (res.status === 401 || res.status === 403) {
     const errText = await res.text().catch(() => '');
     const apiErrMsg = extractDriveApiErrorMessage(errText);
-    console.error('[ATRIL Asistencia Drive] Acceso denegado al listar carpeta de asistencia:', {
-      status: res.status,
-      attendanceFolderId: folderId,
-      usedApiKey: !usedOAuthForList,
-      error: apiErrMsg || errText || res.statusText,
-    });
     throw new GoogleWorkspaceError(
       usedOAuthForList
         ? `Permiso denegado al listar la carpeta de asistencia (${res.status}).`
@@ -2908,7 +2901,6 @@ export async function listGroupAttendanceFolderEntries(
       !f.trashed &&
       f.mimeType !== 'application/vnd.google-apps.folder'
   );
-  console.info(`[ATRIL Compartir] attendanceFolderId=${folderId} files=${files.length}`);
   const rawEntries: GroupDeviceEntry[] = [];
 
   for (const file of files) {

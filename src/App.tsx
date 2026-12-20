@@ -336,6 +336,9 @@ export default function App() {
   const inFlightCreateGroupNamesRef = useRef<Map<string, Promise<void>>>(new Map());
   const inFlightAccessRefreshRef = useRef<Map<string, Promise<void>>>(new Map());
   const accessMutationVersionRef = useRef(0);
+  const warnedJoinedSyncErrorKeyRef = useRef<string>('');
+  const attendanceReadWarnedRef = useRef<Set<string>>(new Set());
+  const attendanceReadCooldownUntilRef = useRef<Record<string, number>>({});
   const hasRefreshedHubFromDriveRef = useRef(false);
   const rateLimitBackoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -5986,7 +5989,9 @@ export default function App() {
       if (isJoinedSyncInFlightRef.current) return;
 
       const now = Date.now();
-      if (now < joinedSyncCooldownUntilRef.current) return;
+      if (reason !== 'online' && reason !== 'open' && now < joinedSyncCooldownUntilRef.current) {
+        return;
+      }
       const rateState = getSheetsRateLimitState();
       if (rateState.isCoolingDown) {
         joinedSyncCooldownUntilRef.current = now + rateState.remainingMs;
@@ -6012,6 +6017,7 @@ export default function App() {
           minIntervalMs,
         });
 
+        warnedJoinedSyncErrorKeyRef.current = '';
         if (isTabSupersededRef.current) return;
         const activeAfterFetch = sessionRef.current;
         if (
@@ -6156,29 +6162,30 @@ export default function App() {
         }
       } catch (err) {
         if (isTabSupersededRef.current) return;
-        const exactReason = err instanceof Error && err.message ? err.message : '';
-        console.error('[ATRIL] Error al sincronizar grupo compartido en segundo plano:', exactReason || err, {
-          fileId: sheetId,
-          reason,
-          errorMessage: exactReason,
-          error: err,
-        });
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
         if (isGroupDeletedError(err)) {
+          warnedJoinedSyncErrorKeyRef.current = '';
           haltedJoinedSyncSheetIdRef.current = sheetId;
           setHaltedJoinedSyncSheetId(sheetId);
           evictDeletedGroupForMember(sheetId, 'El director eliminó este grupo');
           return;
         }
-        if (errStatus === 403) {
-          setWorkspaceSyncNotice({
-            message:
-              'Permiso pendiente en Google Drive: aún se está confirmando el acceso público al grupo.',
-          });
-          return;
-        }
-        if (errStatus === 502 || errStatus === 503 || errStatus === 0) {
-          // Keep current session and cached repertoire on transient CORS/network errors
+        if (errStatus === 403 || errStatus === 502 || errStatus === 503 || errStatus === 0) {
+          // Keep current session and cached repertoire; warn once and apply a long cooldown.
+          joinedSyncCooldownUntilRef.current = Date.now() + 60_000;
+          const warnKey = `${sheetId}:${errStatus}`;
+          if (warnedJoinedSyncErrorKeyRef.current !== warnKey) {
+            warnedJoinedSyncErrorKeyRef.current = warnKey;
+            console.warn(
+              `[ATRIL] Sincronización de grupo pausada temporalmente (${errStatus || 'CORS/red'}): ${sheetId}`
+            );
+            if (errStatus === 403) {
+              setWorkspaceSyncNotice({
+                message:
+                  'Permiso pendiente en Google Drive: aún se está confirmando el acceso público al grupo.',
+              });
+            }
+          }
           return;
         }
         if (err instanceof GoogleWorkspaceError && err.status === 429) {
@@ -7385,25 +7392,56 @@ export default function App() {
 
           }
 
+          const isAttendanceCoolingDown =
+            !manualTrigger &&
+            resolvedAttendanceFolderId &&
+            Date.now() < (attendanceReadCooldownUntilRef.current[resolvedAttendanceFolderId] || 0);
+
           if (
             !isLocalPendingGroupId(resolvedGroupDriveId) &&
             isOnline &&
-            resolvedAttendanceFolderId
+            resolvedAttendanceFolderId &&
+            !isAttendanceCoolingDown
           ) {
             try {
               driveFolderJoins = await listGroupAttendanceFolderEntries(
                 null,
                 resolvedAttendanceFolderId
               );
+              delete attendanceReadCooldownUntilRef.current[resolvedAttendanceFolderId];
+              for (const k of Array.from(attendanceReadWarnedRef.current)) {
+                if (k.startsWith(`${resolvedAttendanceFolderId}:`)) {
+                  attendanceReadWarnedRef.current.delete(k);
+                }
+              }
             } catch (err) {
               const errStatus = err instanceof GoogleWorkspaceError ? err.status : undefined;
               const errMsg = err instanceof Error ? err.message : String(err);
-              console.error('[ATRIL Asistencia Drive] Error listando carpeta pública de asistencia:', {
-                attendanceFolderId: resolvedAttendanceFolderId,
-                status: errStatus,
-                error: errMsg,
-              });
-              refreshAccessError = `No se pudo leer la carpeta de asistencia${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`;
+              const isTransientOrForbidden =
+                errStatus === 403 ||
+                errStatus === 502 ||
+                errStatus === 503 ||
+                errStatus === 0 ||
+                errStatus === undefined;
+              if (isTransientOrForbidden) {
+                attendanceReadCooldownUntilRef.current[resolvedAttendanceFolderId] =
+                  Date.now() + 60_000;
+                const warnKey = `${resolvedAttendanceFolderId}:${errStatus ?? 'net'}`;
+                if (!attendanceReadWarnedRef.current.has(warnKey)) {
+                  attendanceReadWarnedRef.current.add(warnKey);
+                  console.warn(
+                    `[ATRIL Asistencia Drive] Lectura de carpeta pausada temporalmente (${errStatus ?? 'CORS/red'}): ${resolvedAttendanceFolderId}`
+                  );
+                }
+                if (manualTrigger) {
+                  refreshAccessError = `No se pudo leer la carpeta de asistencia${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`;
+                }
+              } else {
+                console.warn(
+                  `[ATRIL Asistencia Drive] Error leyendo carpeta de asistencia (${errStatus}): ${resolvedAttendanceFolderId}`
+                );
+                refreshAccessError = `No se pudo leer la carpeta de asistencia${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`;
+              }
             }
           }
 
@@ -7797,6 +7835,7 @@ export default function App() {
 
         const folderIdToTrash =
           groupAccess.attendanceFolderId ||
+          currentSnapshotRef.current.groupAccess?.attendanceFolderId ||
           loadGroupCache(targetId)?.snapshot.groupAccess?.attendanceFolderId ||
           loadGroupCache(rawTargetId)?.snapshot.groupAccess?.attendanceFolderId;
 

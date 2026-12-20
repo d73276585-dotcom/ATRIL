@@ -125,32 +125,20 @@ export function ShareGroupModal({
       };
     }
 
-    const handleFocus = () => {
-      void runPoll(false, false);
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void runPoll(false, false);
-      }
-    };
     const handleOnline = () => {
       void runPoll(true, false);
     };
 
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('online', handleOnline);
 
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       void runPoll(false, false);
-    }, 5_000);
+    }, 20_000);
 
     return () => {
       active = false;
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('online', handleOnline);
       window.clearInterval(intervalId);
     };

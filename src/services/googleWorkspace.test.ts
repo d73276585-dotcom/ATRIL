@@ -2645,7 +2645,7 @@ test('loadPublicGroupSpreadsheet never falls back to guest OAuth drive.file toke
   }
 });
 
-test('listGroupAttendanceFolderEntries strictly prefers VITE_GOOGLE_API_KEY without OAuth drive.file token, logs files count, and isolates per-file CORS errors', async () => {
+test('listGroupAttendanceFolderEntries strictly prefers VITE_GOOGLE_API_KEY without OAuth drive.file token, stays quiet without console.info spam, and isolates per-file CORS errors', async () => {
   const originalFetch = globalThis.fetch;
   const originalInfo = console.info;
   const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
@@ -2703,11 +2703,10 @@ test('listGroupAttendanceFolderEntries strictly prefers VITE_GOOGLE_API_KEY with
     assert.equal(entries.find((e) => e.deviceId === 'DEV-CORS1')?.name, 'Ana Cors');
     assert.equal(entries.find((e) => e.deviceId === 'DEV-OK2')?.name, 'Carlos Paz');
     assert.deepEqual(order, ['list:key', 'f-cors:key', 'f-ok:key']);
-    assert.ok(
-      infoLogs.some(
-        (line) => line.includes('folder-att-pri') && line.includes('files=2')
-      ),
-      `Expected console.info diagnostic with folderId and files=2, got: ${JSON.stringify(infoLogs)}`
+    assert.equal(
+      infoLogs.filter((line) => line.includes('[ATRIL Compartir]')).length,
+      0,
+      `Expected no [ATRIL Compartir] console.info logs, got: ${JSON.stringify(infoLogs)}`
     );
   } finally {
     console.info = originalInfo;
