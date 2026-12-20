@@ -2231,7 +2231,7 @@ export default function App() {
         return true;
       } catch (err) {
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-        if (isGroupDeletedError(err) || errStatus === 403 || errStatus === 404 || errStatus === 410) {
+        if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
           haltedJoinedSyncSheetIdRef.current = groupSheetId;
           setHaltedJoinedSyncSheetId(groupSheetId);
           evictDeletedGroupForMember(groupSheetId, 'El director eliminó este grupo');
@@ -5005,22 +5005,18 @@ export default function App() {
             error: err,
           });
           const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-          if (errStatus === 403 || errStatus === 404 || errStatus === 410 || isGroupDeletedError(err)) {
+          if (errStatus === 404 || errStatus === 410 || isGroupDeletedError(err)) {
             haltedJoinedSyncSheetIdRef.current = sheetId;
             setHaltedJoinedSyncSheetId(sheetId);
             evictDeletedGroupForMember(sheetId, 'El director eliminó este grupo');
             return;
           }
           const clearNoticeMessage =
-            exactReason && exactReason.includes('drive.google.com')
-              ? exactReason
-              : exactReason
-                ? errStatus === 403
-                  ? `${exactReason} (${driveUrl})`
-                  : exactReason
-                : errStatus === 403
-                  ? `No se puede acceder al archivo del grupo en Drive. Verifica que el enlace público esté activo: ${driveUrl}`
-                  : 'No se pudo abrir el repertorio del grupo.';
+            errStatus === 403
+              ? 'Permiso pendiente en Google Drive: aún se está confirmando el acceso público a este grupo.'
+              : exactReason && exactReason.includes('drive.google.com')
+                ? exactReason
+                : exactReason || 'No se pudo abrir el repertorio del grupo.';
 
           if (activeWorkspaceKeyRef.current === workspaceKey) {
             if (!hadLocalCache) {
@@ -5307,7 +5303,7 @@ export default function App() {
         if (isTabSupersededRef.current) return;
         const exactReason = err instanceof Error && err.message ? err.message : '';
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-        if (isGroupDeletedError(err) || errStatus === 403 || errStatus === 404 || errStatus === 410) {
+        if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
           haltedJoinedSyncSheetIdRef.current = sheetId;
           setHaltedJoinedSyncSheetId(sheetId);
           evictDeletedGroupForMember(sheetId, 'El director eliminó este grupo');
@@ -5315,16 +5311,12 @@ export default function App() {
         }
         const driveUrl = buildDriveFileViewUrl(sheetId);
         const clearNoticeMessage =
-          exactReason && exactReason.includes('drive.google.com')
-            ? exactReason
-            : exactReason
-              ? errStatus === 403
-                ? `${exactReason} (${driveUrl})`
-                : exactReason
-              : errStatus === 403
-                ? `No se puede acceder al archivo del grupo en Drive. Verifica que el enlace público esté activo: ${driveUrl}`
-                : 'No se pudo abrir el repertorio del grupo.';
-        if (cached && !cached.lastAccessBlocked && errStatus !== 403) {
+          errStatus === 403
+            ? 'Permiso pendiente en Google Drive: aún se está confirmando el acceso público a este grupo.'
+            : exactReason && exactReason.includes('drive.google.com')
+              ? exactReason
+              : exactReason || `No se pudo abrir el repertorio del grupo (${driveUrl}).`;
+        if (cached && !cached.lastAccessBlocked) {
           if (await openAsCreatorIfOwner(cached.snapshot, cached.title)) {
             return;
           }
@@ -6172,16 +6164,22 @@ export default function App() {
           error: err,
         });
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-        const isTerminal403Or404 =
-          errStatus === 403 ||
+        const isTerminal404 =
           errStatus === 404 ||
           errStatus === 410 ||
           isGroupDeletedError(err);
 
-        if (isTerminal403Or404) {
+        if (isTerminal404) {
           haltedJoinedSyncSheetIdRef.current = sheetId;
           setHaltedJoinedSyncSheetId(sheetId);
           evictDeletedGroupForMember(sheetId, 'El director eliminó este grupo');
+          return;
+        }
+        if (errStatus === 403) {
+          setWorkspaceSyncNotice({
+            message:
+              'Permiso pendiente en Google Drive: aún se está confirmando el acceso público al grupo.',
+          });
           return;
         }
         if (errStatus === 502 || errStatus === 503) {
@@ -6443,13 +6441,18 @@ export default function App() {
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
         if (
           isGroupDeletedError(err) ||
-          errStatus === 403 ||
           errStatus === 404 ||
           errStatus === 410
         ) {
           evictDeletedGroupForMember(
             target.spreadsheetId,
             'El director eliminó este grupo'
+          );
+          return;
+        }
+        if (errStatus === 403) {
+          setPendingApprovalError(
+            'Permiso pendiente en Google Drive: aún se está verificando el acceso al archivo del grupo.'
           );
           return;
         }
@@ -6803,13 +6806,19 @@ export default function App() {
         session.mode === 'join-group' &&
         session.spreadsheetId &&
         (isGroupDeletedError(err) ||
-          reloadErrStatus === 403 ||
           reloadErrStatus === 404 ||
           reloadErrStatus === 410)
       ) {
         haltedJoinedSyncSheetIdRef.current = session.spreadsheetId;
         setHaltedJoinedSyncSheetId(session.spreadsheetId);
         evictDeletedGroupForMember(session.spreadsheetId, 'El director eliminó este grupo');
+        return;
+      }
+      if (session.mode === 'join-group' && reloadErrStatus === 403) {
+        setWorkspaceSyncNotice({
+          message:
+            'Permiso pendiente en Google Drive: aún se está confirmando el acceso público al grupo.',
+        });
         return;
       }
       if (

@@ -2911,27 +2911,53 @@ export async function listGroupAttendanceFolderEntries(
 
   if (!apiKey && !hasToken) {
     throw new GoogleWorkspaceError(
-      'Falta configurar VITE_GOOGLE_API_KEY para leer la carpeta de asistencia pública en Google Drive.',
+      'Falta iniciar sesión con Google o configurar VITE_GOOGLE_API_KEY para leer la carpeta de asistencia.',
       400
-    );
-  }
-
-  if (!apiKey && hasToken) {
-    console.warn(
-      '[ATRIL Asistencia Drive] VITE_GOOGLE_API_KEY no está configurada; se intentará leer la carpeta de asistencia con el token OAuth.'
     );
   }
 
   const query = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
   const listBaseUrl = `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,mimeType,createdTime,modifiedTime,description,trashed)&supportsAllDrives=true&includeItemsFromAllDrives=true`;
-  const res = apiKey
-    ? await fetch(`${listBaseUrl}&key=${encodeURIComponent(apiKey)}`, {
-        method: 'GET',
-        mode: 'cors',
-        redirect: 'follow',
-        cache: 'no-store',
-      })
-    : await googleFetch(listBaseUrl, accessToken!);
+
+  const fetchListWithApiKey = () =>
+    fetch(`${listBaseUrl}&key=${encodeURIComponent(apiKey)}`, {
+      method: 'GET',
+      mode: 'cors',
+      redirect: 'follow',
+      cache: 'no-store',
+    });
+
+  let res: Response | null = null;
+  let usedOAuthForList = false;
+
+  if (hasToken) {
+    try {
+      const oauthRes = await googleFetch(listBaseUrl, accessToken!);
+      if (oauthRes.ok) {
+        res = oauthRes;
+        usedOAuthForList = true;
+      } else if (apiKey && (oauthRes.status === 401 || oauthRes.status === 403)) {
+        res = await fetchListWithApiKey();
+      } else {
+        res = oauthRes;
+        usedOAuthForList = true;
+      }
+    } catch {
+      if (apiKey) {
+        res = await fetchListWithApiKey();
+      } else {
+        return [];
+      }
+    }
+  } else if (apiKey) {
+    try {
+      res = await fetchListWithApiKey();
+    } catch {
+      return [];
+    }
+  }
+
+  if (!res) return [];
 
   if (res.status === 401 || res.status === 403) {
     const errText = await res.text().catch(() => '');
@@ -2939,13 +2965,13 @@ export async function listGroupAttendanceFolderEntries(
     console.error('[ATRIL Asistencia Drive] Acceso denegado al listar carpeta de asistencia:', {
       status: res.status,
       attendanceFolderId: folderId,
-      usedApiKey: Boolean(apiKey),
+      usedApiKey: !usedOAuthForList,
       error: apiErrMsg || errText || res.statusText,
     });
     throw new GoogleWorkspaceError(
-      apiKey
-        ? `No se pudo leer la carpeta pública de asistencia (${res.status}${apiErrMsg ? `: ${apiErrMsg}` : ''}). Verifica que la carpeta y VITE_GOOGLE_API_KEY tengan acceso público.`
-        : `Permiso denegado al listar la carpeta de asistencia (${res.status}). Configura VITE_GOOGLE_API_KEY para evitar errores por scope drive.file.`,
+      usedOAuthForList
+        ? `Permiso denegado al listar la carpeta de asistencia (${res.status}).`
+        : `No se pudo leer la carpeta pública de asistencia (${res.status}${apiErrMsg ? `: ${apiErrMsg}` : ''}).`,
       res.status
     );
   }
@@ -2955,7 +2981,7 @@ export async function listGroupAttendanceFolderEntries(
     console.error('[ATRIL Asistencia Drive] Error al listar carpeta de asistencia:', {
       status: res.status,
       attendanceFolderId: folderId,
-      usedApiKey: Boolean(apiKey),
+      usedApiKey: !usedOAuthForList,
       error: apiErrMsg || errText || res.statusText,
     });
     throw new GoogleWorkspaceError(
@@ -2993,17 +3019,38 @@ export async function listGroupAttendanceFolderEntries(
     const descMeta = readAttendanceMetaFromDescription(file.description);
 
     let mediaJson: Partial<GroupDeviceEntry> | null = null;
-    try {
-      const mediaBaseUrl = `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
-      const mediaRes = apiKey
-        ? await fetch(`${mediaBaseUrl}&key=${encodeURIComponent(apiKey)}`, {
-            method: 'GET',
-            mode: 'cors',
-            redirect: 'follow',
-            cache: 'no-store',
-          })
-        : await googleFetch(mediaBaseUrl, accessToken!);
-      if (mediaRes.ok) {
+    const mediaBaseUrl = `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+    let mediaRes: Response | null = null;
+
+    if (hasToken) {
+      try {
+        const oauthMedia = await googleFetch(mediaBaseUrl, accessToken!);
+        if (oauthMedia.ok) {
+          mediaRes = oauthMedia;
+        }
+      } catch {
+        // Ignore per-file 403/CORS/network errors and fall back to API key or metadata
+      }
+    }
+
+    if (!mediaRes && apiKey) {
+      try {
+        const keyMedia = await fetch(`${mediaBaseUrl}&key=${encodeURIComponent(apiKey)}`, {
+          method: 'GET',
+          mode: 'cors',
+          redirect: 'follow',
+          cache: 'no-store',
+        });
+        if (keyMedia.ok) {
+          mediaRes = keyMedia;
+        }
+      } catch {
+        // Ignore per-file 403/CORS/network errors and fall back to metadata/description
+      }
+    }
+
+    if (mediaRes) {
+      try {
         const rawText = (await mediaRes.text().catch(() => '')).trim();
         if (rawText.startsWith('{')) {
           const parsed = JSON.parse(rawText) as Partial<GroupDeviceEntry> | null;
@@ -3011,9 +3058,9 @@ export async function listGroupAttendanceFolderEntries(
             mediaJson = parsed;
           }
         }
+      } catch {
+        // Fallback gracefully to Drive metadata / description when JSON cannot be parsed
       }
-    } catch {
-      // Fallback gracefully to Drive metadata / description when alt=media is unavailable
     }
 
     const deviceId = (

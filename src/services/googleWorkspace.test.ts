@@ -2634,3 +2634,71 @@ test('loadPublicGroupSpreadsheet falls back to guest OAuth token when API key re
     invalidateSpreadsheetCache();
   }
 });
+
+test('listGroupAttendanceFolderEntries tries director OAuth first, falls back to API key, and isolates per-file 403/CORS errors', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
+  process.env.VITE_GOOGLE_API_KEY = 'test-fallback-key';
+  const order: string[] = [];
+  resetSheetsRateLimitState();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    const auth = headers.get('Authorization');
+
+    if (url.includes('/drive/v3/files?q=')) {
+      order.push(auth ? 'list:oauth' : 'list:key');
+      return new Response(
+        JSON.stringify({
+          files: [
+            {
+              id: 'f-cors',
+              name: 'DEV-CORS1.json',
+              mimeType: 'application/json',
+              description: 'ATRIL_ATT:{"n":"Ana Cors"}',
+            },
+            {
+              id: 'f-ok',
+              name: 'DEV-OK2.json',
+              mimeType: 'application/json',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/f-cors?alt=media')) {
+      order.push(auth ? 'f-cors:oauth' : 'f-cors:key');
+      if (auth) return new Response('Forbidden', { status: 403 });
+      throw new TypeError('Failed to fetch');
+    }
+    if (url.includes('/drive/v3/files/f-ok?alt=media')) {
+      order.push(auth ? 'f-ok:oauth' : 'f-ok:key');
+      return new Response(
+        JSON.stringify({ deviceId: 'DEV-OK2', name: 'Carlos Paz' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const entries = await listGroupAttendanceFolderEntries('tok-dir-first', 'folder-att-pri');
+    assert.equal(entries.length, 2);
+    assert.equal(entries.find((e) => e.deviceId === 'DEV-CORS1')?.name, 'Ana Cors');
+    assert.equal(entries.find((e) => e.deviceId === 'DEV-OK2')?.name, 'Carlos Paz');
+    assert.equal(order[0], 'list:oauth');
+    assert.ok(order.includes('f-cors:oauth'));
+    assert.ok(order.includes('f-cors:key'));
+    assert.ok(order.includes('f-ok:oauth'));
+  } finally {
+    if (originalApiKey === undefined) {
+      delete process.env.VITE_GOOGLE_API_KEY;
+    } else {
+      process.env.VITE_GOOGLE_API_KEY = originalApiKey;
+    }
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+  }
+});
