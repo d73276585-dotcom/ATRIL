@@ -288,6 +288,7 @@ export default function App() {
   );
   const [ritmosOrder, setRitmosOrder] = useState<string[]>([...DEFAULT_RITMOS_ORDER]);
   const [groupAccess, setGroupAccess] = useState<GroupAccessConfig>(DEFAULT_GROUP_ACCESS);
+  const groupAccessGroupIdRef = useRef<string | null>(null);
   const [trash, setTrash] = useState<AtrilDeletedSongBackup[]>([]);
   const [lastDriveSyncAt, setLastDriveSyncAt] = useState<string | null>(null);
   const [joinedDevices, setJoinedDevices] = useState<GroupDeviceEntry[]>([]);
@@ -2072,6 +2073,7 @@ export default function App() {
               loadedBound?.displayName || loadedBound?.email || ''
             ).toUpperCase() || 'ADMINISTRADOR';
           activeWorkspaceKeyRef.current = `create-group:${groupSheetId}`;
+          groupAccessGroupIdRef.current = groupSheetId;
           setSongs(freshCheck.snapshot.songs);
           setRepertorios(freshCheck.snapshot.repertorios);
           setRitmosOrder(freshCheck.snapshot.ritmosOrder);
@@ -3308,6 +3310,15 @@ export default function App() {
           remainingTrashIds.add(trashId);
           if (err instanceof GoogleWorkspaceError && err.status === 429) {
             throw err;
+          }
+          if (
+            err instanceof GoogleWorkspaceError &&
+            (err.status === 403 || err.status === 404 || err.status === 410)
+          ) {
+            removePendingTrashGroupId(trashId);
+            console.warn(
+              `[ATRIL Drive] Eliminación pendiente omitida (${err.status}): ${trashId}`
+            );
           }
         }
       }
@@ -5251,6 +5262,12 @@ export default function App() {
         );
 
         if (resolvedStatus === 'pending') {
+          if (groupAccessGroupIdRef.current !== sheetId) {
+            groupAccessGroupIdRef.current = sheetId;
+            setGroupAccess(DEFAULT_GROUP_ACCESS);
+            setJoinedDevices([]);
+            setBlockedDevices([]);
+          }
           setPendingApprovalGroup({
             spreadsheetId: sheetId,
             groupName: cleanTitle,
@@ -5262,6 +5279,7 @@ export default function App() {
           return;
         }
 
+        groupAccessGroupIdRef.current = sheetId;
         applySnapshot(snapshotWithJoin, { lastSyncedAt: joinSyncIso });
         setJoinedDevices(snapshotWithJoin.groupAccess?.joinedDevices || []);
         setBlockedDevices(snapshotWithJoin.groupAccess?.blockedDevices || []);
@@ -5354,10 +5372,11 @@ export default function App() {
       }
     }
 
-    // No cache & offline
+    // No cache & offline: never grant automatic access without checking approvedDevices
     const optimisticTitle =
       cleanGroupTitle(sharePayload?.groupName || '') || 'GRUPO COMPARTIDO';
     const optimisticInviteUrl = buildGroupInviteUrl(sheetId, optimisticTitle);
+    groupAccessGroupIdRef.current = sheetId;
     applySnapshot({
       songs: [],
       repertorios: {},
@@ -5366,21 +5385,16 @@ export default function App() {
     });
     setJoinedDevices([]);
     setBlockedDevices([]);
-    setSession({
-      mode: 'join-group',
-      isAdmin: false,
-      userName: effectiveName.toUpperCase(),
-      workspaceName: optimisticTitle,
+    setPendingApprovalGroup({
       spreadsheetId: sheetId,
-      spreadsheetUrl: buildDriveFileViewUrl(sheetId),
-      shareInviteUrl: optimisticInviteUrl,
-      isPublicReadOnly: true,
+      groupName: optimisticTitle,
+      inviteLink: optimisticInviteUrl,
     });
-    setWorkspaceSyncNotice({
-      message: 'Sin conexión. Se descargará el repertorio en cuanto vuelvas a tener internet.',
-    });
+    setPendingApprovalError(
+      'Sin conexión a internet para verificar si tu acceso fue aprobado por el director.'
+    );
     cleanSharedGroupUrlInSameTab();
-    setStage('workspace');
+    setStage('pending-approval');
     void verifyAndApplyJoin;
   };
 
@@ -6387,6 +6401,7 @@ export default function App() {
             })
           );
           activeWorkspaceKeyRef.current = `join-group:${target.spreadsheetId}`;
+          groupAccessGroupIdRef.current = target.spreadsheetId;
           setSongs(snapshotWithJoin.songs);
           setRepertorios(snapshotWithJoin.repertorios);
           setRitmosOrder(snapshotWithJoin.ritmosOrder);
@@ -7235,7 +7250,10 @@ export default function App() {
 
       const refreshTask = (async () => {
         const startMutationVersion = accessMutationVersionRef.current;
-        const currentAccess = currentSnapshotRef.current.groupAccess ?? DEFAULT_GROUP_ACCESS;
+        const currentAccess =
+          groupAccessGroupIdRef.current === targetId
+            ? currentSnapshotRef.current.groupAccess ?? DEFAULT_GROUP_ACCESS
+            : DEFAULT_GROUP_ACCESS;
         try {
           if (session.isDemo) {
             const demoSnap = demoSnapshotsRef.current[`group:${targetId}`];
@@ -7459,6 +7477,12 @@ export default function App() {
             }
           );
 
+          const resolvedApproved =
+            cloudAccess?.approvedDevices ??
+            cached?.snapshot.groupAccess?.approvedDevices ??
+            currentAccess.approvedDevices ??
+            [];
+
           const nextAccess: GroupAccessConfig = {
             ...currentAccess,
             ...(cached?.snapshot.groupAccess ?? {}),
@@ -7468,6 +7492,7 @@ export default function App() {
               : {}),
             ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
             ...(resolvedOwnerEmail ? { ownerEmail: resolvedOwnerEmail } : {}),
+            approvedDevices: resolvedApproved,
             joinedDevices: mergedJoined,
             blockedDevices: mergedBlocked,
             blockedEmails: mergedBlockedEmails,
@@ -7480,6 +7505,7 @@ export default function App() {
             return;
           }
 
+          groupAccessGroupIdRef.current = targetId;
           setJoinedDevices((prev) =>
             JSON.stringify(prev) === JSON.stringify(mergedJoined) ? prev : mergedJoined
           );
@@ -7864,10 +7890,20 @@ export default function App() {
                 invalidateAccessToken();
                 setAccessToken(null);
               }
-              addPendingTrashGroupId(targetId, {
-                attendanceFolderId: folderIdToTrash,
-                groupName: cleanName,
-              });
+              if (
+                err instanceof GoogleWorkspaceError &&
+                (err.status === 403 || err.status === 404 || err.status === 410)
+              ) {
+                removePendingTrashGroupId(targetId);
+                console.warn(
+                  `[ATRIL Drive] Grupo omitido al enviar a papelera (${err.status}): ${targetId}`
+                );
+              } else {
+                addPendingTrashGroupId(targetId, {
+                  attendanceFolderId: folderIdToTrash,
+                  groupName: cleanName,
+                });
+              }
             }
           })();
         }

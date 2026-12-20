@@ -1308,6 +1308,8 @@ export async function createGroupSpreadsheet(
   return sheet;
 }
 
+const skippedAttendanceFolderTrashIds = new Set<string>();
+
 export async function trashDriveSpreadsheet(
   accessToken: string,
   fileId: string,
@@ -1347,34 +1349,30 @@ export async function trashDriveSpreadsheet(
     );
   }
 
-  const folderIdsToTrash = new Set<string>();
-  const cleanFolderId = (options?.attendanceFolderId || '').trim();
-  if (cleanFolderId && cleanFolderId !== cleanId) {
-    folderIdsToTrash.add(cleanFolderId);
-  }
   const cleanGroupName = (options?.groupName || '').trim();
   if (cleanGroupName) {
     resolvedAttendanceFolderMemory.delete(buildGroupAttendanceFolderName(cleanGroupName));
-    const matchingFolderIds = await findExistingGroupAttendanceFolders(
-      accessToken,
-      cleanGroupName
-    ).catch(() => [] as string[]);
-    for (const fid of matchingFolderIds) {
-      if (fid && fid !== cleanId) {
-        folderIdsToTrash.add(fid);
-      }
-    }
+  }
+
+  // Only attempt to trash the exact attendanceFolderId stored in this group, once per ID.
+  const cleanFolderId = (options?.attendanceFolderId || '').trim();
+  if (!cleanFolderId || cleanFolderId === cleanId) {
+    return;
   }
 
   for (const [k, v] of resolvedAttendanceFolderMemory.entries()) {
-    if (folderIdsToTrash.has(v)) {
+    if (v === cleanFolderId) {
       resolvedAttendanceFolderMemory.delete(k);
     }
   }
 
-  for (const folderId of folderIdsToTrash) {
+  if (skippedAttendanceFolderTrashIds.has(cleanFolderId)) {
+    return;
+  }
+
+  try {
     const folderTrashRes = await googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(folderId)}?supportsAllDrives=true`,
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanFolderId)}?supportsAllDrives=true`,
       accessToken,
       {
         method: 'PATCH',
@@ -1389,23 +1387,22 @@ export async function trashDriveSpreadsheet(
       }
     );
     if (
-      folderTrashRes.status !== 404 &&
-      folderTrashRes.status !== 410 &&
+      folderTrashRes.status === 403 ||
+      folderTrashRes.status === 404 ||
+      folderTrashRes.status === 410 ||
       !folderTrashRes.ok
     ) {
-      const folderErrText = await folderTrashRes.text().catch(() => '');
-      console.error('[ATRIL Drive] Error al enviar carpeta de asistencia a la papelera:', {
-        attendanceFolderId: folderId,
-        status: folderTrashRes.status,
-        error: folderErrText || folderTrashRes.statusText,
-      });
-      if (folderTrashRes.status === 401 || folderTrashRes.status === 403) {
-        throw new GoogleWorkspaceError(
-          'No se pudo eliminar la carpeta de asistencia en Google Drive.',
-          folderTrashRes.status
-        );
-      }
+      skippedAttendanceFolderTrashIds.add(cleanFolderId);
+      console.warn(
+        `[ATRIL Drive] Carpeta de asistencia omitida (${folderTrashRes.status}): ${cleanFolderId}`
+      );
     }
+  } catch (err) {
+    skippedAttendanceFolderTrashIds.add(cleanFolderId);
+    const status = err instanceof GoogleWorkspaceError ? err.status : 'err';
+    console.warn(
+      `[ATRIL Drive] Carpeta de asistencia omitida (${status}): ${cleanFolderId}`
+    );
   }
 }
 
@@ -2413,6 +2410,7 @@ export function resetDriveAttendanceCacheForTests(): void {
   firstDriveAttendanceJoinedMemory.clear();
   inFlightAttendanceFolders.clear();
   resolvedAttendanceFolderMemory.clear();
+  skippedAttendanceFolderTrashIds.clear();
 }
 
 export function clearLocalDriveAttendanceStateForFolder(attendanceFolderId?: string | null): void {

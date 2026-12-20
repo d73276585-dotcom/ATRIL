@@ -9,7 +9,6 @@ import {
   Share2,
   ShieldBan,
   ShieldCheck,
-  Smartphone,
   UserCheck,
   UserPlus,
   UserX,
@@ -42,20 +41,6 @@ interface ShareGroupModalProps {
   onUnblockDevice: (device: GroupDeviceEntry) => Promise<void>;
   accessError?: string | null;
   onClose: () => void;
-}
-
-function formatShortDate(iso?: string): string {
-  if (!iso) return '';
-  try {
-    return new Date(iso).toLocaleDateString('es-BO', {
-      day: '2-digit',
-      month: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch {
-    return '';
-  }
 }
 
 export function ShareGroupModal({
@@ -441,35 +426,11 @@ export function ShareGroupModal({
                     <div
                       key={dev.deviceId}
                       data-device-id={dev.deviceId}
-                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-slate-900 px-3 py-2.5"
+                      className="flex items-center justify-between gap-2.5 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-slate-900 px-3 py-2.5"
                     >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
-                            {dev.name || 'Integrante'}
-                          </span>
-                          <span className="inline-flex items-center rounded-md bg-amber-100 dark:bg-amber-950 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300 shrink-0">
-                            Pendiente
-                          </span>
-                        </div>
-                        {dev.email && (
-                          <span className="text-xs font-medium text-indigo-700 dark:text-indigo-300 block truncate">
-                            {dev.email}
-                          </span>
-                        )}
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate">
-                          <Smartphone className="h-3 w-3 shrink-0" />
-                          <span className="truncate">
-                            <span className="chord-font font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                              {dev.deviceId}
-                            </span>
-                            {dev.browser && dev.browser !== dev.name ? ` • ${dev.browser}` : ''}
-                            {(dev.joinedAt || dev.lastSeenAt)
-                              ? ` • ${formatShortDate(dev.joinedAt || dev.lastSeenAt)}`
-                              : ''}
-                          </span>
-                        </span>
-                      </div>
+                      <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 truncate min-w-0">
+                        {dev.name || 'Integrante'}
+                      </span>
 
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
@@ -524,33 +485,9 @@ export function ShareGroupModal({
                       data-device-id={dev.deviceId}
                       className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2.5"
                     >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
-                            {dev.name || 'Integrante'}
-                          </span>
-                          <span className="inline-flex items-center rounded-md bg-emerald-100 dark:bg-emerald-950 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 dark:text-emerald-300 shrink-0">
-                            Aceptado
-                          </span>
-                        </div>
-                        {dev.email && (
-                          <span className="text-xs font-medium text-indigo-700 dark:text-indigo-300 block truncate">
-                            {dev.email}
-                          </span>
-                        )}
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate">
-                          <Smartphone className="h-3 w-3 shrink-0" />
-                          <span className="truncate">
-                            <span className="chord-font font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                              {dev.deviceId}
-                            </span>
-                            {dev.browser && dev.browser !== dev.name ? ` • ${dev.browser}` : ''}
-                            {(dev.joinedAt || dev.lastSeenAt)
-                              ? ` • ${formatShortDate(dev.joinedAt || dev.lastSeenAt)}`
-                              : ''}
-                          </span>
-                        </span>
-                      </div>
+                      <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 truncate min-w-0">
+                        {dev.name || 'Integrante'}
+                      </span>
                       <button
                         type="button"
                         disabled={Boolean(blockingDeviceId || approvingDeviceId)}
@@ -595,21 +532,9 @@ export function ShareGroupModal({
                     data-device-id={dev.deviceId}
                     className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-slate-900 px-3 py-2"
                   >
-                    <div className="min-w-0">
-                      <span className="text-xs font-bold text-slate-900 dark:text-slate-100 block truncate">
-                        {dev.name || 'Equipo vetado'}
-                      </span>
-                      {dev.email && (
-                        <span className="text-[11px] font-medium text-rose-700/90 dark:text-rose-300/90 block truncate">
-                          {dev.email}
-                        </span>
-                      )}
-                      <span className="text-[11px] text-rose-600 dark:text-rose-400 block truncate">
-                        <span className="chord-font font-semibold">{dev.deviceId}</span>
-                        {' • Acceso bloqueado'}
-                        {dev.lastSeenAt ? ` • ${formatShortDate(dev.lastSeenAt)}` : ''}
-                      </span>
-                    </div>
+                    <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 truncate min-w-0">
+                      {dev.name || 'Equipo vetado'}
+                    </span>
                     <button
                       type="button"
                       disabled={Boolean(unblockingDeviceId)}

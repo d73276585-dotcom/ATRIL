@@ -1662,12 +1662,14 @@ test('trashDriveSpreadsheet also trashes attendanceFolderId and matching Asisten
     const patchedUrls = calls.filter((c) => c.method === 'PATCH').map((c) => c.url);
     assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/grp-file-1')));
     assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/folder-att-1?supportsAllDrives=true')));
-    assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/folder-att-dup?supportsAllDrives=true')));
+    assert.ok(!patchedUrls.some((u) => u.includes('folder-att-dup')), 'Should only trash the saved attendanceFolderId');
     assert.equal(patchedUrls.filter((u) => u.includes('folder-att-1')).length, 1);
+    assert.equal(calls.filter((c) => c.method === 'GET').length, 0, 'Should not scan unrelated folders by name');
   } finally {
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();
+    resetDriveAttendanceCacheForTests();
   }
 });
 
@@ -2209,10 +2211,18 @@ test('registerGuestDriveAttendance defaults status to pending, preserves approve
   }
 });
 
-test('trashDriveSpreadsheet throws GoogleWorkspaceError when trashing attendanceFolderId returns 403', async () => {
+test('trashDriveSpreadsheet attempts attendanceFolderId only once, logs one warning on 403/404, skips it in memory, and does not throw', async () => {
   const originalFetch = globalThis.fetch;
+  const originalWarn = console.warn;
+  const warnLogs: unknown[][] = [];
+  let folderPatchCount = 0;
+
+  console.warn = (...args: unknown[]) => {
+    warnLogs.push(args);
+  };
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
+  resetDriveAttendanceCacheForTests();
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -2224,23 +2234,27 @@ test('trashDriveSpreadsheet throws GoogleWorkspaceError when trashing attendance
       });
     }
     if (method === 'PATCH' && url.includes('/drive/v3/files/folder-att-403?supportsAllDrives=true')) {
+      folderPatchCount += 1;
       return new Response('Forbidden', { status: 403 });
     }
     return new Response('', { status: 404 });
   }) as typeof fetch;
 
   try {
-    await assert.rejects(
-      () =>
-        trashDriveSpreadsheet('tok-expired', 'grp-main-1', {
-          attendanceFolderId: 'folder-att-403',
-        }),
-      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 403
-    );
+    await trashDriveSpreadsheet('tok-dir', 'grp-main-1', {
+      attendanceFolderId: 'folder-att-403',
+    });
+    await trashDriveSpreadsheet('tok-dir', 'grp-main-1', {
+      attendanceFolderId: 'folder-att-403',
+    });
+    assert.equal(folderPatchCount, 1, 'Should never retry a folderId that returned 403');
+    assert.equal(warnLogs.length, 1, 'Should log exactly one warning line');
   } finally {
+    console.warn = originalWarn;
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();
     invalidateSpreadsheetCache();
+    resetDriveAttendanceCacheForTests();
   }
 });
 
