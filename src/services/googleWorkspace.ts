@@ -865,7 +865,7 @@ export async function findExistingGroupAttendanceFolders(
     `name = '${escapeDriveQueryLiteral(folderName)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
   );
   const res = await googleFetch(
-    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,trashed,appProperties)&orderBy=modifiedTime desc`,
+    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,trashed,appProperties)&orderBy=modifiedTime desc&supportsAllDrives=true&includeItemsFromAllDrives=true`,
     accessToken
   );
   if (res.status === 401 || res.status === 403 || res.status === 429) {
@@ -1047,6 +1047,7 @@ export async function createRepertoireSpreadsheet(
               joinedDevices: [],
             }),
             ...(attendanceFolderId ? { attendanceFolderId } : {}),
+            approvedDevices: snapshot.groupAccess?.approvedDevices ?? [],
             blockedDevices: snapshot.groupAccess?.blockedDevices ?? [],
           },
         }
@@ -1373,7 +1374,7 @@ export async function trashDriveSpreadsheet(
 
   for (const folderId of folderIdsToTrash) {
     const folderTrashRes = await googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(folderId)}`,
+      `${DRIVE_FILES_API}/${encodeURIComponent(folderId)}?supportsAllDrives=true`,
       accessToken,
       {
         method: 'PATCH',
@@ -1390,13 +1391,20 @@ export async function trashDriveSpreadsheet(
     if (
       folderTrashRes.status !== 404 &&
       folderTrashRes.status !== 410 &&
-      !folderTrashRes.ok &&
-      (folderTrashRes.status === 401 || folderTrashRes.status === 403)
+      !folderTrashRes.ok
     ) {
-      throw new GoogleWorkspaceError(
-        'No se pudo eliminar la carpeta de asistencia en Google Drive.',
-        folderTrashRes.status
-      );
+      const folderErrText = await folderTrashRes.text().catch(() => '');
+      console.error('[ATRIL Drive] Error al enviar carpeta de asistencia a la papelera:', {
+        attendanceFolderId: folderId,
+        status: folderTrashRes.status,
+        error: folderErrText || folderTrashRes.statusText,
+      });
+      if (folderTrashRes.status === 401 || folderTrashRes.status === 403) {
+        throw new GoogleWorkspaceError(
+          'No se pudo eliminar la carpeta de asistencia en Google Drive.',
+          folderTrashRes.status
+        );
+      }
     }
   }
 }
@@ -2740,27 +2748,52 @@ export async function registerGuestDriveAttendance(params: {
 }
 
 export async function listGroupAttendanceFolderEntries(
-  accessToken: string,
+  accessToken: string | null | undefined,
   attendanceFolderId: string
 ): Promise<GroupDeviceEntry[]> {
   const folderId = attendanceFolderId.trim();
-  if (!folderId || !isUsableBearerToken(accessToken)) return [];
+  if (!folderId) return [];
+
+  const apiKey = getPublicDriveApiKey();
+  const hasToken = isUsableBearerToken(accessToken);
+
+  if (!apiKey && !hasToken) {
+    throw new GoogleWorkspaceError(
+      'Falta configurar VITE_GOOGLE_API_KEY para leer la carpeta de asistencia pública en Google Drive.',
+      400
+    );
+  }
+
+  if (!apiKey && hasToken) {
+    console.warn(
+      '[ATRIL Asistencia Drive] VITE_GOOGLE_API_KEY no está configurada; se intentará leer la carpeta de asistencia con el token OAuth.'
+    );
+  }
 
   const query = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
-  const res = await googleFetch(
-    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,mimeType,createdTime,modifiedTime,description,trashed)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
-    accessToken
-  );
+  const listBaseUrl = `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,mimeType,createdTime,modifiedTime,description,trashed)&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+  const res = apiKey
+    ? await fetch(`${listBaseUrl}&key=${encodeURIComponent(apiKey)}`, {
+        method: 'GET',
+        mode: 'cors',
+        redirect: 'follow',
+        cache: 'no-store',
+      })
+    : await googleFetch(listBaseUrl, accessToken!);
 
   if (res.status === 401 || res.status === 403) {
     const errText = await res.text().catch(() => '');
-    console.error('[ATRIL Asistencia Drive] Permiso denegado o sesión expirada al listar carpeta de asistencia:', {
+    const apiErrMsg = extractDriveApiErrorMessage(errText);
+    console.error('[ATRIL Asistencia Drive] Acceso denegado al listar carpeta de asistencia:', {
       status: res.status,
       attendanceFolderId: folderId,
-      error: errText,
+      usedApiKey: Boolean(apiKey),
+      error: apiErrMsg || errText || res.statusText,
     });
     throw new GoogleWorkspaceError(
-      `Tu sesión de Google Drive expiró o perdió permisos para listar la asistencia (${res.status}).`,
+      apiKey
+        ? `No se pudo leer la carpeta pública de asistencia (${res.status}${apiErrMsg ? `: ${apiErrMsg}` : ''}). Verifica que la carpeta y VITE_GOOGLE_API_KEY tengan acceso público.`
+        : `Permiso denegado al listar la carpeta de asistencia (${res.status}). Configura VITE_GOOGLE_API_KEY para evitar errores por scope drive.file.`,
       res.status
     );
   }
@@ -2770,6 +2803,7 @@ export async function listGroupAttendanceFolderEntries(
     console.error('[ATRIL Asistencia Drive] Error al listar carpeta de asistencia:', {
       status: res.status,
       attendanceFolderId: folderId,
+      usedApiKey: Boolean(apiKey),
       error: apiErrMsg || errText || res.statusText,
     });
     throw new GoogleWorkspaceError(
@@ -2808,10 +2842,15 @@ export async function listGroupAttendanceFolderEntries(
 
     let mediaJson: Partial<GroupDeviceEntry> | null = null;
     try {
-      const mediaRes = await googleFetch(
-        `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
-        accessToken
-      );
+      const mediaBaseUrl = `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+      const mediaRes = apiKey
+        ? await fetch(`${mediaBaseUrl}&key=${encodeURIComponent(apiKey)}`, {
+            method: 'GET',
+            mode: 'cors',
+            redirect: 'follow',
+            cache: 'no-store',
+          })
+        : await googleFetch(mediaBaseUrl, accessToken!);
       if (mediaRes.ok) {
         const rawText = (await mediaRes.text().catch(() => '')).trim();
         if (rawText.startsWith('{')) {
@@ -2883,57 +2922,3 @@ export async function listGroupAttendanceFolderEntries(
   return normalizeDeviceEntryList(rawEntries);
 }
 
-export async function trashAttendanceFolderDeviceEntries(
-  accessToken: string,
-  attendanceFolderId: string,
-  targetDeviceId: string
-): Promise<void> {
-  const folderId = attendanceFolderId.trim();
-  const cleanDevId = targetDeviceId.trim().toUpperCase();
-  if (!folderId || !cleanDevId || !isUsableBearerToken(accessToken)) return;
-
-  const expectedName = `${cleanDevId}.json`;
-  const query = encodeURIComponent(
-    `'${folderId}' in parents and trashed = false`
-  );
-  const res = await googleFetch(
-    `${DRIVE_FILES_API}?q=${query}&fields=files(id,name,description)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
-    accessToken
-  );
-  if (!res.ok) return;
-
-  const data = (await res.json().catch(() => null)) as {
-    files?: Array<{ id?: string; name?: string; description?: string }>;
-  } | null;
-
-  for (const file of data?.files ?? []) {
-    const fileId = (file.id || '').trim();
-    const fileName = (file.name || '').trim();
-    const normStem = fileName.replace(/\.(json|txt)$/i, '').trim().toUpperCase();
-    const matchesTarget =
-      fileName.toUpperCase() === expectedName ||
-      normStem === cleanDevId ||
-      fileId.toUpperCase() === cleanDevId;
-    if (!fileId || !matchesTarget) continue;
-    const trashRes = await googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?supportsAllDrives=true`,
-      accessToken,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ trashed: true }),
-      }
-    ).catch(() => null);
-
-    // If the guest owns the file, folder owner cannot trash it directly (403); remove it from the folder instead
-    if (!trashRes || (!trashRes.ok && trashRes.status !== 404)) {
-      await googleFetch(
-        `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?removeParents=${encodeURIComponent(folderId)}&supportsAllDrives=true`,
-        accessToken,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({}),
-        }
-      ).catch(() => {});
-    }
-  }
-}

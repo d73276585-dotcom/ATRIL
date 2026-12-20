@@ -25,7 +25,6 @@ import {
   resetSheetsRateLimitState,
   saveGroupAccessConfigToSheet,
   saveSpreadsheetSnapshot,
-  trashAttendanceFolderDeviceEntries,
   trashDriveSpreadsheet,
 } from './googleWorkspace';
 
@@ -1662,8 +1661,8 @@ test('trashDriveSpreadsheet also trashes attendanceFolderId and matching Asisten
 
     const patchedUrls = calls.filter((c) => c.method === 'PATCH').map((c) => c.url);
     assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/grp-file-1')));
-    assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/folder-att-1')));
-    assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/folder-att-dup')));
+    assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/folder-att-1?supportsAllDrives=true')));
+    assert.ok(patchedUrls.some((u) => u.endsWith('/drive/v3/files/folder-att-dup?supportsAllDrives=true')));
     assert.equal(patchedUrls.filter((u) => u.includes('folder-att-1')).length, 1);
   } finally {
     globalThis.fetch = originalFetch;
@@ -1999,57 +1998,67 @@ test('listGroupAttendanceFolderEntries reads alt=media + ATRIL_ATT description f
   }
 });
 
-test('trashAttendanceFolderDeviceEntries trashes attendance file and falls back to removeParents on 403', async () => {
+test('listGroupAttendanceFolderEntries uses VITE_GOOGLE_API_KEY without Authorization header for list and alt=media reads, and never sends PATCH', async () => {
   const originalFetch = globalThis.fetch;
-  const calls: Array<{ method: string; url: string; body?: string }> = [];
+  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
+  const calls: Array<{ method: string; url: string; authHeader: string | null }> = [];
 
+  process.env.VITE_GOOGLE_API_KEY = 'test-public-drive-key-123';
   resetSheetsRateLimitState();
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method || 'GET').toUpperCase();
-    const body = typeof init?.body === 'string' ? init.body : undefined;
-    calls.push({ method, url, body });
+    const headers = new Headers(init?.headers);
+    calls.push({ method, url, authHeader: headers.get('Authorization') });
 
     if (url.includes('/drive/v3/files?q=') && method === 'GET') {
       return new Response(
         JSON.stringify({
-          files: [{ id: 'att-guest-9', name: 'DEV-VETADO.json' }],
+          files: [{ id: 'att-guest-9', name: 'DEV-GUEST9.json', mimeType: 'application/json' }],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (url.includes('/drive/v3/files/att-guest-9?supportsAllDrives=true') && method === 'PATCH') {
-      return new Response('Forbidden for non-owner', { status: 403 });
-    }
-    if (url.includes('/drive/v3/files/att-guest-9?removeParents=folder-att-9') && method === 'PATCH') {
-      return new Response(JSON.stringify({ id: 'att-guest-9' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+    if (url.includes('/drive/v3/files/att-guest-9?alt=media') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          deviceId: 'DEV-GUEST9',
+          name: 'Pedro Díaz',
+          email: 'pedro@banda.com',
+          status: 'pending',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
     }
     return new Response('', { status: 404 });
   }) as typeof fetch;
 
   try {
-    await trashAttendanceFolderDeviceEntries('tok-dir', 'folder-att-9', 'dev-vetado');
-    assert.ok(
-      calls.some(
-        (c) =>
-          c.method === 'PATCH' &&
-          c.url.includes('/drive/v3/files/att-guest-9?supportsAllDrives=true') &&
-          c.body?.includes('"trashed":true')
-      )
-    );
-    assert.ok(
-      calls.some(
-        (c) =>
-          c.method === 'PATCH' &&
-          c.url.includes('/drive/v3/files/att-guest-9?removeParents=folder-att-9') &&
-          c.url.includes('supportsAllDrives=true')
-      )
+    const entries = await listGroupAttendanceFolderEntries(null, 'folder-att-9');
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0]?.deviceId, 'DEV-GUEST9');
+    assert.equal(entries[0]?.name, 'Pedro Díaz');
+    assert.equal(entries[0]?.email, 'pedro@banda.com');
+    assert.equal(calls.length, 2);
+    for (const c of calls) {
+      assert.equal(c.method, 'GET');
+      assert.equal(c.authHeader, null);
+      assert.ok(c.url.includes('key=test-public-drive-key-123'));
+      assert.ok(c.url.includes('supportsAllDrives=true'));
+    }
+
+    delete process.env.VITE_GOOGLE_API_KEY;
+    await assert.rejects(
+      () => listGroupAttendanceFolderEntries(null, 'folder-att-9'),
+      (err: unknown) => err instanceof GoogleWorkspaceError && err.status === 400
     );
   } finally {
+    if (originalApiKey === undefined) {
+      delete process.env.VITE_GOOGLE_API_KEY;
+    } else {
+      process.env.VITE_GOOGLE_API_KEY = originalApiKey;
+    }
     globalThis.fetch = originalFetch;
     resetSheetsRateLimitState();
   }
@@ -2214,7 +2223,7 @@ test('trashDriveSpreadsheet throws GoogleWorkspaceError when trashing attendance
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (method === 'PATCH' && url.endsWith('/drive/v3/files/folder-att-403')) {
+    if (method === 'PATCH' && url.includes('/drive/v3/files/folder-att-403?supportsAllDrives=true')) {
       return new Response('Forbidden', { status: 403 });
     }
     return new Response('', { status: 404 });

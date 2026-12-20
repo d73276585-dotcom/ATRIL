@@ -47,7 +47,6 @@ import {
   loadSpreadsheetSnapshot,
   registerGuestDriveAttendance,
   saveSpreadsheetSnapshot,
-  trashAttendanceFolderDeviceEntries,
   trashDriveSpreadsheet,
   type DriveSheetSummary,
 } from './services/googleWorkspace';
@@ -7369,7 +7368,7 @@ export default function App() {
               }
             }
 
-            if (resolvedAttendanceFolderId && tok) {
+            if (resolvedAttendanceFolderId) {
               try {
                 driveFolderJoins = await listGroupAttendanceFolderEntries(
                   tok,
@@ -7378,47 +7377,33 @@ export default function App() {
               } catch (err) {
                 const errStatus = err instanceof GoogleWorkspaceError ? err.status : undefined;
                 const errMsg = err instanceof Error ? err.message : String(err);
-                if (err instanceof GoogleWorkspaceError && (err.status === 401 || err.status === 403)) {
-                  invalidateAccessToken();
-                  accessTokenRef.current = null;
-                  setAccessToken(null);
-                  const refreshed = await getFreshDriveAccessToken({
-                    force: true,
-                    emailHint: activeUserEmail,
-                    userInitiated: Boolean(forceRefresh || manualTrigger),
-                    allowInteractiveFallback: Boolean(manualTrigger),
-                  });
-                  if (refreshed) {
-                    tok = refreshed;
-                    try {
-                      driveFolderJoins = await listGroupAttendanceFolderEntries(
-                        tok,
-                        resolvedAttendanceFolderId
-                      );
-                    } catch (retryErr) {
-                      const rStatus =
-                        retryErr instanceof GoogleWorkspaceError ? retryErr.status : undefined;
-                      const rMsg =
-                        retryErr instanceof Error ? retryErr.message : String(retryErr);
-                      console.error('[ATRIL Asistencia Drive] Error listando carpeta de asistencia tras reintento:', {
-                        attendanceFolderId: resolvedAttendanceFolderId,
-                        status: rStatus,
-                        error: rMsg,
-                      });
-                      refreshAccessError = `No se pudo leer la carpeta de asistencia${rStatus ? ` (HTTP ${rStatus})` : ''}: ${rMsg}`;
-                    }
-                  } else {
-                    refreshAccessError = `No se pudo leer la carpeta de asistencia${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`;
-                  }
-                } else {
-                  console.error('[ATRIL Asistencia Drive] Error listando carpeta de asistencia:', {
-                    attendanceFolderId: resolvedAttendanceFolderId,
-                    status: errStatus,
-                    error: errMsg,
-                  });
-                  refreshAccessError = `No se pudo leer la carpeta de asistencia${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`;
-                }
+                console.error('[ATRIL Asistencia Drive] Error listando carpeta de asistencia:', {
+                  attendanceFolderId: resolvedAttendanceFolderId,
+                  status: errStatus,
+                  error: errMsg,
+                });
+                refreshAccessError = `No se pudo leer la carpeta de asistencia${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`;
               }
+            }
+          } else if (
+            !isLocalPendingGroupId(resolvedGroupDriveId) &&
+            isOnline &&
+            resolvedAttendanceFolderId
+          ) {
+            try {
+              driveFolderJoins = await listGroupAttendanceFolderEntries(
+                null,
+                resolvedAttendanceFolderId
+              );
+            } catch (err) {
+              const errStatus = err instanceof GoogleWorkspaceError ? err.status : undefined;
+              const errMsg = err instanceof Error ? err.message : String(err);
+              console.error('[ATRIL Asistencia Drive] Error listando carpeta pública de asistencia:', {
+                attendanceFolderId: resolvedAttendanceFolderId,
+                status: errStatus,
+                error: errMsg,
+              });
+              refreshAccessError = `No se pudo leer la carpeta de asistencia${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`;
             }
           }
 
@@ -7718,32 +7703,11 @@ export default function App() {
     };
     currentSnapshotRef.current = nextSnap;
     persistSnapshotToCache(session, nextSnap, true);
-    const mappedId = promotedGroupIdMapRef.current[session.spreadsheetId];
-    const targetDriveId =
-      mappedId && !isLocalPendingGroupId(mappedId) ? mappedId : session.spreadsheetId;
     await syncSnapshotToCloud(session, nextSnap, undefined, {
       userInitiated: true,
       verifyTokenBeforeWrite: true,
       allowInteractiveFallback: true,
     });
-    const attendanceFolderId = (
-      nextAccess.attendanceFolderId ||
-      loadGroupCache(targetDriveId)?.snapshot.groupAccess?.attendanceFolderId ||
-      ''
-    ).trim();
-    if (attendanceFolderId && !session.isDemo && !isLocalPendingGroupId(targetDriveId)) {
-      const dirTok = await getFreshDriveAccessToken({
-        emailHint: activeUserEmail,
-        userInitiated: true,
-        verifyLive: true,
-        allowInteractiveFallback: true,
-      });
-      if (dirTok) {
-        await trashAttendanceFolderDeviceEntries(dirTok, attendanceFolderId, cleanId).catch(
-          () => {}
-        );
-      }
-    }
   };
 
   const handleUnblockGroupDevice = async (device: GroupDeviceEntry) => {
