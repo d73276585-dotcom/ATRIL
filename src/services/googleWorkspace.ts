@@ -1112,12 +1112,7 @@ export async function createRepertoireSpreadsheet(
   ) {
     await grantAnyoneReaderPermission(accessToken, realFileId, {
       skipExistingCheck: true,
-    }).catch((err) => {
-      console.error('[ATRIL Drive] No se pudo asignar permiso público anyone/reader al crear grupo:', {
-        fileId: realFileId,
-        title: driveFileName,
-        error: err,
-      });
+      throwOnError: true,
     });
   }
 
@@ -1308,12 +1303,69 @@ export async function createGroupSpreadsheet(
   return sheet;
 }
 
+const SKIPPED_ATTENDANCE_FOLDER_TRASH_KEY = 'atril_skipped_attendance_trash_v1';
 const skippedAttendanceFolderTrashIds = new Set<string>();
+
+function isAttendanceFolderTrashSkipped(folderId: string): boolean {
+  const clean = folderId.trim();
+  if (!clean) return true;
+  if (skippedAttendanceFolderTrashIds.has(clean)) return true;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(SKIPPED_ATTENDANCE_FOLDER_TRASH_KEY);
+      if (raw) {
+        const list = JSON.parse(raw) as unknown;
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            if (typeof item === 'string' && item.trim()) {
+              skippedAttendanceFolderTrashIds.add(item.trim());
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return skippedAttendanceFolderTrashIds.has(clean);
+}
+
+function markAttendanceFolderTrashSkipped(folderId: string): void {
+  const clean = folderId.trim();
+  if (!clean) return;
+  skippedAttendanceFolderTrashIds.add(clean);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const existing = new Set<string>(skippedAttendanceFolderTrashIds);
+      const raw = localStorage.getItem(SKIPPED_ATTENDANCE_FOLDER_TRASH_KEY);
+      if (raw) {
+        const list = JSON.parse(raw) as unknown;
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            if (typeof item === 'string' && item.trim()) {
+              existing.add(item.trim());
+            }
+          }
+        }
+      }
+      localStorage.setItem(
+        SKIPPED_ATTENDANCE_FOLDER_TRASH_KEY,
+        JSON.stringify(Array.from(existing))
+      );
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export async function trashDriveSpreadsheet(
   accessToken: string,
   fileId: string,
-  options?: { attendanceFolderId?: string | null; groupName?: string | null }
+  options?: {
+    attendanceFolderId?: string | null;
+    groupName?: string | null;
+    skipAttendanceFolder?: boolean;
+  }
 ): Promise<void> {
   const cleanId = fileId.trim();
   invalidateSpreadsheetCache(cleanId);
@@ -1354,7 +1406,11 @@ export async function trashDriveSpreadsheet(
     resolvedAttendanceFolderMemory.delete(buildGroupAttendanceFolderName(cleanGroupName));
   }
 
-  // Only attempt to trash the exact attendanceFolderId stored in this group, once per ID.
+  if (options?.skipAttendanceFolder) {
+    return;
+  }
+
+  // Only attempt to trash the exact attendanceFolderId stored in this group, once ever.
   const cleanFolderId = (options?.attendanceFolderId || '').trim();
   if (!cleanFolderId || cleanFolderId === cleanId) {
     return;
@@ -1366,7 +1422,7 @@ export async function trashDriveSpreadsheet(
     }
   }
 
-  if (skippedAttendanceFolderTrashIds.has(cleanFolderId)) {
+  if (isAttendanceFolderTrashSkipped(cleanFolderId)) {
     return;
   }
 
@@ -1392,13 +1448,13 @@ export async function trashDriveSpreadsheet(
       folderTrashRes.status === 410 ||
       !folderTrashRes.ok
     ) {
-      skippedAttendanceFolderTrashIds.add(cleanFolderId);
+      markAttendanceFolderTrashSkipped(cleanFolderId);
       console.warn(
         `[ATRIL Drive] Carpeta de asistencia omitida (${folderTrashRes.status}): ${cleanFolderId}`
       );
     }
   } catch (err) {
-    skippedAttendanceFolderTrashIds.add(cleanFolderId);
+    markAttendanceFolderTrashSkipped(cleanFolderId);
     const status = err instanceof GoogleWorkspaceError ? err.status : 'err';
     console.warn(
       `[ATRIL Drive] Carpeta de asistencia omitida (${status}): ${cleanFolderId}`
@@ -1473,7 +1529,7 @@ async function grantAnyoneReaderPermission(
           }),
         }
       );
-      if (res.ok) {
+      if (res.status === 200) {
         verifiedPublicAnyoneGroupIds.add(trimmedId);
         return;
       }
@@ -2275,9 +2331,91 @@ async function fetchPublicDriveGroupJson(
   }
 }
 
+async function fetchDriveGroupJsonWithOAuth(
+  fileId: string,
+  accessToken: string
+): Promise<DirectPublicDriveFetchResult> {
+  const cleanId = fileId.trim();
+  try {
+    const metaRes = await googleFetch(
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?fields=id,trashed&supportsAllDrives=true`,
+      accessToken
+    );
+    if (metaRes.status === 404 || metaRes.status === 410) {
+      return { kind: 'deleted', reason: 'El director eliminó este grupo' };
+    }
+    if (metaRes.status === 401 || metaRes.status === 403) {
+      return {
+        kind: 'forbidden',
+        reason: `Acceso denegado con token OAuth (${metaRes.status}).`,
+      };
+    }
+    if (!metaRes.ok) {
+      return {
+        kind: 'unavailable',
+        reason: `No se pudo verificar el grupo con OAuth (HTTP ${metaRes.status}).`,
+      };
+    }
+    const meta = (await metaRes.json().catch(() => null)) as {
+      id?: unknown;
+      trashed?: unknown;
+    } | null;
+    if (meta?.trashed === true || typeof meta?.id !== 'string' || !meta.id.trim()) {
+      return { kind: 'deleted', reason: 'El director eliminó este grupo' };
+    }
+
+    const mediaRes = await googleFetch(
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&supportsAllDrives=true`,
+      accessToken
+    );
+    if (mediaRes.status === 404 || mediaRes.status === 410) {
+      return { kind: 'deleted', reason: 'El director eliminó este grupo' };
+    }
+    if (mediaRes.status === 401 || mediaRes.status === 403) {
+      return {
+        kind: 'forbidden',
+        reason: `Acceso denegado al leer contenido con OAuth (${mediaRes.status}).`,
+      };
+    }
+    if (!mediaRes.ok) {
+      return {
+        kind: 'unavailable',
+        reason: `No se pudo leer el contenido del grupo con OAuth (HTTP ${mediaRes.status}).`,
+      };
+    }
+    const rawText = (await mediaRes.text().catch(() => '')).trim();
+    if (rawText && (rawText.startsWith('{') || rawText.startsWith('['))) {
+      const rawJson = JSON.parse(rawText) as unknown;
+      if (rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)) {
+        const parsed = parseAtrilSnapshotFromJson(rawJson);
+        if (parsed.deleted) {
+          return { kind: 'deleted', reason: 'El director eliminó este grupo' };
+        }
+        return {
+          kind: 'active',
+          title: parsed.title || 'Grupo Compartido - Atril',
+          parsed,
+        };
+      }
+    }
+    return {
+      kind: 'unavailable',
+      reason: 'La respuesta de Google Drive no contiene un JSON válido del grupo.',
+    };
+  } catch (err) {
+    if (err instanceof GoogleWorkspaceError && err.status === 429) {
+      return { kind: 'rate_limited', retryAfterMs: err.retryAfterMs };
+    }
+    return {
+      kind: 'unavailable',
+      reason: 'No se pudo conectar con Google Drive API para leer el archivo del grupo.',
+    };
+  }
+}
+
 export async function loadPublicGroupSpreadsheet(
   fileId: string,
-  _accessToken?: string | null,
+  accessToken?: string | null,
   options?: {
     forceRefresh?: boolean;
     skipTitleProbe?: boolean;
@@ -2330,9 +2468,18 @@ export async function loadPublicGroupSpreadsheet(
 
     const cacheBust = Boolean(options?.forceRefresh);
 
-    // Read the director's public Drive JSON file directly by fileId without calling Apps Script
-    // and without sending non-owner OAuth drive.file tokens (which trigger 404).
-    const directRes = await fetchPublicDriveGroupJson(cleanId, cacheBust);
+    let directRes = await fetchPublicDriveGroupJson(cleanId, cacheBust);
+
+    // Fallback to guest's OAuth token when public API-key read hits 403 or CORS/network error
+    if (
+      (directRes.kind === 'forbidden' || directRes.kind === 'unavailable') &&
+      isUsableBearerToken(accessToken)
+    ) {
+      const oauthRes = await fetchDriveGroupJsonWithOAuth(cleanId, accessToken!);
+      if (oauthRes.kind === 'active' || oauthRes.kind === 'deleted' || oauthRes.kind === 'rate_limited') {
+        directRes = oauthRes;
+      }
+    }
 
     if (directRes.kind === 'rate_limited') {
       const waitMs = directRes.retryAfterMs ?? getSheetsRateLimitState().remainingMs;
@@ -2411,6 +2558,13 @@ export function resetDriveAttendanceCacheForTests(): void {
   inFlightAttendanceFolders.clear();
   resolvedAttendanceFolderMemory.clear();
   skippedAttendanceFolderTrashIds.clear();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(SKIPPED_ATTENDANCE_FOLDER_TRASH_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function clearLocalDriveAttendanceStateForFolder(attendanceFolderId?: string | null): void {

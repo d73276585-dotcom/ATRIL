@@ -2020,7 +2020,7 @@ export default function App() {
 
       // 4) Online: check Drive status + blockedDevices BEFORE loading or writing attendance
       try {
-        const freshCheck = await loadPublicGroupSpreadsheet(groupSheetId, null, {
+        const freshCheck = await loadPublicGroupSpreadsheet(groupSheetId, liveGuestToken, {
           forceRefresh: true,
           preferPublicFirst: true,
           clearErrorHalt: true,
@@ -3192,13 +3192,12 @@ export default function App() {
           deletedGroupIdsRef.current.has(sheet.id) ||
           pendingTrashNow.includes(sheet.id)
         ) {
-          const trashMeta = {
-            attendanceFolderId: resolvedSnapshot.groupAccess?.attendanceFolderId,
-            groupName: cleanName,
-          };
           deletedGroupIdsRef.current.add(sheet.id);
-          addPendingTrashGroupId(sheet.id, trashMeta);
-          void trashDriveSpreadsheet(params.token, sheet.id, trashMeta)
+          addPendingTrashGroupId(sheet.id, { groupName: cleanName });
+          void trashDriveSpreadsheet(params.token, sheet.id, {
+            groupName: cleanName,
+            skipAttendanceFolder: true,
+          })
             .then(() => removePendingTrashGroupId(sheet.id))
             .catch(() => {});
           return sheet;
@@ -3303,7 +3302,10 @@ export default function App() {
         }
         try {
           const trashMeta = loadPendingTrashGroupMeta(trashId);
-          await trashDriveSpreadsheet(token, trashId, trashMeta ?? undefined);
+          await trashDriveSpreadsheet(token, trashId, {
+            groupName: trashMeta?.groupName,
+            skipAttendanceFolder: true,
+          });
           removePendingTrashGroupId(trashId);
           remainingTrashIds.add(trashId);
         } catch (err) {
@@ -4497,7 +4499,7 @@ export default function App() {
 
       if (!isPendingDrive) {
         try {
-          const loaded = await loadPublicGroupSpreadsheet(sheet.id, null, {
+          const loaded = await loadPublicGroupSpreadsheet(sheet.id, accessTokenRef.current, {
             forceRefresh: true,
             clearErrorHalt: true,
           });
@@ -4852,7 +4854,7 @@ export default function App() {
 
           if (isTabSupersededRef.current) return;
 
-          const loaded = await loadPublicGroupSpreadsheet(sheetId, null, {
+          const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
             forceRefresh: true,
             preferPublicFirst: true,
             skipTitleProbe: false,
@@ -5160,7 +5162,7 @@ export default function App() {
       try {
         haltedJoinedSyncSheetIdRef.current = null;
         setHaltedJoinedSyncSheetId(null);
-        const loaded = await loadPublicGroupSpreadsheet(sheetId, null, {
+        const loaded = await loadPublicGroupSpreadsheet(sheetId, liveGuestToken, {
           forceRefresh: true,
           preferPublicFirst: true,
           clearErrorHalt: true,
@@ -6011,7 +6013,7 @@ export default function App() {
       isJoinedSyncInFlightRef.current = true;
       lastJoinedSyncAtRef.current = now;
       try {
-        const loaded = await loadPublicGroupSpreadsheet(sheetId, null, {
+        const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
           forceRefresh: true,
           preferPublicFirst: true,
           skipTitleProbe: reason === 'poll',
@@ -6282,11 +6284,15 @@ export default function App() {
         setPendingApprovalError(null);
       }
       try {
-        const loaded = await loadPublicGroupSpreadsheet(target.spreadsheetId, null, {
-          forceRefresh: true,
-          preferPublicFirst: true,
-          clearErrorHalt: true,
-        });
+        const loaded = await loadPublicGroupSpreadsheet(
+          target.spreadsheetId,
+          accessTokenRef.current,
+          {
+            forceRefresh: true,
+            preferPublicFirst: true,
+            clearErrorHalt: true,
+          }
+        );
         if (isTabSupersededRef.current || !pendingApprovalGroupRef.current) return;
         const activeUser = getCurrentAuthUser();
         const guestEmail =
@@ -6537,7 +6543,7 @@ export default function App() {
         invalidateSpreadsheetCache(session.spreadsheetId);
         const loaded = await loadPublicGroupSpreadsheet(
           session.spreadsheetId,
-          null,
+          accessTokenRef.current,
           { forceRefresh: true, preferPublicFirst: true, clearErrorHalt: true }
         );
         const accessCheck = checkGroupMemberAccess(
@@ -7834,7 +7840,6 @@ export default function App() {
         } else {
           if (isDriveGroup) {
             addPendingTrashGroupId(targetId, {
-              attendanceFolderId: folderIdToTrash,
               groupName: cleanName,
             });
           }
@@ -7900,7 +7905,6 @@ export default function App() {
                 );
               } else {
                 addPendingTrashGroupId(targetId, {
-                  attendanceFolderId: folderIdToTrash,
                   groupName: cleanName,
                 });
               }

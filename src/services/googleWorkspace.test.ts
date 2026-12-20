@@ -2477,3 +2477,160 @@ test('createRepertoireSpreadsheet aborts group public reader permission when att
     invalidateSpreadsheetCache();
   }
 });
+
+test('trashDriveSpreadsheet persists skipped 403 folder IDs in localStorage and respects skipAttendanceFolder', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWarn = console.warn;
+  const originalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const store = new Map<string, string>();
+  (globalThis as { localStorage?: Storage }).localStorage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+  let folderPatchCalls = 0;
+
+  console.warn = () => {};
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+  resetDriveAttendanceCacheForTests();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    if (method === 'PATCH' && url.includes('/drive/v3/files/folder-persist-403')) {
+      folderPatchCalls += 1;
+      return new Response('Forbidden', { status: 403 });
+    }
+    if (method === 'PATCH' && url.includes('/drive/v3/files/grp-persist-1')) {
+      return new Response(JSON.stringify({ trashed: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await trashDriveSpreadsheet('tok-dir', 'grp-persist-1', {
+      attendanceFolderId: 'folder-persist-403',
+      skipAttendanceFolder: true,
+    });
+    assert.equal(folderPatchCalls, 0, 'skipAttendanceFolder must not touch the folder');
+
+    await trashDriveSpreadsheet('tok-dir', 'grp-persist-1', {
+      attendanceFolderId: 'folder-persist-403',
+    });
+    assert.equal(folderPatchCalls, 1);
+    const saved = JSON.parse(store.get('atril_skipped_attendance_trash_v1') || '[]');
+    assert.ok(saved.includes('folder-persist-403'));
+
+    // Second call skips immediately via localStorage
+    await trashDriveSpreadsheet('tok-dir', 'grp-persist-1', {
+      attendanceFolderId: 'folder-persist-403',
+    });
+    assert.equal(folderPatchCalls, 1);
+  } finally {
+    console.warn = originalWarn;
+    globalThis.fetch = originalFetch;
+    if (originalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = originalStorage;
+    }
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+    resetDriveAttendanceCacheForTests();
+  }
+});
+
+test('loadPublicGroupSpreadsheet falls back to guest OAuth token when API key returns 403 or CORS error', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
+  process.env.VITE_GOOGLE_API_KEY = 'test-api-key-403';
+  resetSheetsRateLimitState();
+  invalidateSpreadsheetCache();
+
+  let oauthReadCount = 0;
+  let simulateCorsError = false;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    const auth = headers.get('Authorization');
+
+    if (url.includes('key=test-api-key-403')) {
+      if (simulateCorsError) {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response(
+        JSON.stringify({ error: { message: 'API key blocked by referrer' } }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (auth === 'Bearer tok-guest-oauth' && url.includes('fields=id,trashed')) {
+      return new Response(JSON.stringify({ id: 'grp-oauth-fb', trashed: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (auth === 'Bearer tok-guest-oauth' && url.includes('alt=media')) {
+      oauthReadCount += 1;
+      return new Response(
+        JSON.stringify({
+          type: 'group',
+          name: 'Grupo: BANDA FALLBACK.json',
+          songs: [],
+          repertorios: {},
+          ritmosOrder: [],
+          groupAccess: {
+            restrictedToMembers: false,
+            members: [],
+            blockedEmails: [],
+            approvedDevices: [],
+            blockedDevices: [],
+            joinedDevices: [],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res403Fallback = await loadPublicGroupSpreadsheet('grp-oauth-fb', 'tok-guest-oauth', {
+      forceRefresh: true,
+      clearErrorHalt: true,
+    });
+    assert.equal(res403Fallback.title, 'Grupo: BANDA FALLBACK.json');
+    assert.equal(oauthReadCount, 1);
+
+    simulateCorsError = true;
+    const resCorsFallback = await loadPublicGroupSpreadsheet('grp-oauth-fb', 'tok-guest-oauth', {
+      forceRefresh: true,
+      clearErrorHalt: true,
+    });
+    assert.equal(resCorsFallback.title, 'Grupo: BANDA FALLBACK.json');
+    assert.equal(oauthReadCount, 2);
+  } finally {
+    if (originalApiKey === undefined) {
+      delete process.env.VITE_GOOGLE_API_KEY;
+    } else {
+      process.env.VITE_GOOGLE_API_KEY = originalApiKey;
+    }
+    globalThis.fetch = originalFetch;
+    resetSheetsRateLimitState();
+    invalidateSpreadsheetCache();
+  }
+});
