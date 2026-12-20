@@ -2553,76 +2553,86 @@ test('trashDriveSpreadsheet persists skipped 403 folder IDs in localStorage and 
   }
 });
 
-test('loadPublicGroupSpreadsheet falls back to guest OAuth token when API key returns 403 or CORS error', async () => {
+test('loadPublicGroupSpreadsheet never falls back to guest OAuth drive.file token and only throws GroupDeletedError on explicit API-key 404', async () => {
   const originalFetch = globalThis.fetch;
   const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
-  process.env.VITE_GOOGLE_API_KEY = 'test-api-key-403';
+  process.env.VITE_GOOGLE_API_KEY = 'test-api-key-strict';
   resetSheetsRateLimitState();
   invalidateSpreadsheetCache();
 
-  let oauthReadCount = 0;
-  let simulateCorsError = false;
+  let oauthCalls = 0;
+  let apiMode: '403' | 'cors' | '404' = '403';
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const headers = new Headers(init?.headers);
     const auth = headers.get('Authorization');
 
-    if (url.includes('key=test-api-key-403')) {
-      if (simulateCorsError) {
+    if (auth) {
+      oauthCalls += 1;
+      return new Response('File not found (drive.file foreign file)', { status: 404 });
+    }
+
+    if (url.includes('key=test-api-key-strict')) {
+      if (apiMode === 'cors') {
         throw new TypeError('Failed to fetch');
       }
+      if (apiMode === '404') {
+        return new Response(
+          JSON.stringify({ error: { message: 'File not found' } }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       return new Response(
-        JSON.stringify({ error: { message: 'API key blocked by referrer' } }),
+        JSON.stringify({ error: { message: 'Forbidden' } }),
         { status: 403, headers: { 'Content-Type': 'application/json' } }
       );
     }
 
-    if (auth === 'Bearer tok-guest-oauth' && url.includes('fields=id,trashed')) {
-      return new Response(JSON.stringify({ id: 'grp-oauth-fb', trashed: false }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    if (auth === 'Bearer tok-guest-oauth' && url.includes('alt=media')) {
-      oauthReadCount += 1;
-      return new Response(
-        JSON.stringify({
-          type: 'group',
-          name: 'Grupo: BANDA FALLBACK.json',
-          songs: [],
-          repertorios: {},
-          ritmosOrder: [],
-          groupAccess: {
-            restrictedToMembers: false,
-            members: [],
-            blockedEmails: [],
-            approvedDevices: [],
-            blockedDevices: [],
-            joinedDevices: [],
-          },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
     return new Response('', { status: 404 });
   }) as typeof fetch;
 
   try {
-    const res403Fallback = await loadPublicGroupSpreadsheet('grp-oauth-fb', 'tok-guest-oauth', {
-      forceRefresh: true,
-      clearErrorHalt: true,
-    });
-    assert.equal(res403Fallback.title, 'Grupo: BANDA FALLBACK.json');
-    assert.equal(oauthReadCount, 1);
+    apiMode = '403';
+    await assert.rejects(
+      () =>
+        loadPublicGroupSpreadsheet('grp-no-oauth-fb', 'tok-guest-oauth', {
+          forceRefresh: true,
+          clearErrorHalt: true,
+        }),
+      (err: unknown) =>
+        err instanceof GoogleWorkspaceError &&
+        err.status === 403 &&
+        !isGroupDeletedError(err)
+    );
+    assert.equal(oauthCalls, 0, 'Must never send Authorization header on 403');
 
-    simulateCorsError = true;
-    const resCorsFallback = await loadPublicGroupSpreadsheet('grp-oauth-fb', 'tok-guest-oauth', {
-      forceRefresh: true,
-      clearErrorHalt: true,
-    });
-    assert.equal(resCorsFallback.title, 'Grupo: BANDA FALLBACK.json');
-    assert.equal(oauthReadCount, 2);
+    apiMode = 'cors';
+    await assert.rejects(
+      () =>
+        loadPublicGroupSpreadsheet('grp-no-oauth-fb', 'tok-guest-oauth', {
+          forceRefresh: true,
+          clearErrorHalt: true,
+        }),
+      (err: unknown) =>
+        err instanceof GoogleWorkspaceError &&
+        err.status === 502 &&
+        !isGroupDeletedError(err)
+    );
+    assert.equal(oauthCalls, 0, 'Must never send Authorization header on CORS/network error');
+
+    apiMode = '404';
+    await assert.rejects(
+      () =>
+        loadPublicGroupSpreadsheet('grp-no-oauth-fb', 'tok-guest-oauth', {
+          forceRefresh: true,
+          clearErrorHalt: true,
+        }),
+      (err: unknown) =>
+        err instanceof GroupDeletedError &&
+        err.message === 'El director eliminó este grupo'
+    );
+    assert.equal(oauthCalls, 0);
   } finally {
     if (originalApiKey === undefined) {
       delete process.env.VITE_GOOGLE_API_KEY;

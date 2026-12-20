@@ -2020,7 +2020,7 @@ export default function App() {
 
       // 4) Online: check Drive status + blockedDevices BEFORE loading or writing attendance
       try {
-        const freshCheck = await loadPublicGroupSpreadsheet(groupSheetId, liveGuestToken, {
+        const freshCheck = await loadPublicGroupSpreadsheet(groupSheetId, null, {
           forceRefresh: true,
           preferPublicFirst: true,
           clearErrorHalt: true,
@@ -2231,7 +2231,7 @@ export default function App() {
         return true;
       } catch (err) {
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-        if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
+        if (isGroupDeletedError(err)) {
           haltedJoinedSyncSheetIdRef.current = groupSheetId;
           setHaltedJoinedSyncSheetId(groupSheetId);
           evictDeletedGroupForMember(groupSheetId, 'El director eliminó este grupo');
@@ -4499,7 +4499,7 @@ export default function App() {
 
       if (!isPendingDrive) {
         try {
-          const loaded = await loadPublicGroupSpreadsheet(sheet.id, accessTokenRef.current, {
+          const loaded = await loadPublicGroupSpreadsheet(sheet.id, null, {
             forceRefresh: true,
             clearErrorHalt: true,
           });
@@ -4854,7 +4854,7 @@ export default function App() {
 
           if (isTabSupersededRef.current) return;
 
-          const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
+          const loaded = await loadPublicGroupSpreadsheet(sheetId, null, {
             forceRefresh: true,
             preferPublicFirst: true,
             skipTitleProbe: false,
@@ -5005,7 +5005,7 @@ export default function App() {
             error: err,
           });
           const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-          if (errStatus === 404 || errStatus === 410 || isGroupDeletedError(err)) {
+          if (isGroupDeletedError(err)) {
             haltedJoinedSyncSheetIdRef.current = sheetId;
             setHaltedJoinedSyncSheetId(sheetId);
             evictDeletedGroupForMember(sheetId, 'El director eliminó este grupo');
@@ -5158,7 +5158,7 @@ export default function App() {
       try {
         haltedJoinedSyncSheetIdRef.current = null;
         setHaltedJoinedSyncSheetId(null);
-        const loaded = await loadPublicGroupSpreadsheet(sheetId, liveGuestToken, {
+        const loaded = await loadPublicGroupSpreadsheet(sheetId, null, {
           forceRefresh: true,
           preferPublicFirst: true,
           clearErrorHalt: true,
@@ -5303,7 +5303,7 @@ export default function App() {
         if (isTabSupersededRef.current) return;
         const exactReason = err instanceof Error && err.message ? err.message : '';
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-        if (isGroupDeletedError(err) || errStatus === 404 || errStatus === 410) {
+        if (isGroupDeletedError(err)) {
           haltedJoinedSyncSheetIdRef.current = sheetId;
           setHaltedJoinedSyncSheetId(sheetId);
           evictDeletedGroupForMember(sheetId, 'El director eliminó este grupo');
@@ -6005,7 +6005,7 @@ export default function App() {
       isJoinedSyncInFlightRef.current = true;
       lastJoinedSyncAtRef.current = now;
       try {
-        const loaded = await loadPublicGroupSpreadsheet(sheetId, accessTokenRef.current, {
+        const loaded = await loadPublicGroupSpreadsheet(sheetId, null, {
           forceRefresh: true,
           preferPublicFirst: true,
           skipTitleProbe: reason === 'poll',
@@ -6164,12 +6164,7 @@ export default function App() {
           error: err,
         });
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-        const isTerminal404 =
-          errStatus === 404 ||
-          errStatus === 410 ||
-          isGroupDeletedError(err);
-
-        if (isTerminal404) {
+        if (isGroupDeletedError(err)) {
           haltedJoinedSyncSheetIdRef.current = sheetId;
           setHaltedJoinedSyncSheetId(sheetId);
           evictDeletedGroupForMember(sheetId, 'El director eliminó este grupo');
@@ -6182,12 +6177,8 @@ export default function App() {
           });
           return;
         }
-        if (errStatus === 502 || errStatus === 503) {
-          setWorkspaceSyncNotice({
-            message:
-              exactReason ||
-              'No se pudo descargar el archivo público del grupo desde Google Drive.',
-          });
+        if (errStatus === 502 || errStatus === 503 || errStatus === 0) {
+          // Keep current session and cached repertoire on transient CORS/network errors
           return;
         }
         if (err instanceof GoogleWorkspaceError && err.status === 429) {
@@ -6284,7 +6275,7 @@ export default function App() {
       try {
         const loaded = await loadPublicGroupSpreadsheet(
           target.spreadsheetId,
-          accessTokenRef.current,
+          null,
           {
             forceRefresh: true,
             preferPublicFirst: true,
@@ -6439,11 +6430,7 @@ export default function App() {
         }
       } catch (err) {
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
-        if (
-          isGroupDeletedError(err) ||
-          errStatus === 404 ||
-          errStatus === 410
-        ) {
+        if (isGroupDeletedError(err)) {
           evictDeletedGroupForMember(
             target.spreadsheetId,
             'El director eliminó este grupo'
@@ -6546,7 +6533,7 @@ export default function App() {
         invalidateSpreadsheetCache(session.spreadsheetId);
         const loaded = await loadPublicGroupSpreadsheet(
           session.spreadsheetId,
-          accessTokenRef.current,
+          null,
           { forceRefresh: true, preferPublicFirst: true, clearErrorHalt: true }
         );
         const accessCheck = checkGroupMemberAccess(
@@ -6805,9 +6792,7 @@ export default function App() {
       if (
         session.mode === 'join-group' &&
         session.spreadsheetId &&
-        (isGroupDeletedError(err) ||
-          reloadErrStatus === 404 ||
-          reloadErrStatus === 410)
+        isGroupDeletedError(err)
       ) {
         haltedJoinedSyncSheetIdRef.current = session.spreadsheetId;
         setHaltedJoinedSyncSheetId(session.spreadsheetId);

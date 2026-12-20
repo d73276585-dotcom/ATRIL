@@ -2176,7 +2176,7 @@ export async function checkPublicDriveFileStatus(
       return { kind: 'rate_limited', retryAfterMs: backoffMs };
     }
 
-    if (res.status === 404 || res.status === 410) {
+    if (res.status === 404) {
       return {
         kind: 'deleted',
         reason: 'El director eliminó este grupo',
@@ -2283,7 +2283,7 @@ async function fetchPublicDriveGroupJson(
       };
     }
 
-    if (res.status === 404 || res.status === 410) {
+    if (res.status === 404) {
       return {
         kind: 'deleted',
         reason: 'El director eliminó este grupo',
@@ -2331,91 +2331,9 @@ async function fetchPublicDriveGroupJson(
   }
 }
 
-async function fetchDriveGroupJsonWithOAuth(
-  fileId: string,
-  accessToken: string
-): Promise<DirectPublicDriveFetchResult> {
-  const cleanId = fileId.trim();
-  try {
-    const metaRes = await googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?fields=id,trashed&supportsAllDrives=true`,
-      accessToken
-    );
-    if (metaRes.status === 404 || metaRes.status === 410) {
-      return { kind: 'deleted', reason: 'El director eliminó este grupo' };
-    }
-    if (metaRes.status === 401 || metaRes.status === 403) {
-      return {
-        kind: 'forbidden',
-        reason: `Acceso denegado con token OAuth (${metaRes.status}).`,
-      };
-    }
-    if (!metaRes.ok) {
-      return {
-        kind: 'unavailable',
-        reason: `No se pudo verificar el grupo con OAuth (HTTP ${metaRes.status}).`,
-      };
-    }
-    const meta = (await metaRes.json().catch(() => null)) as {
-      id?: unknown;
-      trashed?: unknown;
-    } | null;
-    if (meta?.trashed === true || typeof meta?.id !== 'string' || !meta.id.trim()) {
-      return { kind: 'deleted', reason: 'El director eliminó este grupo' };
-    }
-
-    const mediaRes = await googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media&supportsAllDrives=true`,
-      accessToken
-    );
-    if (mediaRes.status === 404 || mediaRes.status === 410) {
-      return { kind: 'deleted', reason: 'El director eliminó este grupo' };
-    }
-    if (mediaRes.status === 401 || mediaRes.status === 403) {
-      return {
-        kind: 'forbidden',
-        reason: `Acceso denegado al leer contenido con OAuth (${mediaRes.status}).`,
-      };
-    }
-    if (!mediaRes.ok) {
-      return {
-        kind: 'unavailable',
-        reason: `No se pudo leer el contenido del grupo con OAuth (HTTP ${mediaRes.status}).`,
-      };
-    }
-    const rawText = (await mediaRes.text().catch(() => '')).trim();
-    if (rawText && (rawText.startsWith('{') || rawText.startsWith('['))) {
-      const rawJson = JSON.parse(rawText) as unknown;
-      if (rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)) {
-        const parsed = parseAtrilSnapshotFromJson(rawJson);
-        if (parsed.deleted) {
-          return { kind: 'deleted', reason: 'El director eliminó este grupo' };
-        }
-        return {
-          kind: 'active',
-          title: parsed.title || 'Grupo Compartido - Atril',
-          parsed,
-        };
-      }
-    }
-    return {
-      kind: 'unavailable',
-      reason: 'La respuesta de Google Drive no contiene un JSON válido del grupo.',
-    };
-  } catch (err) {
-    if (err instanceof GoogleWorkspaceError && err.status === 429) {
-      return { kind: 'rate_limited', retryAfterMs: err.retryAfterMs };
-    }
-    return {
-      kind: 'unavailable',
-      reason: 'No se pudo conectar con Google Drive API para leer el archivo del grupo.',
-    };
-  }
-}
-
 export async function loadPublicGroupSpreadsheet(
   fileId: string,
-  accessToken?: string | null,
+  _accessToken?: string | null,
   options?: {
     forceRefresh?: boolean;
     skipTitleProbe?: boolean;
@@ -2468,18 +2386,9 @@ export async function loadPublicGroupSpreadsheet(
 
     const cacheBust = Boolean(options?.forceRefresh);
 
-    let directRes = await fetchPublicDriveGroupJson(cleanId, cacheBust);
-
-    // Fallback to guest's OAuth token when public API-key read hits 403 or CORS/network error
-    if (
-      (directRes.kind === 'forbidden' || directRes.kind === 'unavailable') &&
-      isUsableBearerToken(accessToken)
-    ) {
-      const oauthRes = await fetchDriveGroupJsonWithOAuth(cleanId, accessToken!);
-      if (oauthRes.kind === 'active' || oauthRes.kind === 'deleted' || oauthRes.kind === 'rate_limited') {
-        directRes = oauthRes;
-      }
-    }
+    // Strictly read public group JSON using VITE_GOOGLE_API_KEY only.
+    // Never fall back to guest OAuth drive.file tokens (Google returns false 404 for foreign files).
+    const directRes = await fetchPublicDriveGroupJson(cleanId, cacheBust);
 
     if (directRes.kind === 'rate_limited') {
       const waitMs = directRes.retryAfterMs ?? getSheetsRateLimitState().remainingMs;
