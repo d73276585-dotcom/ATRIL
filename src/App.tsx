@@ -7690,6 +7690,11 @@ export default function App() {
             cached?.snapshot.groupAccess?.approvedDevices ??
             currentAccess.approvedDevices ??
             [];
+          const resolvedRejected =
+            cloudAccess?.rejectedDevices ??
+            cached?.snapshot.groupAccess?.rejectedDevices ??
+            currentAccess.rejectedDevices ??
+            [];
 
           const nextAccess: GroupAccessConfig = {
             ...currentAccess,
@@ -7701,6 +7706,7 @@ export default function App() {
             ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
             ...(resolvedOwnerEmail ? { ownerEmail: resolvedOwnerEmail } : {}),
             approvedDevices: resolvedApproved,
+            rejectedDevices: resolvedRejected,
             joinedDevices: mergedJoined,
             blockedDevices: mergedBlocked,
             blockedEmails: mergedBlockedEmails,
@@ -7850,6 +7856,9 @@ export default function App() {
         (d) => d.deviceId.trim().toUpperCase() !== cleanId
       ),
     ];
+    const nextRejected = (groupAccess.rejectedDevices || []).filter(
+      (d) => d.deviceId.trim().toUpperCase() !== cleanId
+    );
     const nextJoined = mergeJoinedDeviceLists(
       [joinedDevices, [approvedEntry]],
       nextBlocked,
@@ -7863,8 +7872,58 @@ export default function App() {
       ...groupAccess,
       joinedDevices: nextJoined,
       approvedDevices: nextApproved,
+      rejectedDevices: nextRejected,
       blockedDevices: nextBlocked,
       blockedEmails: nextBlockedEmails,
+    };
+    setGroupAccess(nextAccess);
+    const nextSnap: AtrilRepertoireSnapshot = {
+      songs,
+      repertorios,
+      ritmosOrder,
+      groupAccess: nextAccess,
+      trash,
+    };
+    currentSnapshotRef.current = nextSnap;
+    persistSnapshotToCache(session, nextSnap, true);
+    await syncSnapshotToCloud(session, nextSnap, undefined, {
+      userInitiated: true,
+      verifyTokenBeforeWrite: true,
+      allowInteractiveFallback: true,
+    });
+  };
+
+  const handleRejectGroupDevice = async (device: GroupDeviceEntry) => {
+    if (!session?.spreadsheetId) return;
+    const cleanId = device.deviceId.trim().toUpperCase();
+    if (!cleanId) return;
+    accessMutationVersionRef.current += 1;
+    const nowIso = new Date().toISOString();
+    const rejectedEntry: GroupDeviceEntry = {
+      ...device,
+      deviceId: cleanId,
+      status: 'pending',
+      lastSeenAt: nowIso,
+    };
+    const nextJoined = joinedDevices.filter(
+      (d) => d.deviceId.trim().toUpperCase() !== cleanId
+    );
+    const nextApproved = (groupAccess.approvedDevices || []).filter(
+      (d) => d.deviceId.trim().toUpperCase() !== cleanId
+    );
+    const nextRejected = [
+      rejectedEntry,
+      ...(groupAccess.rejectedDevices || []).filter(
+        (d) => d.deviceId.trim().toUpperCase() !== cleanId
+      ),
+    ];
+    setJoinedDevices(nextJoined);
+
+    const nextAccess: GroupAccessConfig = {
+      ...groupAccess,
+      joinedDevices: nextJoined,
+      approvedDevices: nextApproved,
+      rejectedDevices: nextRejected,
     };
     setGroupAccess(nextAccess);
     const nextSnap: AtrilRepertoireSnapshot = {
@@ -7908,6 +7967,9 @@ export default function App() {
         cleanDeviceEmail && (d.email || '').trim().toLowerCase() === cleanDeviceEmail;
       return !idMatch && !emailMatch;
     });
+    const nextRejected = (groupAccess.rejectedDevices || []).filter(
+      (d) => d.deviceId.trim().toUpperCase() !== cleanId
+    );
     const nextBlocked = [
       blockedEntry,
       ...blockedDevices.filter((d) => d.deviceId.trim().toUpperCase() !== cleanId),
@@ -7924,6 +7986,7 @@ export default function App() {
       ...groupAccess,
       joinedDevices: nextJoined,
       approvedDevices: nextApproved,
+      rejectedDevices: nextRejected,
       blockedDevices: nextBlocked,
       blockedEmails: Array.from(emailSet),
     };
@@ -8522,6 +8585,7 @@ export default function App() {
     partitionGroupAccessEntries({
       joinedDevices,
       approvedDevices: groupAccess.approvedDevices,
+      rejectedDevices: groupAccess.rejectedDevices,
       blockedDevices,
       blockedEmails: groupAccess.blockedEmails,
       ownerEmail: groupAccess.ownerEmail || activeUserEmail,
@@ -8753,6 +8817,7 @@ export default function App() {
         hasLiveToken={Boolean(accessToken)}
         pendingDevices={pendingGroupRequests}
         approvedDevices={approvedGroupMembers}
+        rejectedDevices={groupAccess.rejectedDevices || []}
         joinedDevices={joinedDevices}
         blockedDevices={blockedDevices}
         onRefreshAccessLists={handleRefreshAccessLists}
@@ -8768,6 +8833,7 @@ export default function App() {
           }
         }}
         onApproveDevice={handleApproveGroupDevice}
+        onRejectDevice={handleRejectGroupDevice}
         onBlockDevice={handleBlockGroupDevice}
         onUnblockDevice={handleUnblockGroupDevice}
         accessError={shareAccessError}

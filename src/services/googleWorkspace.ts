@@ -1371,64 +1371,11 @@ export async function trashDriveSpreadsheet(
   invalidateSpreadsheetCache(cleanId);
   verifiedPublicAnyoneGroupIds.delete(cleanId);
 
-  // Single direct Drive PATCH to mark as deleted and move to Drive Trash
-  const res = await googleFetch(
-    `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}`,
-    accessToken,
-    {
-      method: 'PATCH',
-      body: JSON.stringify({
-        trashed: true,
-        appProperties: {
-          atrilDeleted: 'true',
-          atrilStatus: 'DELETED',
-        },
-        description: 'ATRIL_GROUP_DELETED',
-      }),
-    }
-  );
-  if (res.status !== 404 && res.status !== 410 && !res.ok) {
-    if (res.status === 401 || res.status === 403) {
-      throw new GoogleWorkspaceError(
-        'No se pudo confirmar la conexión con Google Drive para eliminar el grupo.',
-        res.status
-      );
-    }
-    const errText = await res.text();
-    throw new GoogleWorkspaceError(
-      `No se pudo eliminar el grupo en Google Drive: ${errText}`,
-      res.status
-    );
-  }
-
-  const cleanGroupName = (options?.groupName || '').trim();
-  if (cleanGroupName) {
-    resolvedAttendanceFolderMemory.delete(buildGroupAttendanceFolderName(cleanGroupName));
-  }
-
-  if (options?.skipAttendanceFolder) {
-    return;
-  }
-
-  // Only attempt to trash the exact attendanceFolderId stored in this group, once ever.
-  const cleanFolderId = (options?.attendanceFolderId || '').trim();
-  if (!cleanFolderId || cleanFolderId === cleanId) {
-    return;
-  }
-
-  for (const [k, v] of resolvedAttendanceFolderMemory.entries()) {
-    if (v === cleanFolderId) {
-      resolvedAttendanceFolderMemory.delete(k);
-    }
-  }
-
-  if (isAttendanceFolderTrashSkipped(cleanFolderId)) {
-    return;
-  }
-
+  let groupTrashError: unknown = null;
   try {
-    const folderTrashRes = await googleFetch(
-      `${DRIVE_FILES_API}/${encodeURIComponent(cleanFolderId)}?supportsAllDrives=true`,
+    // Single direct Drive PATCH to mark as deleted and move to Drive Trash
+    const res = await googleFetch(
+      `${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}`,
       accessToken,
       {
         method: 'PATCH',
@@ -1438,27 +1385,77 @@ export async function trashDriveSpreadsheet(
             atrilDeleted: 'true',
             atrilStatus: 'DELETED',
           },
-          description: 'ATRIL_ATTENDANCE_DELETED',
+          description: 'ATRIL_GROUP_DELETED',
         }),
       }
     );
-    if (
-      folderTrashRes.status === 403 ||
-      folderTrashRes.status === 404 ||
-      folderTrashRes.status === 410 ||
-      !folderTrashRes.ok
-    ) {
-      markAttendanceFolderTrashSkipped(cleanFolderId);
-      console.warn(
-        `[ATRIL Drive] Carpeta de asistencia omitida (${folderTrashRes.status}): ${cleanFolderId}`
-      );
+    if (res.status !== 404 && res.status !== 410 && !res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        groupTrashError = new GoogleWorkspaceError(
+          'No se pudo confirmar la conexión con Google Drive para eliminar el grupo.',
+          res.status
+        );
+      } else {
+        const errText = await res.text();
+        groupTrashError = new GoogleWorkspaceError(
+          `No se pudo eliminar el grupo en Google Drive: ${errText}`,
+          res.status
+        );
+      }
     }
   } catch (err) {
-    markAttendanceFolderTrashSkipped(cleanFolderId);
-    const status = err instanceof GoogleWorkspaceError ? err.status : 'err';
-    console.warn(
-      `[ATRIL Drive] Carpeta de asistencia omitida (${status}): ${cleanFolderId}`
-    );
+    groupTrashError = err;
+  }
+
+  const cleanGroupName = (options?.groupName || '').trim();
+  if (cleanGroupName) {
+    resolvedAttendanceFolderMemory.delete(buildGroupAttendanceFolderName(cleanGroupName));
+  }
+
+  if (!options?.skipAttendanceFolder) {
+    // Single attempt to trash the exact attendanceFolderId stored in this group; never block or retry in a loop.
+    const cleanFolderId = (options?.attendanceFolderId || '').trim();
+    if (cleanFolderId && cleanFolderId !== cleanId) {
+      for (const [k, v] of resolvedAttendanceFolderMemory.entries()) {
+        if (v === cleanFolderId) {
+          resolvedAttendanceFolderMemory.delete(k);
+        }
+      }
+
+      if (!isAttendanceFolderTrashSkipped(cleanFolderId)) {
+        try {
+          const folderTrashRes = await googleFetch(
+            `${DRIVE_FILES_API}/${encodeURIComponent(cleanFolderId)}?supportsAllDrives=true`,
+            accessToken,
+            {
+              method: 'PATCH',
+              body: JSON.stringify({ trashed: true }),
+            }
+          );
+          if (
+            folderTrashRes.status === 403 ||
+            folderTrashRes.status === 404 ||
+            folderTrashRes.status === 410 ||
+            !folderTrashRes.ok
+          ) {
+            markAttendanceFolderTrashSkipped(cleanFolderId);
+            console.warn(
+              `[ATRIL Drive] Carpeta de asistencia omitida (${folderTrashRes.status}): ${cleanFolderId}`
+            );
+          }
+        } catch (err) {
+          markAttendanceFolderTrashSkipped(cleanFolderId);
+          const status = err instanceof GoogleWorkspaceError ? err.status : 'err';
+          console.warn(
+            `[ATRIL Drive] Carpeta de asistencia omitida (${status}): ${cleanFolderId}`
+          );
+        }
+      }
+    }
+  }
+
+  if (groupTrashError) {
+    throw groupTrashError;
   }
 }
 

@@ -32,12 +32,14 @@ interface ShareGroupModalProps {
   hasLiveToken?: boolean;
   pendingDevices?: GroupDeviceEntry[];
   approvedDevices?: GroupDeviceEntry[];
+  rejectedDevices?: GroupDeviceEntry[];
   joinedDevices?: GroupDeviceEntry[];
   blockedDevices: GroupDeviceEntry[];
   onRefreshAccessLists: (forceRefresh?: boolean, manualTrigger?: boolean) => Promise<void>;
   onEnablePublicSharing: () => Promise<void>;
   onSyncNow?: () => Promise<void>;
   onApproveDevice: (device: GroupDeviceEntry) => Promise<void> | void;
+  onRejectDevice?: (device: GroupDeviceEntry) => Promise<void> | void;
   onBlockDevice: (device: GroupDeviceEntry) => Promise<void> | void;
   onUnblockDevice: (device: GroupDeviceEntry) => Promise<void>;
   accessError?: string | null;
@@ -56,12 +58,14 @@ export function ShareGroupModal({
   hasLiveToken = false,
   pendingDevices,
   approvedDevices,
+  rejectedDevices = [],
   joinedDevices = [],
   blockedDevices,
   onRefreshAccessLists,
   onEnablePublicSharing,
   onSyncNow,
   onApproveDevice,
+  onRejectDevice,
   onBlockDevice,
   onUnblockDevice,
   accessError,
@@ -71,6 +75,7 @@ export function ShareGroupModal({
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const [approvingDeviceId, setApprovingDeviceId] = useState<string | null>(null);
+  const [rejectingDeviceId, setRejectingDeviceId] = useState<string | null>(null);
   const [blockingDeviceId, setBlockingDeviceId] = useState<string | null>(null);
   const [unblockingDeviceId, setUnblockingDeviceId] = useState<string | null>(null);
   const [blockError, setBlockError] = useState<string | null>(null);
@@ -93,6 +98,7 @@ export function ShareGroupModal({
     if (!isOpen) {
       setBlockError(null);
       setApprovingDeviceId(null);
+      setRejectingDeviceId(null);
       setBlockingDeviceId(null);
       setUnblockingDeviceId(null);
       return;
@@ -176,7 +182,7 @@ export function ShareGroupModal({
   };
 
   const handleApproveMemberClick = async (device: GroupDeviceEntry) => {
-    if (approvingDeviceId || blockingDeviceId) return;
+    if (approvingDeviceId || rejectingDeviceId || blockingDeviceId) return;
     setBlockError(null);
     setApprovingDeviceId(device.deviceId);
     try {
@@ -192,8 +198,25 @@ export function ShareGroupModal({
     }
   };
 
+  const handleRejectMemberClick = async (device: GroupDeviceEntry) => {
+    if (rejectingDeviceId || approvingDeviceId || blockingDeviceId || !onRejectDevice) return;
+    setBlockError(null);
+    setRejectingDeviceId(device.deviceId);
+    try {
+      await onRejectDevice(device);
+    } catch (err) {
+      setBlockError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'No se pudo rechazar la solicitud en Google Drive.'
+      );
+    } finally {
+      setRejectingDeviceId(null);
+    }
+  };
+
   const handleBlockMemberClick = async (device: GroupDeviceEntry) => {
-    if (blockingDeviceId || approvingDeviceId) return;
+    if (blockingDeviceId || approvingDeviceId || rejectingDeviceId) return;
     setBlockError(null);
     setBlockingDeviceId(device.deviceId);
     try {
@@ -409,9 +432,11 @@ export function ShareGroupModal({
               <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
                 {resolvedPending.map((dev) => {
                   const isBusy =
-                    approvingDeviceId === dev.deviceId || blockingDeviceId === dev.deviceId;
+                    approvingDeviceId === dev.deviceId ||
+                    rejectingDeviceId === dev.deviceId ||
+                    blockingDeviceId === dev.deviceId;
                   const isThisApproving = approvingDeviceId === dev.deviceId;
-                  const isThisBlocking = blockingDeviceId === dev.deviceId;
+                  const isThisRejecting = rejectingDeviceId === dev.deviceId;
                   return (
                     <div
                       key={dev.deviceId}
@@ -425,7 +450,7 @@ export function ShareGroupModal({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
-                          disabled={Boolean(approvingDeviceId || blockingDeviceId)}
+                          disabled={Boolean(approvingDeviceId || rejectingDeviceId || blockingDeviceId)}
                           onClick={() => void handleApproveMemberClick(dev)}
                           aria-label={`Aceptar a ${dev.name || 'integrante'}`}
                           className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-bold text-white transition-colors shadow-xs disabled:opacity-50 cursor-pointer"
@@ -433,16 +458,18 @@ export function ShareGroupModal({
                           <UserPlus className="h-3.5 w-3.5" />
                           <span>{isThisApproving ? 'Aceptando...' : 'Aceptar'}</span>
                         </button>
-                        <button
-                          type="button"
-                          disabled={isBusy || Boolean(approvingDeviceId || blockingDeviceId)}
-                          onClick={() => void handleBlockMemberClick(dev)}
-                          aria-label={`Vetar a ${dev.name || 'integrante'}`}
-                          className="inline-flex items-center gap-1 rounded-xl bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 px-3 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 transition-colors disabled:opacity-50 cursor-pointer"
-                        >
-                          <UserX className="h-3.5 w-3.5" />
-                          <span>{isThisBlocking ? 'Vetando...' : 'Vetar'}</span>
-                        </button>
+                        {onRejectDevice && (
+                          <button
+                            type="button"
+                            disabled={isBusy || Boolean(approvingDeviceId || rejectingDeviceId || blockingDeviceId)}
+                            onClick={() => void handleRejectMemberClick(dev)}
+                            aria-label={`Rechazar a ${dev.name || 'integrante'}`}
+                            className="inline-flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                            <span>{isThisRejecting ? 'Rechazando...' : 'Rechazar'}</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -480,7 +507,7 @@ export function ShareGroupModal({
                       </span>
                       <button
                         type="button"
-                        disabled={Boolean(blockingDeviceId || approvingDeviceId)}
+                        disabled={Boolean(blockingDeviceId || approvingDeviceId || rejectingDeviceId)}
                         onClick={() => void handleBlockMemberClick(dev)}
                         aria-label={`Vetar a ${dev.name || 'integrante'}`}
                         className="inline-flex items-center gap-1 rounded-xl bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 px-3 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
@@ -494,6 +521,45 @@ export function ShareGroupModal({
               </div>
             )}
           </div>
+
+          {/* Solicitudes rechazadas / removidos */}
+          {rejectedDevices.length > 0 && (
+            <div
+              data-testid="share-rejected-members-section"
+              className="space-y-2 pt-2 border-t border-slate-200/80 dark:border-slate-800"
+            >
+              <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                <UserX className="h-3.5 w-3.5" />
+                <span>Rechazados / removidos ({rejectedDevices.length})</span>
+              </div>
+              <div className="space-y-2 max-h-36 overflow-y-auto pr-0.5">
+                {rejectedDevices.map((dev) => {
+                  const isThisBlocking = blockingDeviceId === dev.deviceId;
+                  return (
+                    <div
+                      key={dev.deviceId}
+                      data-device-id={dev.deviceId}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2"
+                    >
+                      <span className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300 truncate min-w-0">
+                        {dev.name || 'Integrante'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={Boolean(blockingDeviceId || approvingDeviceId || rejectingDeviceId)}
+                        onClick={() => void handleBlockMemberClick(dev)}
+                        aria-label={`Vetar a ${dev.name || 'integrante'}`}
+                        className="inline-flex items-center gap-1 rounded-xl bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 px-3 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
+                      >
+                        <UserX className="h-3.5 w-3.5" />
+                        <span>{isThisBlocking ? 'Vetando...' : 'Vetar'}</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* 3. Autonomous Device Blacklist stored in Grupo: [Nombre].json */}

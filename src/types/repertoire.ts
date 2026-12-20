@@ -59,6 +59,7 @@ export interface GroupAccessConfig {
   members: GroupMember[];
   blockedEmails: string[];
   approvedDevices?: GroupDeviceEntry[];
+  rejectedDevices?: GroupDeviceEntry[];
   joinedDevices?: GroupDeviceEntry[];
   blockedDevices?: GroupDeviceEntry[];
   deleted?: boolean;

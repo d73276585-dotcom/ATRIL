@@ -1091,6 +1091,7 @@ export function mergeJoinedDeviceLists(
 export function partitionGroupAccessEntries(params: {
   joinedDevices?: ReadonlyArray<GroupDeviceEntry>;
   approvedDevices?: ReadonlyArray<GroupDeviceEntry>;
+  rejectedDevices?: ReadonlyArray<GroupDeviceEntry>;
   blockedDevices?: ReadonlyArray<GroupDeviceEntry>;
   blockedEmails?: ReadonlyArray<string>;
   ownerEmail?: string | null;
@@ -1113,6 +1114,11 @@ export function partitionGroupAccessEntries(params: {
   const approvedIdSet = new Set(cleanApprovedBase.map((d) => d.deviceId.toUpperCase()));
   const approvedEmailSet = new Set(
     cleanApprovedBase.map((d) => (d.email || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const rejectedIdSet = new Set(
+    (params.rejectedDevices || [])
+      .map((d) => (d.deviceId || '').trim().toUpperCase())
+      .filter(Boolean)
   );
 
   const cleanJoined = excludeOwnerEntriesFromJoinedDevices(
@@ -1138,7 +1144,7 @@ export function partitionGroupAccessEntries(params: {
       (email ? approvedEmailSet.has(email) : false);
     if (isApproved) {
       approved.push({ ...entry, status: 'approved' });
-    } else {
+    } else if (!rejectedIdSet.has(devId)) {
       pending.push({ ...entry, status: 'pending' });
     }
   }

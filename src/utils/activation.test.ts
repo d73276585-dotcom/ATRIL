@@ -765,4 +765,37 @@ test('partitionGroupAccessEntries separates pending requests, approved members, 
   );
 });
 
+test('partitionGroupAccessEntries hides rejectedDevices from pending without blocking them', () => {
+  const { pending, approved } = partitionGroupAccessEntries({
+    joinedDevices: [
+      {
+        deviceId: 'DEV-REJ1',
+        name: 'Mario',
+        joinedAt: '2026-12-20T10:00:00Z',
+        lastSeenAt: '2026-12-20T10:00:00Z',
+      },
+      {
+        deviceId: 'DEV-PEND2',
+        name: 'Elena',
+        joinedAt: '2026-12-20T10:05:00Z',
+        lastSeenAt: '2026-12-20T10:05:00Z',
+      },
+    ],
+    rejectedDevices: [
+      {
+        deviceId: 'DEV-REJ1',
+        name: 'Mario',
+        joinedAt: '2026-12-20T10:00:00Z',
+        lastSeenAt: '2026-12-20T10:10:00Z',
+      },
+    ],
+  });
+  assert.deepEqual(
+    pending.map((d) => d.deviceId),
+    ['DEV-PEND2']
+  );
+  assert.deepEqual(approved, []);
+});
+
+
 

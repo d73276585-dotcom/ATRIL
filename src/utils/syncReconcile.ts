@@ -269,6 +269,45 @@ function mergeGroupAccess(
     approvedDevices.push({ ...candidate, deviceId: key, status: 'approved' });
   }
 
+  const approvedIdSet = new Set(approvedDevices.map((d) => d.deviceId.toUpperCase()));
+  const baseRejectedMap = new Map<string, GroupDeviceEntry>();
+  for (const d of baseAccess?.rejectedDevices || []) {
+    baseRejectedMap.set(d.deviceId.toUpperCase(), d);
+  }
+  const localRejectedMap = new Map<string, GroupDeviceEntry>();
+  for (const d of localAccess?.rejectedDevices || []) {
+    localRejectedMap.set(d.deviceId.toUpperCase(), d);
+  }
+  const cloudRejectedMap = new Map<string, GroupDeviceEntry>();
+  for (const d of cloudAccess?.rejectedDevices || []) {
+    cloudRejectedMap.set(d.deviceId.toUpperCase(), d);
+  }
+  const allRejectedKeys = new Set([
+    ...localRejectedMap.keys(),
+    ...cloudRejectedMap.keys(),
+  ]);
+  const rejectedDevices: GroupDeviceEntry[] = [];
+  for (const key of allRejectedKeys) {
+    if (blockedDevSet.has(key) || approvedIdSet.has(key)) continue;
+    const inBase = baseRejectedMap.has(key);
+    const inLocal = localRejectedMap.get(key);
+    const inCloud = cloudRejectedMap.get(key);
+    const candidate =
+      inLocal && inCloud
+        ? inLocal
+        : inLocal && !inCloud
+          ? !inBase
+            ? inLocal
+            : undefined
+          : inCloud && !inLocal
+            ? !inBase
+              ? inCloud
+              : undefined
+            : undefined;
+    if (!candidate) continue;
+    rejectedDevices.push({ ...candidate, deviceId: key, status: 'pending' });
+  }
+
   const joinedMap = new Map<string, GroupDeviceEntry>();
   for (const d of [...(cloudAccess?.joinedDevices || []), ...(localAccess?.joinedDevices || [])]) {
     if (!d?.deviceId) continue;
@@ -330,6 +369,7 @@ function mergeGroupAccess(
         : cloudAccess?.members || [],
     blockedEmails: Array.from(blockedEmailsSet),
     ...(approvedDevices.length > 0 ? { approvedDevices } : {}),
+    ...(rejectedDevices.length > 0 ? { rejectedDevices } : {}),
     joinedDevices: Array.from(joinedMap.values()),
     blockedDevices,
   };
