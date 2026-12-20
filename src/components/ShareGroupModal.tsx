@@ -447,11 +447,11 @@ export function ShareGroupModal({
                           type="button"
                           disabled={isBusy || Boolean(approvingDeviceId || blockingDeviceId)}
                           onClick={() => void handleBlockMemberClick(dev)}
-                          aria-label={`Rechazar a ${dev.name || 'integrante'}`}
+                          aria-label={`Vetar a ${dev.name || 'integrante'}`}
                           className="inline-flex items-center gap-1 rounded-xl bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/60 px-3 py-1.5 text-xs font-bold text-rose-700 dark:text-rose-300 transition-colors disabled:opacity-50 cursor-pointer"
                         >
                           <UserX className="h-3.5 w-3.5" />
-                          <span>{isThisBlocking ? 'Rechazando...' : 'Rechazar'}</span>
+                          <span>{isThisBlocking ? 'Vetando...' : 'Vetar'}</span>
                         </button>
                       </div>
                     </div>

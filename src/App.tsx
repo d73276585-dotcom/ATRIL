@@ -7311,11 +7311,10 @@ export default function App() {
               ? mappedTargetId
               : targetId;
 
-          let resolvedAttendanceFolderId = (
-            cached?.snapshot.groupAccess?.attendanceFolderId ??
-            currentAccess.attendanceFolderId ??
-            ''
-          ).trim();
+          let resolvedAttendanceFolderId =
+            cached?.snapshot.groupAccess?.attendanceFolderId?.trim() ||
+            currentAccess.attendanceFolderId?.trim() ||
+            '';
 
           let refreshAccessError: string | null = null;
 
@@ -7348,10 +7347,8 @@ export default function App() {
               }
             }
 
-            resolvedAttendanceFolderId = (
-              cloudAccess?.attendanceFolderId ??
-              resolvedAttendanceFolderId
-            ).trim();
+            resolvedAttendanceFolderId =
+              cloudAccess?.attendanceFolderId?.trim() || resolvedAttendanceFolderId;
 
             if (!resolvedAttendanceFolderId && tok) {
               try {
@@ -7386,24 +7383,9 @@ export default function App() {
               }
             }
 
-            if (resolvedAttendanceFolderId) {
-              try {
-                driveFolderJoins = await listGroupAttendanceFolderEntries(
-                  tok,
-                  resolvedAttendanceFolderId
-                );
-              } catch (err) {
-                const errStatus = err instanceof GoogleWorkspaceError ? err.status : undefined;
-                const errMsg = err instanceof Error ? err.message : String(err);
-                console.error('[ATRIL Asistencia Drive] Error listando carpeta de asistencia:', {
-                  attendanceFolderId: resolvedAttendanceFolderId,
-                  status: errStatus,
-                  error: errMsg,
-                });
-                refreshAccessError = `No se pudo leer la carpeta de asistencia${errStatus ? ` (HTTP ${errStatus})` : ''}: ${errMsg}`;
-              }
-            }
-          } else if (
+          }
+
+          if (
             !isLocalPendingGroupId(resolvedGroupDriveId) &&
             isOnline &&
             resolvedAttendanceFolderId

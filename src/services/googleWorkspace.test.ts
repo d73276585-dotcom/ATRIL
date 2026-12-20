@@ -2645,11 +2645,16 @@ test('loadPublicGroupSpreadsheet never falls back to guest OAuth drive.file toke
   }
 });
 
-test('listGroupAttendanceFolderEntries tries director OAuth first, falls back to API key, and isolates per-file 403/CORS errors', async () => {
+test('listGroupAttendanceFolderEntries strictly prefers VITE_GOOGLE_API_KEY without OAuth drive.file token, logs files count, and isolates per-file CORS errors', async () => {
   const originalFetch = globalThis.fetch;
+  const originalInfo = console.info;
   const originalApiKey = process.env.VITE_GOOGLE_API_KEY;
-  process.env.VITE_GOOGLE_API_KEY = 'test-fallback-key';
+  process.env.VITE_GOOGLE_API_KEY = 'test-direct-api-key';
   const order: string[] = [];
+  const infoLogs: string[] = [];
+  console.info = (...args: unknown[]) => {
+    infoLogs.push(args.map(String).join(' '));
+  };
   resetSheetsRateLimitState();
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -2680,7 +2685,6 @@ test('listGroupAttendanceFolderEntries tries director OAuth first, falls back to
     }
     if (url.includes('/drive/v3/files/f-cors?alt=media')) {
       order.push(auth ? 'f-cors:oauth' : 'f-cors:key');
-      if (auth) return new Response('Forbidden', { status: 403 });
       throw new TypeError('Failed to fetch');
     }
     if (url.includes('/drive/v3/files/f-ok?alt=media')) {
@@ -2694,15 +2698,19 @@ test('listGroupAttendanceFolderEntries tries director OAuth first, falls back to
   }) as typeof fetch;
 
   try {
-    const entries = await listGroupAttendanceFolderEntries('tok-dir-first', 'folder-att-pri');
+    const entries = await listGroupAttendanceFolderEntries('tok-dir-ignored', 'folder-att-pri');
     assert.equal(entries.length, 2);
     assert.equal(entries.find((e) => e.deviceId === 'DEV-CORS1')?.name, 'Ana Cors');
     assert.equal(entries.find((e) => e.deviceId === 'DEV-OK2')?.name, 'Carlos Paz');
-    assert.equal(order[0], 'list:oauth');
-    assert.ok(order.includes('f-cors:oauth'));
-    assert.ok(order.includes('f-cors:key'));
-    assert.ok(order.includes('f-ok:oauth'));
+    assert.deepEqual(order, ['list:key', 'f-cors:key', 'f-ok:key']);
+    assert.ok(
+      infoLogs.some(
+        (line) => line.includes('folder-att-pri') && line.includes('files=2')
+      ),
+      `Expected console.info diagnostic with folderId and files=2, got: ${JSON.stringify(infoLogs)}`
+    );
   } finally {
+    console.info = originalInfo;
     if (originalApiKey === undefined) {
       delete process.env.VITE_GOOGLE_API_KEY;
     } else {

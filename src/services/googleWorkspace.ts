@@ -2839,28 +2839,19 @@ export async function listGroupAttendanceFolderEntries(
   let res: Response | null = null;
   let usedOAuthForList = false;
 
-  if (hasToken) {
-    try {
-      const oauthRes = await googleFetch(listBaseUrl, accessToken!);
-      if (oauthRes.ok) {
-        res = oauthRes;
-        usedOAuthForList = true;
-      } else if (apiKey && (oauthRes.status === 401 || oauthRes.status === 403)) {
-        res = await fetchListWithApiKey();
-      } else {
-        res = oauthRes;
-        usedOAuthForList = true;
-      }
-    } catch {
-      if (apiKey) {
-        res = await fetchListWithApiKey();
-      } else {
-        return [];
-      }
-    }
-  } else if (apiKey) {
+  if (apiKey) {
+    // Strictly list attendanceFolderId with VITE_GOOGLE_API_KEY so drive.file scope
+    // never hides guest-created <deviceId>.json files behind an empty 200 OK response.
     try {
       res = await fetchListWithApiKey();
+    } catch {
+      console.info(`[ATRIL Compartir] attendanceFolderId=${folderId} files=0 (error de red/CORS)`);
+      return [];
+    }
+  } else if (hasToken) {
+    try {
+      res = await googleFetch(listBaseUrl, accessToken!);
+      usedOAuthForList = true;
     } catch {
       return [];
     }
@@ -2917,6 +2908,7 @@ export async function listGroupAttendanceFolderEntries(
       !f.trashed &&
       f.mimeType !== 'application/vnd.google-apps.folder'
   );
+  console.info(`[ATRIL Compartir] attendanceFolderId=${folderId} files=${files.length}`);
   const rawEntries: GroupDeviceEntry[] = [];
 
   for (const file of files) {
@@ -2931,18 +2923,8 @@ export async function listGroupAttendanceFolderEntries(
     const mediaBaseUrl = `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
     let mediaRes: Response | null = null;
 
-    if (hasToken) {
-      try {
-        const oauthMedia = await googleFetch(mediaBaseUrl, accessToken!);
-        if (oauthMedia.ok) {
-          mediaRes = oauthMedia;
-        }
-      } catch {
-        // Ignore per-file 403/CORS/network errors and fall back to API key or metadata
-      }
-    }
-
-    if (!mediaRes && apiKey) {
+    if (apiKey) {
+      // Read guest JSON directly with VITE_GOOGLE_API_KEY (never PATCH, never OAuth drive.file).
       try {
         const keyMedia = await fetch(`${mediaBaseUrl}&key=${encodeURIComponent(apiKey)}`, {
           method: 'GET',
@@ -2952,6 +2934,15 @@ export async function listGroupAttendanceFolderEntries(
         });
         if (keyMedia.ok) {
           mediaRes = keyMedia;
+        }
+      } catch {
+        // Ignore per-file 403/CORS/network errors and fall back to metadata/description
+      }
+    } else if (hasToken) {
+      try {
+        const oauthMedia = await googleFetch(mediaBaseUrl, accessToken!);
+        if (oauthMedia.ok) {
+          mediaRes = oauthMedia;
         }
       } catch {
         // Ignore per-file 403/CORS/network errors and fall back to metadata/description
