@@ -529,6 +529,7 @@ function isValidSheetIdCandidate(value: string): boolean {
 export interface GroupSharePayload {
   spreadsheetId: string;
   groupName?: string;
+  attendanceFolderId?: string;
 }
 
 export function encodeGroupShareToken(payload: GroupSharePayload): string {
@@ -596,15 +597,25 @@ export function extractShareGroupPayload(input: string): GroupSharePayload | nul
           : null;
 
     if (url) {
+      const rawFolderParam = (url.searchParams.get('folder') || '').trim();
+      const validFolderId =
+        rawFolderParam && /^[a-zA-Z0-9_-]{10,120}$/.test(rawFolderParam)
+          ? rawFolderParam
+          : undefined;
+
       const encodedParam =
         url.searchParams.get('g') ||
         url.searchParams.get('d') ||
         url.searchParams.get('token');
       if (encodedParam) {
         const decoded = decodeGroupShareToken(encodedParam);
-        if (decoded) return decoded;
+        if (decoded) {
+          return validFolderId ? { ...decoded, attendanceFolderId: validFolderId } : decoded;
+        }
         if (isValidSheetIdCandidate(encodedParam.trim())) {
-          return { spreadsheetId: encodedParam.trim() };
+          return validFolderId
+            ? { spreadsheetId: encodedParam.trim(), attendanceFolderId: validFolderId }
+            : { spreadsheetId: encodedParam.trim() };
         }
       }
 
@@ -612,9 +623,15 @@ export function extractShareGroupPayload(input: string): GroupSharePayload | nul
         url.searchParams.get('grupo') || url.searchParams.get('sheetId');
       if (legacyParam) {
         const decodedLegacy = decodeGroupShareToken(legacyParam);
-        if (decodedLegacy) return decodedLegacy;
+        if (decodedLegacy) {
+          return validFolderId
+            ? { ...decodedLegacy, attendanceFolderId: validFolderId }
+            : decodedLegacy;
+        }
         if (isValidSheetIdCandidate(legacyParam.trim())) {
-          return { spreadsheetId: legacyParam.trim() };
+          return validFolderId
+            ? { spreadsheetId: legacyParam.trim(), attendanceFolderId: validFolderId }
+            : { spreadsheetId: legacyParam.trim() };
         }
       }
     }
@@ -1228,6 +1245,7 @@ export function buildCleanSameTabUrl(currentHref: string): string {
   try {
     const url = new URL(currentHref);
     url.searchParams.delete('g');
+    url.searchParams.delete('folder');
     url.searchParams.delete('grupo');
     url.searchParams.delete('sheetId');
     url.searchParams.delete('d');

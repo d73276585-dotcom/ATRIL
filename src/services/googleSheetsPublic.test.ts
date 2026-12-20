@@ -63,6 +63,15 @@ test('buildGroupInviteUrl generates obfuscated ?g= link without plaintext ID or 
     spreadsheetId: sheetId,
     groupName: 'BANDA NORTE',
   });
+
+  const folderId = '1AttendanceFolderId_AbCdEf123456';
+  const inviteWithFolder = buildGroupInviteUrl(sheetId, 'Grupo: Banda Norte - Atril', folderId);
+  assert.ok(inviteWithFolder.includes(`folder=${folderId}`));
+  assert.deepEqual(extractShareGroupPayload(inviteWithFolder), {
+    spreadsheetId: sheetId,
+    groupName: 'BANDA NORTE',
+    attendanceFolderId: folderId,
+  });
 });
 
 test('fetchPublicSheetTabCsv appends _ts cache-buster only when cacheBust is true', async () => {

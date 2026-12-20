@@ -6,6 +6,7 @@ interface PendingGroupApprovalScreenProps {
   userName?: string | null;
   userEmail?: string | null;
   isChecking: boolean;
+  isAutoSyncing?: boolean;
   errorMsg?: string | null;
   isDark: boolean;
   onToggleTheme: () => void;
@@ -18,6 +19,7 @@ export function PendingGroupApprovalScreen({
   userName,
   userEmail,
   isChecking,
+  isAutoSyncing = false,
   errorMsg,
   isDark,
   onToggleTheme,
@@ -27,7 +29,10 @@ export function PendingGroupApprovalScreen({
   const cleanGroup = (groupName || '').trim() || 'GRUPO COMPARTIDO';
   const cleanUser = (userName || '').trim();
   const cleanEmail = (userEmail || '').trim().toLowerCase();
-  const hasWriteError = Boolean(errorMsg && !/^Aún pendiente:/i.test(errorMsg.trim()));
+  const showError = !isAutoSyncing && Boolean(errorMsg);
+  const hasWriteError = Boolean(
+    showError && errorMsg && !/^Aún pendiente:/i.test(errorMsg.trim())
+  );
 
   return (
     <div
@@ -52,16 +57,24 @@ export function PendingGroupApprovalScreen({
 
         <div
           className={`mt-3 inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold ${
-            hasWriteError
-              ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-300'
-              : 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300'
+            isAutoSyncing
+              ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800/60 text-blue-700 dark:text-blue-300'
+              : hasWriteError
+                ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-300'
+                : 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300'
           }`}
         >
-          <Clock3 className="h-3.5 w-3.5 shrink-0" />
+          {isAutoSyncing ? (
+            <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" />
+          ) : (
+            <Clock3 className="h-3.5 w-3.5 shrink-0" />
+          )}
           <span>
-            {hasWriteError
-              ? 'No se pudo enviar la solicitud'
-              : 'Solicitud enviada al director'}
+            {isAutoSyncing
+              ? 'Sincronizando grupo...'
+              : hasWriteError
+                ? 'No se pudo enviar la solicitud'
+                : 'Solicitud enviada al director'}
           </span>
         </div>
 
@@ -86,11 +99,19 @@ export function PendingGroupApprovalScreen({
         )}
 
         <p className="mt-4 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-          El director del grupo debe pulsar <strong className="text-slate-900 dark:text-slate-100">Aceptar</strong> en{' '}
-          <strong className="text-slate-900 dark:text-slate-100">Compartir</strong> para habilitar tu acceso al repertorio.
+          {isAutoSyncing ? (
+            'Estamos preparando tu conexión con el grupo en Google Drive...'
+          ) : (
+            <>
+              El director del grupo debe pulsar{' '}
+              <strong className="text-slate-900 dark:text-slate-100">Aceptar</strong> en{' '}
+              <strong className="text-slate-900 dark:text-slate-100">Compartir</strong> para
+              habilitar tu acceso al repertorio.
+            </>
+          )}
         </p>
 
-        {errorMsg && (
+        {showError && errorMsg && (
           <div
             role="alert"
             className="mt-4 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/50 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-200 text-left"
@@ -100,16 +121,18 @@ export function PendingGroupApprovalScreen({
         )}
 
         <div className="mt-6 flex flex-col gap-2.5">
-          <button
-            type="button"
-            data-testid="pending-check-status-btn"
-            disabled={isChecking}
-            onClick={onCheckStatus}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 px-5 py-3 text-sm font-bold text-white shadow-sm transition-colors disabled:opacity-60 cursor-pointer"
-          >
-            <RefreshCw className={`h-4 w-4 ${isChecking ? 'animate-spin' : ''}`} />
-            <span>{isChecking ? 'Verificando...' : 'Verificar acceso'}</span>
-          </button>
+          {!isAutoSyncing && (
+            <button
+              type="button"
+              data-testid="pending-check-status-btn"
+              disabled={isChecking}
+              onClick={onCheckStatus}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 px-5 py-3 text-sm font-bold text-white shadow-sm transition-colors disabled:opacity-60 cursor-pointer"
+            >
+              <RefreshCw className={`h-4 w-4 ${isChecking ? 'animate-spin' : ''}`} />
+              <span>{isChecking ? 'Verificando...' : 'Verificar acceso'}</span>
+            </button>
+          )}
 
           <button
             type="button"

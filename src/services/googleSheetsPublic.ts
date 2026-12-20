@@ -170,20 +170,29 @@ export async function activateDeviceViaAppsScript(params: {
   }
 }
 
-export function buildGroupInviteUrl(spreadsheetId: string, groupName?: string): string {
+export function buildGroupInviteUrl(
+  spreadsheetId: string,
+  groupName?: string,
+  attendanceFolderId?: string | null
+): string {
   const cleanGroupName = groupName ? formatGroupDisplayName(groupName) || undefined : undefined;
+  const cleanFolderId = (attendanceFolderId || '').trim();
   const encodedToken = encodeGroupShareToken({
     spreadsheetId,
     groupName: cleanGroupName,
   });
 
   if (typeof window === 'undefined') {
-    return `./?g=${encodeURIComponent(encodedToken)}`;
+    const folderQuery = cleanFolderId ? `&folder=${encodeURIComponent(cleanFolderId)}` : '';
+    return `./?g=${encodeURIComponent(encodedToken)}${folderQuery}`;
   }
   const url = new URL(window.location.href);
   url.search = '';
   url.hash = '';
   url.searchParams.set('g', encodedToken);
+  if (cleanFolderId) {
+    url.searchParams.set('folder', cleanFolderId);
+  }
   return url.toString();
 }
 

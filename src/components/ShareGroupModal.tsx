@@ -23,6 +23,7 @@ interface ShareGroupModalProps {
   isOpen: boolean;
   groupName: string;
   spreadsheetId: string | null;
+  attendanceFolderId?: string | null;
   spreadsheetUrl?: string | null;
   isPublicReadOnly: boolean;
   isEnablingShare: boolean;
@@ -47,6 +48,7 @@ export function ShareGroupModal({
   isOpen,
   groupName,
   spreadsheetId,
+  attendanceFolderId,
   isPublicReadOnly,
   isEnablingShare,
   isOnline = true,
@@ -147,7 +149,7 @@ export function ShareGroupModal({
   if (!isOpen || !spreadsheetId) return null;
 
   const cleanName = formatGroupDisplayName(groupName) || 'GRUPO';
-  const inviteUrl = buildGroupInviteUrl(spreadsheetId, cleanName);
+  const inviteUrl = buildGroupInviteUrl(spreadsheetId, cleanName, attendanceFolderId);
 
   const copyInviteUrl = async (text: string) => {
     try {

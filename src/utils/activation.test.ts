@@ -492,7 +492,7 @@ test('upsertJoinedDeviceEntry and mergeJoinedDeviceLists deduplicate members, ke
 
 test('buildCleanSameTabUrl strips group share params while keeping base path and unrelated params', () => {
   assert.equal(
-    buildCleanSameTabUrl('https://usuario.github.io/atril/?autostart=1&g=at1_abc123&grupo=xyz'),
+    buildCleanSameTabUrl('https://usuario.github.io/atril/?autostart=1&g=at1_abc123&folder=1FolderId123456&grupo=xyz'),
     'https://usuario.github.io/atril/?autostart=1'
   );
   assert.equal(

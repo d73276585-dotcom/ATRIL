@@ -194,6 +194,45 @@ const DEFAULT_GROUP_ACCESS: GroupAccessConfig = {
   blockedDevices: [],
 };
 
+const JOIN_AUTO_RETRY_DELAYS_MS = [1_500, 3_000, 5_000] as const;
+
+async function loadPublicGroupWithAutoRetry(
+  groupId: string,
+  options?: {
+    forceRefresh?: boolean;
+    preferPublicFirst?: boolean;
+    clearErrorHalt?: boolean;
+    onRetry?: (attempt: number, totalRetries: number) => void;
+    isCancelled?: () => boolean;
+  }
+) {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= JOIN_AUTO_RETRY_DELAYS_MS.length; attempt++) {
+    if (options?.isCancelled?.()) {
+      throw new Error('Operación cancelada.');
+    }
+    try {
+      return await loadPublicGroupSpreadsheet(groupId, null, {
+        forceRefresh: options?.forceRefresh ?? true,
+        preferPublicFirst: options?.preferPublicFirst ?? true,
+        clearErrorHalt: options?.clearErrorHalt ?? true,
+      });
+    } catch (err) {
+      lastError = err;
+      if (isGroupDeletedError(err)) {
+        throw err;
+      }
+      if (attempt >= JOIN_AUTO_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      const delayMs = JOIN_AUTO_RETRY_DELAYS_MS[attempt];
+      options?.onRetry?.(attempt + 1, JOIN_AUTO_RETRY_DELAYS_MS.length);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
 function cleanGroupTitle(rawTitle: string): string {
   return formatGroupDisplayName(rawTitle);
 }
@@ -297,13 +336,21 @@ export default function App() {
     spreadsheetId: string;
     groupName: string;
     inviteLink: string;
+    attendanceFolderId?: string | null;
   } | null>(null);
   const [pendingApprovalError, setPendingApprovalError] = useState<string | null>(null);
   const [isCheckingPendingApproval, setIsCheckingPendingApproval] = useState(false);
+  const [isAutoSyncingPendingApproval, setIsAutoSyncingPendingApproval] = useState(false);
+  const isAutoSyncingPendingApprovalRef = useRef(false);
+  isAutoSyncingPendingApprovalRef.current = isAutoSyncingPendingApproval;
+  const [joinSyncStatusText, setJoinSyncStatusText] = useState<string | null>(null);
+  const pendingApprovalAutoRetryCountRef = useRef(0);
+  const pendingApprovalRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingApprovalGroupRef = useRef<{
     spreadsheetId: string;
     groupName: string;
     inviteLink: string;
+    attendanceFolderId?: string | null;
   } | null>(null);
   pendingApprovalGroupRef.current = pendingApprovalGroup;
   const [isSyncing, setIsSyncing] = useState(false);
@@ -2023,11 +2070,15 @@ export default function App() {
 
       // 4) Online: check Drive status + blockedDevices BEFORE loading or writing attendance
       try {
-        const freshCheck = await loadPublicGroupSpreadsheet(groupSheetId, null, {
+        setJoinSyncStatusText('Sincronizando grupo...');
+        const freshCheck = await loadPublicGroupWithAutoRetry(groupSheetId, {
           forceRefresh: true,
           preferPublicFirst: true,
           clearErrorHalt: true,
+          isCancelled: () => !mounted || isTabSupersededRef.current,
+          onRetry: () => setJoinSyncStatusText('Sincronizando grupo...'),
         });
+        setJoinSyncStatusText(null);
         if (!mounted || isTabSupersededRef.current) return false;
 
         const latestOwnedPool = loadOwnedGroupsCache().filter(
@@ -2134,6 +2185,10 @@ export default function App() {
           return false;
         }
 
+        const priorityFolderId =
+          sharePayload?.attendanceFolderId ||
+          freshCheck.snapshot.groupAccess?.attendanceFolderId ||
+          null;
         const resolvedStatus: 'pending' | 'approved' =
           liveStatus.status === 'approved' ? 'approved' : 'pending';
         const serverJoin = await registerDeviceJoinToGroup(
@@ -2145,7 +2200,7 @@ export default function App() {
             groupOwnerUid: freshCheck.snapshot.groupAccess?.ownerUid,
             snapshot: freshCheck.snapshot,
             accessToken: liveGuestToken,
-            attendanceFolderId: freshCheck.snapshot.groupAccess?.attendanceFolderId,
+            attendanceFolderId: priorityFolderId,
             authUser: activeAuthUser,
             forceRemoteWrite: Boolean(liveGuestToken),
             status: resolvedStatus,
@@ -2157,7 +2212,7 @@ export default function App() {
           cleanGroupTitle(cached?.title || '') ||
           cleanGroupTitle(sharePayload?.groupName || '') ||
           'GRUPO COMPARTIDO';
-        const cleanInviteUrl = buildGroupInviteUrl(groupSheetId, cleanFreshName);
+        const cleanInviteUrl = buildGroupInviteUrl(groupSheetId, cleanFreshName, priorityFolderId);
         const snapshotWithJoin: AtrilRepertoireSnapshot = serverJoin.entry
           ? {
               ...freshCheck.snapshot,
@@ -2191,11 +2246,14 @@ export default function App() {
         );
 
         if (resolvedStatus === 'pending') {
+          pendingApprovalAutoRetryCountRef.current = 0;
           setPendingApprovalGroup({
             spreadsheetId: groupSheetId,
             groupName: cleanFreshName,
             inviteLink: cleanInviteUrl,
+            attendanceFolderId: priorityFolderId,
           });
+          setIsAutoSyncingPendingApproval(Boolean(serverJoin.attendanceError));
           setPendingApprovalError(serverJoin.attendanceError ?? null);
           setPendingSharedGroupLink(null);
           cleanSharedGroupUrlInSameTab();
@@ -2233,6 +2291,7 @@ export default function App() {
         setStage('workspace');
         return true;
       } catch (err) {
+        setJoinSyncStatusText(null);
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
         if (isGroupDeletedError(err)) {
           haltedJoinedSyncSheetIdRef.current = groupSheetId;
@@ -4857,10 +4916,10 @@ export default function App() {
 
           if (isTabSupersededRef.current) return;
 
-          const loaded = await loadPublicGroupSpreadsheet(sheetId, null, {
+          const loaded = await loadPublicGroupWithAutoRetry(sheetId, {
             forceRefresh: true,
             preferPublicFirst: true,
-            skipTitleProbe: false,
+            isCancelled: () => isTabSupersededRef.current,
           });
           if (isTabSupersededRef.current) return;
 
@@ -4868,6 +4927,10 @@ export default function App() {
             return;
           }
 
+          const priorityFolderId =
+            sharePayload?.attendanceFolderId ||
+            loaded.snapshot.groupAccess?.attendanceFolderId ||
+            null;
           const joinRequestStatus = checkGroupJoinRequestStatus(
             loaded.snapshot.groupAccess,
             activeUserEmail,
@@ -4886,7 +4949,7 @@ export default function App() {
                     groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
                     snapshot: loaded.snapshot,
                     accessToken: accessTokenRef.current,
-                    attendanceFolderId: loaded.snapshot.groupAccess?.attendanceFolderId,
+                    attendanceFolderId: priorityFolderId,
                     forceRemoteWrite: true,
                     status: resolvedStatus,
                   }
@@ -4932,7 +4995,11 @@ export default function App() {
             cleanGroupTitle(loaded.title) ||
             cleanGroupTitle(sharePayload?.groupName || '') ||
             'GRUPO COMPARTIDO';
-          const cleanInviteUrl = buildGroupInviteUrl(sheetId, cleanTitle);
+          const cleanInviteUrl = buildGroupInviteUrl(
+            sheetId,
+            cleanTitle,
+            sharePayload?.attendanceFolderId || loaded.snapshot.groupAccess?.attendanceFolderId
+          );
           const snapshotWithJoin: AtrilRepertoireSnapshot = serverJoin.entry
             ? {
                 ...loaded.snapshot,
@@ -4964,11 +5031,17 @@ export default function App() {
             if (activeWorkspaceKeyRef.current === workspaceKey) {
               activeWorkspaceKeyRef.current = '';
               setSession(null);
+              pendingApprovalAutoRetryCountRef.current = 0;
               setPendingApprovalGroup({
                 spreadsheetId: sheetId,
                 groupName: cleanTitle,
                 inviteLink: cleanInviteUrl,
+                attendanceFolderId:
+                  sharePayload?.attendanceFolderId ||
+                  loaded.snapshot.groupAccess?.attendanceFolderId ||
+                  null,
               });
+              setIsAutoSyncingPendingApproval(Boolean(serverJoin.attendanceError));
               setPendingApprovalError(serverJoin.attendanceError ?? null);
               cleanSharedGroupUrlInSameTab();
               setStage('pending-approval');
@@ -5161,17 +5234,25 @@ export default function App() {
       try {
         haltedJoinedSyncSheetIdRef.current = null;
         setHaltedJoinedSyncSheetId(null);
-        const loaded = await loadPublicGroupSpreadsheet(sheetId, null, {
+        setJoinSyncStatusText('Sincronizando grupo...');
+        const loaded = await loadPublicGroupWithAutoRetry(sheetId, {
           forceRefresh: true,
           preferPublicFirst: true,
           clearErrorHalt: true,
+          isCancelled: () => isTabSupersededRef.current,
+          onRetry: () => setJoinSyncStatusText('Sincronizando grupo...'),
         });
+        setJoinSyncStatusText(null);
         if (isTabSupersededRef.current) return;
 
         if (await openAsCreatorIfOwner(loaded.snapshot, loaded.title, ownedPool)) {
           return;
         }
 
+        const priorityFolderId =
+          sharePayload?.attendanceFolderId ||
+          loaded.snapshot.groupAccess?.attendanceFolderId ||
+          null;
         const joinRequestStatus = checkGroupJoinRequestStatus(
           loaded.snapshot.groupAccess,
           effectiveGuestEmail,
@@ -5190,7 +5271,7 @@ export default function App() {
                   groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
                   snapshot: loaded.snapshot,
                   accessToken: liveGuestToken,
-                  attendanceFolderId: loaded.snapshot.groupAccess?.attendanceFolderId,
+                  attendanceFolderId: priorityFolderId,
                   authUser: activeAuthUser,
                   forceRemoteWrite: Boolean(liveGuestToken),
                   status: resolvedStatus,
@@ -5229,7 +5310,7 @@ export default function App() {
           cleanGroupTitle(loaded.title) ||
           cleanGroupTitle(sharePayload?.groupName || '') ||
           'GRUPO COMPARTIDO';
-        const cleanInviteUrl = buildGroupInviteUrl(sheetId, cleanTitle);
+        const cleanInviteUrl = buildGroupInviteUrl(sheetId, cleanTitle, priorityFolderId);
         const snapshotWithJoin: AtrilRepertoireSnapshot = localJoin.entry
           ? {
               ...loaded.snapshot,
@@ -5269,11 +5350,14 @@ export default function App() {
             setJoinedDevices([]);
             setBlockedDevices([]);
           }
+          pendingApprovalAutoRetryCountRef.current = 0;
           setPendingApprovalGroup({
             spreadsheetId: sheetId,
             groupName: cleanTitle,
             inviteLink: cleanInviteUrl,
+            attendanceFolderId: priorityFolderId,
           });
+          setIsAutoSyncingPendingApproval(Boolean(localJoin.attendanceError));
           setPendingApprovalError(localJoin.attendanceError ?? null);
           cleanSharedGroupUrlInSameTab();
           setStage('pending-approval');
@@ -5303,6 +5387,7 @@ export default function App() {
         setStage('workspace');
         return;
       } catch (err) {
+        setJoinSyncStatusText(null);
         if (isTabSupersededRef.current) return;
         const exactReason = err instanceof Error && err.message ? err.message : '';
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
@@ -6302,6 +6387,10 @@ export default function App() {
             .trim()
             .toLowerCase() || null;
         const devId = (deviceIdRef.current || '').trim().toUpperCase();
+        const priorityFolderId =
+          target.attendanceFolderId ||
+          loaded.snapshot.groupAccess?.attendanceFolderId ||
+          null;
         const requestStatus = checkGroupJoinRequestStatus(
           loaded.snapshot.groupAccess,
           guestEmail,
@@ -6316,12 +6405,12 @@ export default function App() {
               lastAccessBlocked: true,
             });
           }
-          clearLocalDriveAttendanceStateForFolder(
-            loaded.snapshot.groupAccess?.attendanceFolderId
-          );
+          clearLocalDriveAttendanceStateForFolder(priorityFolderId);
           setJoinedGroups(removeJoinedGroup(target.spreadsheetId));
           setPendingApprovalGroup(null);
           setPendingApprovalError(null);
+          setIsAutoSyncingPendingApproval(false);
+          pendingApprovalAutoRetryCountRef.current = 0;
           const blockedMsg =
             requestStatus.reason ??
             'Tu solicitud fue rechazada o este dispositivo fue vetado por el director.';
@@ -6363,7 +6452,7 @@ export default function App() {
               groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
               snapshot: loaded.snapshot,
               accessToken: liveTok,
-              attendanceFolderId: loaded.snapshot.groupAccess?.attendanceFolderId,
+              attendanceFolderId: priorityFolderId,
               authUser: activeUser,
               forceRemoteWrite: Boolean(liveTok),
               status: 'approved',
@@ -6371,7 +6460,11 @@ export default function App() {
           );
           const cleanTitle =
             cleanGroupTitle(loaded.title) || target.groupName || 'GRUPO COMPARTIDO';
-          const cleanInviteUrl = buildGroupInviteUrl(target.spreadsheetId, cleanTitle);
+          const cleanInviteUrl = buildGroupInviteUrl(
+            target.spreadsheetId,
+            cleanTitle,
+            priorityFolderId
+          );
           const snapshotWithJoin: AtrilRepertoireSnapshot = serverJoin.entry
             ? {
                 ...loaded.snapshot,
@@ -6424,12 +6517,74 @@ export default function App() {
           });
           setPendingApprovalGroup(null);
           setPendingApprovalError(null);
+          setIsAutoSyncingPendingApproval(false);
+          pendingApprovalAutoRetryCountRef.current = 0;
           setWorkspaceSyncNotice(
             serverJoin.attendanceError ? { message: serverJoin.attendanceError } : null
           );
           setStage('workspace');
           return;
         }
+        // Still pending: retry registering attendance silently if needed during auto-sync
+        if (priorityFolderId && isAutoSyncingPendingApprovalRef.current) {
+          const liveTok =
+            accessTokenRef.current ||
+            (await getFreshDriveAccessToken({
+              emailHint: guestEmail,
+              userInitiated: false,
+            }).catch(() => null));
+          const rawBoundDisp =
+            boundAccountRef.current?.displayName &&
+            !boundAccountRef.current.displayName.includes('@')
+              ? boundAccountRef.current.displayName
+              : '';
+          const preferredName = (
+            activeUser?.displayName ||
+            googleUser?.displayName ||
+            rawBoundDisp ||
+            loadMemberDisplayName() ||
+            ''
+          ).trim();
+          const retryJoin = await registerDeviceJoinToGroup(
+            target.spreadsheetId,
+            devId,
+            preferredName || getFriendlyDeviceLabel(''),
+            guestEmail ?? undefined,
+            {
+              groupOwnerUid: loaded.snapshot.groupAccess?.ownerUid,
+              snapshot: loaded.snapshot,
+              accessToken: liveTok,
+              attendanceFolderId: priorityFolderId,
+              authUser: activeUser,
+              forceRemoteWrite: Boolean(liveTok),
+              status: 'pending',
+            }
+          );
+          if (!retryJoin.attendanceError) {
+            pendingApprovalAutoRetryCountRef.current = 0;
+            setIsAutoSyncingPendingApproval(false);
+            setPendingApprovalError(null);
+          } else {
+            const nextRetry = pendingApprovalAutoRetryCountRef.current;
+            if (nextRetry < JOIN_AUTO_RETRY_DELAYS_MS.length) {
+              pendingApprovalAutoRetryCountRef.current = nextRetry + 1;
+              setIsAutoSyncingPendingApproval(true);
+              setPendingApprovalError(null);
+              if (pendingApprovalRetryTimerRef.current) {
+                clearTimeout(pendingApprovalRetryTimerRef.current);
+              }
+              pendingApprovalRetryTimerRef.current = setTimeout(() => {
+                void checkPendingApprovalStatus(false);
+              }, JOIN_AUTO_RETRY_DELAYS_MS[nextRetry]);
+            } else {
+              setIsAutoSyncingPendingApproval(false);
+              setPendingApprovalError(retryJoin.attendanceError);
+            }
+          }
+          return;
+        }
+        pendingApprovalAutoRetryCountRef.current = 0;
+        setIsAutoSyncingPendingApproval(false);
         if (manual) {
           setPendingApprovalError(
             'Aún pendiente: el director todavía no ha aceptado tu solicitud.'
@@ -6438,12 +6593,28 @@ export default function App() {
       } catch (err) {
         const errStatus = err instanceof GoogleWorkspaceError ? err.status : 0;
         if (isGroupDeletedError(err)) {
+          pendingApprovalAutoRetryCountRef.current = 0;
+          setIsAutoSyncingPendingApproval(false);
           evictDeletedGroupForMember(
             target.spreadsheetId,
             'El director eliminó este grupo'
           );
           return;
         }
+        if (!manual && pendingApprovalAutoRetryCountRef.current < JOIN_AUTO_RETRY_DELAYS_MS.length) {
+          const nextRetry = pendingApprovalAutoRetryCountRef.current;
+          pendingApprovalAutoRetryCountRef.current = nextRetry + 1;
+          setIsAutoSyncingPendingApproval(true);
+          setPendingApprovalError(null);
+          if (pendingApprovalRetryTimerRef.current) {
+            clearTimeout(pendingApprovalRetryTimerRef.current);
+          }
+          pendingApprovalRetryTimerRef.current = setTimeout(() => {
+            void checkPendingApprovalStatus(false);
+          }, JOIN_AUTO_RETRY_DELAYS_MS[nextRetry]);
+          return;
+        }
+        setIsAutoSyncingPendingApproval(false);
         if (errStatus === 403) {
           setPendingApprovalError(
             'Permiso pendiente en Google Drive: aún se está verificando el acceso al archivo del grupo.'
@@ -6491,9 +6662,16 @@ export default function App() {
     window.addEventListener('focus', handleFocus);
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('online', handleOnlineReconnect);
+    if (isAutoSyncingPendingApproval && pendingApprovalAutoRetryCountRef.current === 0) {
+      pendingApprovalAutoRetryCountRef.current = 1;
+      pendingApprovalRetryTimerRef.current = setTimeout(() => {
+        void checkPendingApprovalStatus(false);
+      }, JOIN_AUTO_RETRY_DELAYS_MS[0]);
+    }
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (isAutoSyncingPendingApproval) return;
       void checkPendingApprovalStatus(false);
     }, 5_000);
     return () => {
@@ -6501,8 +6679,18 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('online', handleOnlineReconnect);
       window.clearInterval(intervalId);
+      if (pendingApprovalRetryTimerRef.current) {
+        clearTimeout(pendingApprovalRetryTimerRef.current);
+        pendingApprovalRetryTimerRef.current = null;
+      }
     };
-  }, [isTabSuperseded, stage, pendingApprovalGroup, checkPendingApprovalStatus]);
+  }, [
+    isTabSuperseded,
+    stage,
+    pendingApprovalGroup,
+    isAutoSyncingPendingApproval,
+    checkPendingApprovalStatus,
+  ]);
 
   useEffect(() => {
     if (!shareModalOpen || !isOnline || !accessToken) return;
@@ -8323,7 +8511,7 @@ export default function App() {
             ATRIL
           </p>
           <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
-            Cargando repertorio...
+            {joinSyncStatusText || 'Cargando repertorio...'}
           </p>
         </div>
       </div>
@@ -8392,13 +8580,21 @@ export default function App() {
           }
           userEmail={googleUser?.email || boundAccount?.email || null}
           isChecking={isCheckingPendingApproval}
+          isAutoSyncing={isAutoSyncingPendingApproval}
           errorMsg={pendingApprovalError}
           isDark={isDark}
           onToggleTheme={() => setIsDark((d) => !d)}
           onCheckStatus={() => {
+            pendingApprovalAutoRetryCountRef.current = 0;
             void checkPendingApprovalStatus(true);
           }}
           onBack={() => {
+            if (pendingApprovalRetryTimerRef.current) {
+              clearTimeout(pendingApprovalRetryTimerRef.current);
+              pendingApprovalRetryTimerRef.current = null;
+            }
+            pendingApprovalAutoRetryCountRef.current = 0;
+            setIsAutoSyncingPendingApproval(false);
             setPendingApprovalGroup(null);
             setPendingApprovalError(null);
             setPendingSharedGroupLink(null);
@@ -8548,6 +8744,7 @@ export default function App() {
         isOpen={shareModalOpen && !isTabSuperseded}
         groupName={session?.workspaceName ?? ''}
         spreadsheetId={session?.spreadsheetId ?? null}
+        attendanceFolderId={groupAccess.attendanceFolderId}
         spreadsheetUrl={session?.spreadsheetUrl ?? null}
         isPublicReadOnly={Boolean(session?.isPublicReadOnly)}
         isEnablingShare={isEnablingShare}
